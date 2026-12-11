@@ -8,9 +8,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Multi-client player fallback for YouTube bot checks (`LOGIN_REQUIRED` / HTTP 403).
- * Matches NewPipeExtractor v0.27.1 `ClientsConstants` (`VISIONOS 1.04`, `WEB`, `MWEB`, `TVHTML5`)
- * and keeps reel/player substitution resilient across clients.
+ * Targeted player fallback when NewPipeExtractor v0.27.1 hits a bot check / LOGIN_REQUIRED error.
+ * Lets NewPipeExtractor's native 2026 extraction run untouched first; only intervenes on refusal.
  */
 object PlayerFallback {
     private data class ClientSpec(
@@ -40,22 +39,22 @@ object PlayerFallback {
         osVersion = "26.6.0.23O770",
     )
 
-    private val MWEB = ClientSpec(
-        name = "MWEB",
-        id = "2",
-        version = "2.20261101.00.00",
-        userAgent = "Mozilla/5.0 (Linux; Android 15; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36",
-        screen = "WATCH",
-        platform = "MOBILE",
-    )
-
     private val TVHTML5 = ClientSpec(
         name = "TVHTML5",
         id = "7",
-        version = "7.20261101.10.00",
+        version = "7.20260901.10.00",
         userAgent = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
         screen = "WATCH",
         platform = "TV",
+    )
+
+    private val MWEB = ClientSpec(
+        name = "MWEB",
+        id = "2",
+        version = "2.20260901.00.00",
+        userAgent = "Mozilla/5.0 (Linux; Android 15; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36",
+        screen = "WATCH",
+        platform = "MOBILE",
     )
 
     private val WEB = ClientSpec(
@@ -68,9 +67,8 @@ object PlayerFallback {
         signedPlayer = true,
     )
 
-    private val FALLBACK_CHAIN by lazy { listOf(VISIONOS, MWEB, TVHTML5, WEB) }
+    private val FALLBACK_CHAIN by lazy { listOf(VISIONOS, TVHTML5, MWEB, WEB) }
 
-    /** The extractor's reel player request or standard YouTubei player request. */
     private fun isReel(url: String) = "/youtubei/v1/reel/reel_item_watch" in url
 
     private fun isPlayer(url: String) = "youtubei.googleapis.com/youtubei/v1/player" in url ||
@@ -88,14 +86,15 @@ object PlayerFallback {
         val videoId = url.toHttpUrlOrNull()?.queryParameter("id")
             ?: runCatching { requestBody?.let { JSONObject(String(it)).optString("videoId").ifBlank { null } } }.getOrNull()
         if (videoId != null) {
-            Log.w("Yuno", "Player client refused for $videoId; trying fallback chain")
-            BotCheck.noteRefused(videoId)
+            Log.w("Yuno", "Player client refused for $videoId; trying VISIONOS/TVHTML5 fallback")
             val originalClient = runCatching {
                 requestBody?.let { JSONObject(String(it)).optJSONObject("context")?.optJSONObject("client") }
             }.getOrNull()
             val playerStub = JSONObject().put("videoId", videoId)
             val recovered = tryFallbackClients(playerStub, originalClient, keepUrls = true)
             if (recovered != null) return recovered.toString()
+            // Only mark as refused when fallback clients ALSO fail.
+            BotCheck.noteRefused(videoId)
         }
         return responseBody
     }
@@ -120,10 +119,10 @@ object PlayerFallback {
         keepUrls: Boolean,
     ): JSONObject? {
         val videoId = player.optString("videoId").ifEmpty { return null }
-        val poToken = PoTokenManager.getWebClientPoToken(videoId)
         for (spec in FALLBACK_CHAIN) {
+            if (spec.signedPlayer && (!Account.signedIn || !Account.hasValidSessionCookies())) continue
             val activeSpec = if (spec.name == "WEB") spec.copy(version = Account.clientVersion()) else spec
-            val answer = runCatching { ask(activeSpec, videoId, original, poToken?.playerRequestPoToken) }
+            val answer = runCatching { ask(activeSpec, videoId, original) }
                 .onFailure { Log.w("Yuno", "Fallback ${activeSpec.name} failed cleanly: ${it.javaClass.simpleName}") }
                 .getOrNull() ?: continue
             val status = answer.optJSONObject("playabilityStatus")?.optString("status")
@@ -139,9 +138,13 @@ object PlayerFallback {
     private fun isBotOrLoginRefusal(status: JSONObject?): Boolean {
         if (status == null) return false
         val code = status.optString("status")
-        if (!code.equals("LOGIN_REQUIRED", ignoreCase = true)) return false
+        if (!code.equals("LOGIN_REQUIRED", ignoreCase = true) &&
+            !code.equals("UNPLAYABLE", ignoreCase = true)
+        ) {
+            return false
+        }
         val reason = status.optString("reason")
-        return "a bot" in reason || "Sign in" in reason || reason.isNotEmpty()
+        return "a bot" in reason || "Sign in" in reason || code.equals("LOGIN_REQUIRED", ignoreCase = true)
     }
 
     private fun dropUrls(formats: JSONArray) {
@@ -154,11 +157,13 @@ object PlayerFallback {
         spec: ClientSpec,
         videoId: String,
         original: JSONObject?,
-        poToken: String?,
     ): JSONObject {
-        val visitorData = Account.visitorData()
-            ?: original?.optString("visitorData")?.ifEmpty { null }
-            ?: ""
+        val visitorData = if (spec.signedPlayer) {
+            Account.visitorData()?.ifEmpty { null }
+                ?: original?.optString("visitorData")?.ifEmpty { null }
+        } else {
+            original?.optString("visitorData")?.ifEmpty { null }
+        }
         val client = JSONObject()
             .put("clientName", spec.name)
             .put("clientVersion", spec.version)
@@ -171,19 +176,19 @@ object PlayerFallback {
                 spec.deviceModel?.let { put("deviceModel", it) }
                 spec.osName?.let { put("osName", it) }
                 spec.osVersion?.let { put("osVersion", it) }
-                if (visitorData.isNotEmpty()) put("visitorData", visitorData)
+                if (!visitorData.isNullOrBlank()) put("visitorData", visitorData)
             }
         val body = JSONObject()
             .put("context", JSONObject().put("client", client))
             .put("videoId", videoId)
             .put("contentCheckOk", true)
             .put("racyCheckOk", true)
-            .apply {
-                if (!poToken.isNullOrBlank()) {
-                    put("serviceIntegrityDimensions", JSONObject().put("poToken", poToken))
-                }
-            }
-        val auth = if (spec.signedPlayer && Account.signedIn) Account.authorization() else null
+
+        val auth = if (spec.signedPlayer && Account.signedIn && Account.hasValidSessionCookies()) {
+            Account.authorization()
+        } else {
+            null
+        }
         val request = okhttp3.Request.Builder()
             .url("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
             .post(body.toString().toRequestBody("application/json".toMediaType()))
@@ -192,9 +197,10 @@ object PlayerFallback {
             .header("X-YouTube-Client-Name", spec.id)
             .header("X-YouTube-Client-Version", spec.version)
             .apply {
-                if (visitorData.isNotEmpty()) header("X-Goog-Visitor-Id", visitorData)
+                if (!visitorData.isNullOrBlank()) header("X-Goog-Visitor-Id", visitorData)
                 if (auth != null) {
-                    header("Cookie", Account.cookieHeader())
+                    val cookie = Account.cookieHeader()
+                    if (cookie.isNotEmpty()) header("Cookie", cookie)
                     header("Authorization", auth)
                     header("Origin", Account.ORIGIN)
                     header("X-Origin", Account.ORIGIN)

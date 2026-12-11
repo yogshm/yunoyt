@@ -10,25 +10,23 @@
 # runs interpreted and never loads it.
 -dontwarn jdk.dynalink.**
 
-# NewPipeExtractor must not be shrunk or optimized: with R8 applied to it, YouTube audio
-# streams came back EMPTY in release builds (video was fine), so playback silently fell back
-# to the 360p combined stream while the label said 1080p (2026-10-04). Debug builds were
-# unaffected, which is why it slipped through. Keep the whole extractor and its JSON/HTML
-# parsers intact.
+# Keep NewPipeExtractor, nanojson, protobuf-javalite, and InnerTube / fallback classes intact in R8.
 -keep class org.schabi.newpipe.extractor.** { *; }
 -keep class com.grack.nanojson.** { *; }
+-keep class com.google.protobuf.** { *; }
 -keep class org.jsoup.** { *; }
+-keep class com.yuno.Account** { *; }
+-keep class com.yuno.InnerTube** { *; }
+-keep class com.yuno.PlayerFallback** { *; }
+-dontwarn org.schabi.newpipe.extractor.**
+-dontwarn com.grack.nanojson.**
 -dontwarn org.jsoup.**
 -dontwarn okhttp3.**
 -dontwarn okio.**
 
-# Media3 & WebView JS bridge for on-device PO token BotGuard attestation.
+# Media3
 -keep class androidx.media3.** { *; }
--keepclassmembers class com.yuno.PoTokenManager$JsBridge {
-    @android.webkit.JavascriptInterface <methods>;
-}
 
-# Crash reports (CrashLog, 0.5.109) are pasted into GitHub issues from users' phones: keep real class
-# and method names and line numbers so a stack trace reads without a mapping file (the source is public).
+# Crash reports keep real class and method names and line numbers.
 -dontobfuscate
 -keepattributes SourceFile,LineNumberTable

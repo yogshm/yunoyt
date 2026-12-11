@@ -17,9 +17,7 @@ class YunoApplication : Application(), ImageLoaderFactory {
         CrashLog.install(this)
         // First: everything below may already word something (str()).
         AppLanguage.init(this)
-        PoTokenManager.init(this)
         NewPipe.init(NewPipeDownloader.instance)
-        org.schabi.newpipe.extractor.services.youtube.extractors.YoutubeStreamExtractor.setPoTokenProvider(PoTokenManager)
         ThemeSettings.init(this)
         ChannelColorSetting.init(this)
         Onboarding.init(this)

@@ -250,6 +250,7 @@ private class StreamRecoverer(
     private var lastId: String? = null
     private var lastPositionMs = 0L
     private var lastAttemptMs = 0L
+    private var attemptsForCurrent = 0
     private var stallingId: String? = null
     private val stallCheck = Runnable {
         if (player.playbackState == Player.STATE_BUFFERING && player.playWhenReady) {
@@ -288,6 +289,15 @@ private class StreamRecoverer(
         val position = player.currentPosition
         val live = player.isCurrentMediaItemLive
         val now = android.os.SystemClock.elapsedRealtime()
+        if (id != lastId) {
+            attemptsForCurrent = 0
+        }
+        if (attemptsForCurrent >= 2) {
+            Log.w("Yuno", "recovery cap reached (max 2 attempts) for $id; stopping retries")
+            StreamRecovery.recovering = null
+            StreamRecovery.failed = id to java.io.IOException("YouTube refused the stream")
+            return
+        }
         if (live) {
             if (id == lastId && now - lastAttemptMs < LIVE_RETRY_MS) {
                 Log.w("Yuno", "live stream refused again for $id; giving up")
@@ -300,17 +310,18 @@ private class StreamRecoverer(
             return
         }
         lastId = id
+        attemptsForCurrent++
         lastPositionMs = position
         lastAttemptMs = now
-        Log.i("Yuno", "recovering $id (${if (isStall) "stall" else "error"})" + if (live) " at the live edge" else " resuming at ${position / 1000}s")
+        Log.i("Yuno", "recovering $id attempt #$attemptsForCurrent (${if (isStall) "stall" else "error"})" + if (live) " at the live edge" else " resuming at ${position / 1000}s")
         StreamRecovery.failed = null
         StreamRecovery.recovering = id
         StreamCache.invalidate(id)
-        PoTokenManager.invalidate(id)
-        if (refreshPoToken) PoTokenManager.refreshSession(id)
         resolver.execute {
             runCatching { org.schabi.newpipe.extractor.services.youtube.YoutubeJavaScriptPlayerManager.clearAllCaches() }
-            val result = runCatching { BotCheck.retryingBlocking(id) { StreamCache.getOrLoad(id) } }
+            val result = runCatching {
+                BotCheck.withoutWaiting(id) { StreamCache.getOrLoad(id) }
+            }
             main.post {
                 StreamRecovery.recovering = null
                 if (player.currentMediaItem?.mediaId != id) return@post
@@ -880,7 +891,9 @@ private class QueuePreloader(
                             Net.prewarmMediaConnection()
                         }
                     }
-                } else if (AutoplayEnabled.on && !player.isCurrentMediaItemLive && currentId != null) {
+                } else if (AutoplayEnabled.on && !player.isCurrentMediaItemLive && currentId != null &&
+                    BotCheck.waiting == null && StreamRecovery.recovering == null
+                ) {
                     if (lastAutoplayResolvedForId != currentId) {
                         lastAutoplayResolvedForId = currentId
                         io.execute {

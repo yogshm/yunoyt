@@ -50,6 +50,10 @@ class PlayerState(private val scope: CoroutineScope) {
         private set
     var details by mutableStateOf<VideoDetails?>(null)
         private set
+    var relatedVideos by mutableStateOf<List<VideoItem>>(emptyList())
+        private set
+    var relatedLoading by mutableStateOf(false)
+        private set
     var loading by mutableStateOf(false)
         private set
     var error by mutableStateOf<String?>(null)
@@ -380,6 +384,8 @@ class PlayerState(private val scope: CoroutineScope) {
         if (startPlayback) Net.prewarmMediaConnection()
         current = item
         details = null
+        relatedVideos = emptyList()
+        relatedLoading = true
         error = null
         botCheck = false
         firstFrameRendered = false
@@ -396,6 +402,21 @@ class PlayerState(private val scope: CoroutineScope) {
         inWatchLater = false
         // Local Library history (guest + signed-in backup); YouTube's own history still needs sign-in.
         WatchHistory.record(item)
+        // Decouple Comments & Up Next recommendations from StreamInfo so they load immediately in parallel.
+        comments.load(item.id)
+        scope.launch {
+            runCatching { InnerTube.watchNextRecommendations(item.id) }
+                .onSuccess { recs ->
+                    if (current?.id == item.id) {
+                        if (recs.isNotEmpty()) relatedVideos = recs
+                        AutoplayEngine.upNextFor(item.id)?.let { next -> upNextVideo = next }
+                        relatedLoading = false
+                    }
+                }
+                .onFailure {
+                    if (current?.id == item.id) relatedLoading = false
+                }
+        }
         if (Account.signedIn) {
             scope.launch {
                 runCatching { InnerTube.videoState(item.id) }
@@ -408,15 +429,6 @@ class PlayerState(private val scope: CoroutineScope) {
                     }
                     .onFailure { Log.w(TAG, "account state for ${item.id}", it) }
             }
-        } else {
-            scope.launch {
-                runCatching { InnerTube.watchNextRecommendations(item.id) }
-                    .onSuccess {
-                        if (current?.id == item.id) {
-                            AutoplayEngine.upNextFor(item.id)?.let { next -> upNextVideo = next }
-                        }
-                    }
-            }
         }
         loadJob?.cancel()
         loadJob = scope.launch {
@@ -427,25 +439,20 @@ class PlayerState(private val scope: CoroutineScope) {
                     captions.useTracks(d.captions)
                     // The player takes the video's shape before its first frame arrives.
                     if (!aspectFromFrames) d.aspect?.let { videoAspect = it }
-                    // Comments wait for the stream data: their request duplicates the video
-                    // page fetch and only slowed down the critical path. A live video gets chat.
-                    if (d.live) liveChat.start(item.id) else comments.load(item.id)
+                    if (d.live) liveChat.start(item.id)
                     known[item.id] = d.item
                     // Refresh the history row with title/thumb/duration from details.
                     WatchHistory.record(d.item)
                     if (!d.live) {
-                        if (d.related.isNotEmpty() && AutoplayEngine.upNextFor(item.id) == null) {
-                            AutoplayEngine.putRecommendations(item.id, d.related)
-                        }
-                        if (AutoplayEngine.upNextFor(item.id) == null) {
-                            scope.launch {
-                                runCatching { InnerTube.watchNextRecommendations(item.id) }
-                                if (current?.id == item.id) upNextVideo = AutoplayEngine.upNextFor(item.id)
+                        if (d.related.isNotEmpty()) {
+                            if (relatedVideos.isEmpty()) relatedVideos = d.related
+                            if (AutoplayEngine.upNextFor(item.id) == null) {
+                                AutoplayEngine.putRecommendations(item.id, d.related)
                             }
-                        } else {
-                            upNextVideo = AutoplayEngine.upNextFor(item.id)
                         }
+                        AutoplayEngine.upNextFor(item.id)?.let { upNextVideo = it }
                     }
+                    relatedLoading = false
                     if (!d.playable) error = "No playable stream was found for this video."
                     else if (startPlayback) startPlayback(d.item)
                 }
@@ -456,8 +463,7 @@ class PlayerState(private val scope: CoroutineScope) {
                     Log.w(TAG, "details failed for ${item.id}", it)
                     botCheck = it is org.schabi.newpipe.extractor.exceptions.SignInConfirmNotBotException
                     error = YouTube.friendlyError(it)
-                    // Comments wait for details; without this their spinner never stopped.
-                    comments.load(item.id)
+                    relatedLoading = false
                 }
             loading = false
         }
@@ -1101,6 +1107,8 @@ class PlayerState(private val scope: CoroutineScope) {
         sheet = null
         current = null
         details = null
+        relatedVideos = emptyList()
+        relatedLoading = false
         error = null
         botCheck = false
         loading = false

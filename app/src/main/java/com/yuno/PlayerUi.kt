@@ -353,13 +353,13 @@ fun PlayerScreen(
                         else CommentsCard(state.comments, onOpen = { state.sheet = PlayerSheet.Comments })
                     }
                 }
-                val related = details?.related.orEmpty()
+                val related = details?.related?.takeIf { it.isNotEmpty() } ?: state.relatedVideos
                 if (related.isNotEmpty()) {
                     item(key = "moreTitle") { SectionTitle("More videos") }
                     items(related, key = { "rel-" + it.id }, contentType = { "relatedVideo" }) { video ->
                         Box(Modifier.padding(horizontal = PageGutter)) { VideoRow(video, onClick = { onOpen(video) }) }
                     }
-                } else if (state.loading) {
+                } else if (state.relatedLoading) {
                     item(key = "loading") {
                         Box(Modifier.padding(horizontal = PageGutter)) { MoreVideoSkeletons() }
                     }

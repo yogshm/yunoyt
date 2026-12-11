@@ -447,7 +447,8 @@ class StreamsRefused(id: String, val info: StreamInfo) : SignInConfirmNotBotExce
  * than nothing; else the error stands. Prefetches don't retry; only loads someone waits for.
  */
 object BotCheck {
-    private val RetryDelaysMs = longArrayOf(3_000, 8_000, 20_000)
+    // Strictly capped to max 2 retry attempts (>= 1.5s delay) so BotCheck never loops indefinitely.
+    private val RetryDelaysMs = longArrayOf(1_500L, 2_000L)
 
     /** The video whose load is waiting out a bot check, for the player's note. */
     var waiting by mutableStateOf<String?>(null)

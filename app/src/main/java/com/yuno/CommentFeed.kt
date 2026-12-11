@@ -148,18 +148,20 @@ object CommentFeed {
             val items = obj.optJSONArray("continuationItems") ?: return@walk
             for (i in 0 until items.length()) {
                 val item = items.optJSONObject(i) ?: continue
-                when {
-                    item.has("commentsHeaderRenderer") -> item.getJSONObject("commentsHeaderRenderer").text("countText")
-                        ?.let { InnerTube.parseViews(it) }?.takeIf { it >= 0 }?.let { total = it.toInt() }
-                    item.has("commentThreadRenderer") -> {
-                        val thread = item.getJSONObject("commentThreadRenderer")
-                        val repliesToken = thread.optJSONObject("replies")?.collectStrings("token")?.firstOrNull()
-                        thread.viewModel()?.let { vm -> parseComment(vm, entities, repliesToken)?.let(comments::add) }
+                runCatching {
+                    when {
+                        item.has("commentsHeaderRenderer") -> item.optJSONObject("commentsHeaderRenderer")?.text("countText")
+                            ?.let { InnerTube.parseViews(it) }?.takeIf { it >= 0 }?.let { total = it.toInt() }
+                        item.has("commentThreadRenderer") -> {
+                            val thread = item.optJSONObject("commentThreadRenderer")
+                            val repliesToken = thread?.optJSONObject("replies")?.collectStrings("token")?.firstOrNull()
+                            thread?.viewModel()?.let { vm -> parseComment(vm, entities, repliesToken)?.let(comments::add) }
+                        }
+                        // Reply pages list the comments themselves.
+                        item.has("commentViewModel") -> item.viewModel()?.let { vm -> parseComment(vm, entities, null)?.let(comments::add) }
+                        // The trailing loader ("more comments", or "Show more replies" in a thread).
+                        item.has("continuationItemRenderer") -> item.collectStrings("token").firstOrNull()?.let { next = it }
                     }
-                    // Reply pages list the comments themselves.
-                    item.has("commentViewModel") -> item.viewModel()?.let { vm -> parseComment(vm, entities, null)?.let(comments::add) }
-                    // The trailing loader ("more comments", or "Show more replies" in a thread).
-                    item.has("continuationItemRenderer") -> item.collectStrings("token").firstOrNull()?.let { next = it }
                 }
             }
         }

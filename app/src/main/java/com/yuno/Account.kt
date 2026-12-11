@@ -199,12 +199,15 @@ object Account {
     fun init(context: Context) {
         val s = SecureStore(context, "account").also { store = it }
         s.get(KEY_COOKIES)?.let { parseCookieHeader(it, cookies) }
-        s.get(KEY_CLIENT_VERSION)?.let { clientVersion = it }
+        s.get(KEY_CLIENT_VERSION)
+            ?.takeIf { it.matches(CLIENT_VERSION_PATTERN) && it != "2.20261101.00.00" }
+            ?.let { clientVersion = it }
+            ?: run { clientVersion = FALLBACK_CLIENT_VERSION }
         visitorData = s.get(KEY_VISITOR)
         dataSyncId = s.get(KEY_DATA_SYNC)
         lastConfigAtMs = s.get(KEY_CONFIG_AT)?.toLongOrNull() ?: 0L
         val name = s.get(KEY_NAME)
-        if (name != null && cookies.containsKey("SAPISID")) {
+        if (name != null && hasValidSessionCookies()) {
             profile = Profile(name, s.get(KEY_HANDLE), s.get(KEY_AVATAR))
         }
     }
@@ -250,24 +253,29 @@ object Account {
         dataSyncId = null
         lastConfigAtMs = 0L
         profile = null
-        PoTokenManager.refreshSession()
         // The bells are the account's; signed out there are none (and no new-video notifications).
         Bells.clear()
         android.webkit.CookieManager.getInstance().apply { removeAllCookies(null); flush() }
     }
 
-    /** youtube.com embeds the current web client version; requests with a stale one get odd results. */
+    /** youtube.com embeds the current web client version; strict 3s timeout prevents blocking InnerTube. */
     private fun refreshClientConfig() {
         runCatching {
             val request = Request.Builder().url("https://www.youtube.com/?hl=en")
                 .header("User-Agent", Net.USER_AGENT)
-                .apply { val cookie = cookieHeader(); if (cookie.isNotEmpty()) header("Cookie", cookie) }
+                .apply {
+                    val cookie = cookieHeader()
+                    if (cookie.isNotEmpty() && hasValidSessionCookies()) header("Cookie", cookie)
+                }
                 .build()
-            Net.client.newCall(request).execute().use { r ->
+            Net.quickClient.newCall(request).execute().use { r ->
                 absorbSetCookies(r.headers("Set-Cookie"))
                 val html = r.body?.string().orEmpty()
-                Regex("\"INNERTUBE_CLIENT_VERSION\":\"([^\"]+)\"").find(html)?.groupValues?.get(1)?.let { clientVersion = it }
-                Regex("\"VISITOR_DATA\":\"([^\"]+)\"").find(html)?.groupValues?.get(1)?.let { visitorData = it }
+                Regex("\"INNERTUBE_CLIENT_VERSION\":\"([^\"]+)\"").find(html)?.groupValues?.get(1)
+                    ?.takeIf { it.matches(CLIENT_VERSION_PATTERN) }
+                    ?.let { clientVersion = it }
+                Regex("\"VISITOR_DATA\":\"([^\"]+)\"").find(html)?.groupValues?.get(1)
+                    ?.ifBlank { null }?.let { visitorData = it }
                 Regex("\"DATASYNC_ID\":\"([^\"]+)\"").find(html)?.groupValues?.get(1)
                     ?.substringBefore("||")?.ifBlank { null }?.let { dataSyncId = it }
             }
@@ -276,6 +284,8 @@ object Account {
             store?.put(KEY_VISITOR, visitorData)
             store?.put(KEY_DATA_SYNC, dataSyncId)
             store?.put(KEY_CONFIG_AT, lastConfigAtMs.toString())
+        }.onFailure {
+            if (!clientVersion.matches(CLIENT_VERSION_PATTERN)) clientVersion = FALLBACK_CLIENT_VERSION
         }
     }
 
@@ -292,6 +302,10 @@ object Account {
     internal fun clientVersion() = clientVersion
     internal fun visitorData() = visitorData
     internal fun dataSyncId() = dataSyncId
+
+    internal fun hasValidSessionCookies(): Boolean = synchronized(cookies) {
+        !cookies["SAPISID"].isNullOrBlank() || !cookies["__Secure-3PAPISID"].isNullOrBlank()
+    }
 
     internal fun cookieHeader(): String = synchronized(cookies) { cookies.entries.joinToString("; ") { "${it.key}=${it.value}" } }
 
@@ -339,7 +353,8 @@ object Account {
     }
 
     const val ORIGIN = "https://www.youtube.com"
-    private const val FALLBACK_CLIENT_VERSION = "2.20261101.00.00"
+    private const val FALLBACK_CLIENT_VERSION = "2.20260901.00.00"
+    private val CLIENT_VERSION_PATTERN = Regex("^2\\.\\d{8}\\.\\d{2}\\.\\d{2}$")
     private const val CONFIG_REFRESH_MS = 6 * 60 * 60 * 1000L
     private const val KEY_COOKIES = "cookies"
     private const val KEY_CLIENT_VERSION = "client_version"
@@ -954,59 +969,69 @@ object InnerTube {
      */
     internal fun parseWatchNextRecommendations(next: JSONObject, currentVideoId: String): List<VideoItem> {
         val ordered = LinkedHashMap<String, VideoItem>()
-        val secondaryRoot = next.optJSONObject("contents")
-            ?.optJSONObject("twoColumnWatchNextResults")
-            ?.optJSONObject("secondaryResults")
-            ?.optJSONObject("secondaryResults")
-        (secondaryRoot ?: next).walk { key, obj ->
-            when (key) {
-                "lockupViewModel" -> {
-                    val ct = obj.optString("contentType")
-                    val isVideoLockup = ct == "LOCKUP_CONTENT_TYPE_VIDEO" || (ct.isEmpty() && obj.optString("contentId").length == 11)
-                    if (isVideoLockup && !isMembersOnly(obj) && !isLive(obj) && !isMovie(obj)) {
-                        parseLockup(obj)?.takeIf { it.id != currentVideoId }?.let { ordered[it.id] = it }
-                    }
-                }
-                "compactVideoRenderer", "videoRenderer" -> {
-                    if (!isMembersOnly(obj) && !isLive(obj) && !isMovie(obj)) {
-                        parseVideoRenderer(obj)?.takeIf { it.id != currentVideoId }?.let { ordered.putIfAbsent(it.id, it) }
+        runCatching {
+            val secondaryRoot = next.optJSONObject("contents")
+                ?.optJSONObject("twoColumnWatchNextResults")
+                ?.optJSONObject("secondaryResults")
+                ?.optJSONObject("secondaryResults")
+            (secondaryRoot ?: next).walk { key, obj ->
+                runCatching {
+                    when (key) {
+                        "lockupViewModel" -> {
+                            val ct = obj.optString("contentType")
+                            val isVideoLockup = ct == "LOCKUP_CONTENT_TYPE_VIDEO" || (ct.isEmpty() && obj.optString("contentId").length == 11)
+                            if (isVideoLockup && !isMembersOnly(obj) && !isLive(obj) && !isMovie(obj)) {
+                                parseLockup(obj)?.takeIf { it.id != currentVideoId }?.let { ordered[it.id] = it }
+                            }
+                        }
+                        "compactVideoRenderer", "videoRenderer" -> {
+                            if (!isMembersOnly(obj) && !isLive(obj) && !isMovie(obj)) {
+                                parseVideoRenderer(obj)?.takeIf { it.id != currentVideoId }?.let { ordered.putIfAbsent(it.id, it) }
+                            }
+                        }
                     }
                 }
             }
         }
 
-        val autoplayNode = next.optJSONObject("contents")
-            ?.optJSONObject("twoColumnWatchNextResults")
-            ?.optJSONObject("autoplay")
-            ?.optJSONObject("autoplay")
-        val firstSet = autoplayNode?.optJSONArray("sets")?.optJSONObject(0)
-        val overlayAutoplay = next.optJSONObject("playerOverlays")
-            ?.optJSONObject("playerOverlayRenderer")
-            ?.optJSONObject("autoplay")
-            ?.optJSONObject("playerOverlayAutoplayRenderer")
+        val autoplayNode = runCatching {
+            next.optJSONObject("contents")
+                ?.optJSONObject("twoColumnWatchNextResults")
+                ?.optJSONObject("autoplay")
+                ?.optJSONObject("autoplay")
+        }.getOrNull()
+        val firstSet = runCatching { autoplayNode?.optJSONArray("sets")?.optJSONObject(0) }.getOrNull()
+        val overlayAutoplay = runCatching {
+            next.optJSONObject("playerOverlays")
+                ?.optJSONObject("playerOverlayRenderer")
+                ?.optJSONObject("autoplay")
+                ?.optJSONObject("playerOverlayAutoplayRenderer")
+        }.getOrNull()
 
-        val autoplayId = firstSet
-            ?.optJSONObject("autoplayVideo")
-            ?.optJSONObject("watchEndpoint")
-            ?.optString("videoId")
-            ?.takeIf { it.length == 11 && it != currentVideoId }
-            ?: overlayAutoplay
-                ?.optJSONObject("nextButton")
-                ?.optJSONObject("buttonRenderer")
-                ?.optJSONObject("navigationEndpoint")
+        val autoplayId = runCatching {
+            firstSet
+                ?.optJSONObject("autoplayVideo")
                 ?.optJSONObject("watchEndpoint")
                 ?.optString("videoId")
                 ?.takeIf { it.length == 11 && it != currentVideoId }
-            ?: overlayAutoplay
-                ?.optString("videoId")
-                ?.takeIf { it.length == 11 && it != currentVideoId }
+                ?: overlayAutoplay
+                    ?.optJSONObject("nextButton")
+                    ?.optJSONObject("buttonRenderer")
+                    ?.optJSONObject("navigationEndpoint")
+                    ?.optJSONObject("watchEndpoint")
+                    ?.optString("videoId")
+                    ?.takeIf { it.length == 11 && it != currentVideoId }
+                ?: overlayAutoplay
+                    ?.optString("videoId")
+                    ?.takeIf { it.length == 11 && it != currentVideoId }
+        }.getOrNull()
 
         if (autoplayId == null) {
             return ordered.values.toList()
         }
 
         val sidebarMatch = ordered.remove(autoplayId)
-        val autoplayItem = sidebarMatch ?: run {
+        val autoplayItem = sidebarMatch ?: runCatching {
             val title = overlayAutoplay?.text("videoTitle")
                 ?: firstSet?.optJSONObject("autoplayVideoRenderer")?.text("title")
                 ?: ""
@@ -1030,7 +1055,7 @@ object InnerTube {
                 views = -1,
                 uploaded = null,
             )
-        }
+        }.getOrNull() ?: return ordered.values.toList()
 
         return buildList(ordered.size + 1) {
             add(autoplayItem)
