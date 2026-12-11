@@ -1,0 +1,75 @@
+package com.yuno
+
+import android.app.Application
+import coil.ImageLoader
+import coil.ImageLoaderFactory
+import coil.memory.MemoryCache
+import org.schabi.newpipe.extractor.NewPipe
+
+class YunoApplication : Application(), ImageLoaderFactory {
+
+    /** The Shorts feed, players and bank: one per process, outliving any window. */
+    val shorts by lazy { ShortsState(this, kotlinx.coroutines.MainScope()) }
+
+    override fun onCreate() {
+        super.onCreate()
+        // Before anything that could crash, so its stack trace is kept (Settings › About › Crash report).
+        CrashLog.install(this)
+        // First: everything below may already word something (str()).
+        AppLanguage.init(this)
+        PoTokenManager.init(this)
+        NewPipe.init(NewPipeDownloader.instance)
+        org.schabi.newpipe.extractor.services.youtube.extractors.YoutubeStreamExtractor.setPoTokenProvider(PoTokenManager)
+        ThemeSettings.init(this)
+        ChannelColorSetting.init(this)
+        Onboarding.init(this)
+        QualityPreference.init(this)
+        PlaybackSpeed.init(this)
+        HighQualityAudio.init(this)
+        OriginalAudioLock.init(this)
+        StableVolume.init(this)
+        AutoCaptionsOnMute.init(this)
+        PlayerControls.init(this)
+        FullscreenZoom.init(this)
+        MiniPlayerSize.init(this)
+        SeekStep.init(this)
+        ChaptersStayOpen.init(this)
+        AutoPip.init(this)
+        CaptionSettings.init(this)
+        CaptionTranslator.refresh()
+        SearchHistory.init(this)
+        ResumeStore.init(this)
+        SavedSession.init(this)
+        Account.init(this)
+        Bells.init(this)
+        NewVideos.schedule(this)
+        SponsorBlock.init(this)
+        ShortsSetting.init(this)
+        ShortsBank.init(this)
+        AppUpdate.init(this)
+        // Stream URLs are bound to the network they were fetched on: forget them on a switch.
+        getSystemService(android.net.ConnectivityManager::class.java)?.registerDefaultNetworkCallback(
+            object : android.net.ConnectivityManager.NetworkCallback() {
+                private var last: android.net.Network? = null
+                override fun onAvailable(network: android.net.Network) {
+                    if (last != null && last != network) StreamCache.invalidateAll()
+                    last = network
+                }
+            },
+        )
+    }
+
+    // Shared Coil loader tuned for steady 120Hz scrolling: 25% RAM cache, 150MB disk cache, hardware bitmaps.
+    override fun newImageLoader(): ImageLoader = ImageLoader.Builder(this)
+        .okHttpClient(Net.client)
+        .crossfade(150)
+        .allowHardware(true)
+        .memoryCache { MemoryCache.Builder(this).maxSizePercent(0.25).build() }
+        .diskCache {
+            coil.disk.DiskCache.Builder()
+                .directory(cacheDir.resolve("image_cache"))
+                .maxSizeBytes(150L * 1024L * 1024L)
+                .build()
+        }
+        .build()
+}
