@@ -46,8 +46,8 @@ import java.io.File
  */
 @OptIn(UnstableApi::class)
 object ShortsBank {
-    /** How many unseen shorts are kept ready. */
-    const val Size = 10
+    /** How many unseen shorts are kept ready (strictly capped to 2 ahead to prevent IP flagging). */
+    const val Size = 2
     /** Downloads go in ranged pieces this big (one whole-file request gets throttled). */
     private const val ChunkBytes = 1L shl 20
     /** The banked quality: 720p (by the short side; a vertical short is 720×1280), lower if a lower one is pinned. */

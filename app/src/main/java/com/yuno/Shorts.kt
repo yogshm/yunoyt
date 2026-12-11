@@ -409,7 +409,7 @@ class ShortsState(context: Context, private val scope: CoroutineScope) {
     private var spare = IntArray(0)
 
     init {
-        // Last time's bank first: these play at once, before any request.
+        // Last time's bank first: these play at once, without background network bursts at launch.
         val banked = ShortsBank.entries()
         if (banked.isNotEmpty()) {
             items = banked.map { it.item }
@@ -417,8 +417,6 @@ class ShortsState(context: Context, private val scope: CoroutineScope) {
             next = ShortsBank.next
             feedVersion++
         }
-        // Shortly after the app opens (its own pages load first), then every 1.5 s for good.
-        scope.launch { delay(3_000); while (isActive) { if (ShortsSetting.enabled) fillBank(); delay(1_500) } }
     }
 
     /**
@@ -500,7 +498,13 @@ class ShortsState(context: Context, private val scope: CoroutineScope) {
         // Players still being let go from last time carry on going in the background (none is in use).
         markShown()
         if (items.isEmpty() && !loading) refresh()
-        loop = scope.launch { while (isActive) { tick(); delay(TickMs) } }
+        loop = scope.launch {
+            while (isActive) {
+                tick()
+                if (ShortsSetting.enabled) fillBank()
+                delay(TickMs)
+            }
+        }
     }
 
     /**
@@ -818,9 +822,10 @@ class ShortsState(context: Context, private val scope: CoroutineScope) {
      * loaded; elsewhere: the app's video isn't waiting on it). Runs every 1.5 s, app open or not.
      */
     private fun fillBank() {
-        if (saved != null) return
+        if (!active || saved != null) return
+        if (AuthenticatedPlayerFallback.hadRecentBotCheck()) return
         val list = items
-        if (list.isEmpty()) { if (!active && !loading && error == null) refresh(); return }
+        if (list.isEmpty()) return
         if (pendingFresh) appendFresh()
         // Seen shorts leave the bank, unless a player is about to start one from it.
         ShortsBank.entries().forEach { e ->

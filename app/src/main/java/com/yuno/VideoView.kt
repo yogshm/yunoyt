@@ -1682,7 +1682,7 @@ private fun SheetRow(title: String, subtitle: String?, selected: Boolean, onClic
 
 @Composable
 private fun BoxScope.ErrorPanel(message: String, state: PlayerState, onCollapse: () -> Unit) {
-    val context = LocalContext.current
+    val requestSignIn = LocalRequestSignIn.current
     Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.72f)))
     Column(
         Modifier.align(Alignment.Center).padding(horizontal = 32.dp),
@@ -1702,11 +1702,12 @@ private fun BoxScope.ErrorPanel(message: String, state: PlayerState, onCollapse:
             Box(
                 Modifier.pressable(onClick = state::retry).clip(CircleShape).background(Color.White).padding(horizontal = 18.dp, vertical = 9.dp),
             ) { Text(stringResource(R.string.video_try_again), color = Color(0xFF141414), fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1) }
-            if (state.botCheck) {
-                Box(
-                    Modifier.pressable { state.openInYouTube(context) }.clip(CircleShape).background(Color.White.copy(alpha = 0.2f)).padding(horizontal = 18.dp, vertical = 9.dp),
-                ) { Text(stringResource(R.string.video_open_in_youtube), color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1) }
-            }
+            val secondaryLabel = if (Account.signedIn) "Refresh session" else "Sign in to fix"
+            Box(
+                Modifier.pressable {
+                    if (Account.signedIn) state.refreshSessionAndRetry() else requestSignIn()
+                }.clip(CircleShape).background(Color.White.copy(alpha = 0.2f)).padding(horizontal = 18.dp, vertical = 9.dp),
+            ) { Text(secondaryLabel, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1) }
         }
         state.errorDetail?.takeIf { it.isNotBlank() }?.let { detail ->
             Spacer(Modifier.height(10.dp))

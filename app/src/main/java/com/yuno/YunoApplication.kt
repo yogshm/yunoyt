@@ -24,6 +24,7 @@ class YunoApplication : Application(), ImageLoaderFactory {
         YoutubeStreamExtractor.setFetchIosClient(false)
         kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO).launch {
             Net.prewarmYouTube()
+            Account.ensureVisitorSnapshot()
         }
         ThemeSettings.init(this)
         ChannelColorSetting.init(this)
@@ -35,6 +36,7 @@ class YunoApplication : Application(), ImageLoaderFactory {
         StableVolume.init(this)
         AutoCaptionsOnMute.init(this)
         AutoplayEnabled.init(this)
+        AuthenticatedPlayback.init(this)
         PlayerControls.init(this)
         FullscreenZoom.init(this)
         MiniPlayerSize.init(this)

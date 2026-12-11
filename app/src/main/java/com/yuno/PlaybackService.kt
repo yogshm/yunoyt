@@ -319,6 +319,7 @@ private class StreamRecoverer(
         Log.i("Yuno", "recovering $id attempt #$attemptsForCurrent (${if (isStall) "stall" else "error"})" + if (live) " at the live edge" else " resuming at ${position / 1000}s")
         StreamRecovery.failed = null
         StreamRecovery.recovering = id
+        if (refreshPoToken) AuthenticatedPlayerFallback.markBotCheck()
         StreamCache.invalidate(id)
         resolver.execute {
             runCatching { org.schabi.newpipe.extractor.services.youtube.YoutubeJavaScriptPlayerManager.clearAllCaches() }
@@ -883,7 +884,7 @@ private class QueuePreloader(
             val dur = player.duration
             val pos = player.currentPosition
             val currentId = player.currentMediaItem?.mediaId?.ifBlank { null }
-            if (dur > 0 && dur - pos in 1_000L..16_000L) {
+            if (dur > 0 && dur - pos in 1_000L..10_000L && !AuthenticatedPlayerFallback.hadRecentBotCheck()) {
                 if (player.hasNextMediaItem()) {
                     val nextIndex = player.nextMediaItemIndex
                     if (nextIndex in 0 until player.mediaItemCount) {

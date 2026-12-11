@@ -80,6 +80,12 @@ class NewPipeDownloader private constructor(private val client: OkHttpClient) : 
             builder.removeHeader(name)
             values.forEach { builder.addHeader(name, it) }
         }
+        if ("youtube" in request.url()) {
+            val stableVisitor = Account.visitorData()
+            if (!stableVisitor.isNullOrBlank()) {
+                builder.header("X-Goog-Visitor-Id", stableVisitor)
+            }
+        }
         client.newCall(builder.build()).execute().use { response ->
             // YouTube answers rate-limited clients with 429 + a captcha page.
             if (response.code == 429) throw ReCaptchaException("reCaptcha challenge requested", request.url())

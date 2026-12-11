@@ -123,9 +123,10 @@ class PlayerState(private val scope: CoroutineScope) {
             snapshotFlow { StreamRecovery.recovering to StreamRecovery.failed }.collect { (_, failed) ->
                 syncFromPlayer()
                 if (failed != null && failed.first == current?.id) {
-                    botCheck = failed.second is org.schabi.newpipe.extractor.exceptions.SignInConfirmNotBotException
+                    botCheck = AuthenticatedPlayerFallback.isBotCheckError(failed.second)
                     error = if (failed.second.message == "YouTube refused the stream") "YouTube refused the stream. Try again."
                     else YouTube.friendlyError(failed.second)
+                    errorDetail = sanitizeErrorDetail(failed.second)
                     isBuffering = false
                 }
             }
@@ -491,7 +492,7 @@ class PlayerState(private val scope: CoroutineScope) {
                     // video's outcome no longer matters, and the new load owns the state.
                     if (it is CancellationException) throw it
                     Log.w(TAG, "details failed for ${item.id}", it)
-                    botCheck = it is org.schabi.newpipe.extractor.exceptions.SignInConfirmNotBotException
+                    botCheck = AuthenticatedPlayerFallback.isBotCheckError(it)
                     error = YouTube.friendlyError(it)
                     errorDetail = sanitizeErrorDetail(it)
                     relatedLoading = false
@@ -966,7 +967,28 @@ class PlayerState(private val scope: CoroutineScope) {
     }
 
     /** Fresh links too: the cached ones may be exactly what YouTube refused. */
-    fun retry() = current?.let { item -> StreamCache.invalidate(item.id); current = null; open(item) }
+    fun retry() = current?.let { item ->
+        AuthenticatedPlayerFallback.clearPreferAuthenticatedWindow()
+        StreamCache.invalidate(item.id)
+        StreamRecovery.failed = null
+        current = null
+        open(item)
+    }
+
+    /** Re-syncs cookies/visitorData/clientVersion, clears fallback cooldowns, and retries fresh. */
+    fun refreshSessionAndRetry() {
+        val item = current ?: return
+        loading = true
+        error = null
+        errorDetail = null
+        scope.launch {
+            withContext(Dispatchers.IO) { Account.refreshSessionBlocking() }
+            StreamCache.invalidate(item.id)
+            StreamRecovery.failed = null
+            current = null
+            open(item)
+        }
+    }
 
     /** The video in YouTube's own app, from where it stopped. */
     fun openInYouTube(context: android.content.Context) {

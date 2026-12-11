@@ -161,7 +161,9 @@ class FeedState(
                         playlistOwner = header.owner
                         playlistDescription = header.description
                     }
-                    it.videos.take(prefetchTop).forEach { v -> StreamCache.prefetch(v.id) }
+                    if (!AuthenticatedPlayerFallback.hadRecentBotCheck() && prefetchTop > 0) {
+                        it.videos.take(prefetchTop).forEach { v -> StreamCache.prefetch(v.id) }
+                    }
                 }
                 .onFailure { error = friendly(it) }
             loading = false
@@ -238,7 +240,7 @@ class FeedState(
  */
 @Stable
 class LibraryData(scope: CoroutineScope, context: Context) {
-    val home = FeedState(scope, prefetchTop = 2, freshOnRefresh = true) { next ->
+    val home = FeedState(scope, prefetchTop = 0, freshOnRefresh = true) { next ->
         if (Account.signedIn) InnerTube.home(next) else InnerTube.guestHome(next)
     }
     private val categories = mutableMapOf<String, FeedState>()
@@ -247,7 +249,7 @@ class LibraryData(scope: CoroutineScope, context: Context) {
     fun category(chip: FeedChip): FeedState {
         val token = chip.token ?: return home
         return categories.getOrPut(token) {
-            FeedState(scope, prefetchTop = 2) { next ->
+            FeedState(scope, prefetchTop = 0) { next ->
                 val page = next ?: token
                 if (Account.signedIn) InnerTube.home(page) else InnerTube.guestHome(page)
             }
@@ -272,7 +274,7 @@ class LibraryData(scope: CoroutineScope, context: Context) {
 
     /** The Library column. A playlist opened from it returns to the same spot. */
     val libraryScroll = LazyListState()
-    val subscriptions = FeedState(scope, prefetchTop = 2) { InnerTube.subscriptionsFeed(it) }
+    val subscriptions = FeedState(scope, prefetchTop = 0) { InnerTube.subscriptionsFeed(it) }
     val history = FeedState(scope) { InnerTube.history(it) }
     private val prefs = context.getSharedPreferences(CHANNELS_PREFS, Context.MODE_PRIVATE)
     var channels by mutableStateOf(readChannels())

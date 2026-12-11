@@ -389,16 +389,11 @@ object StreamCache {
     fun getOrLoad(id: String): StreamInfo {
         entries[id]?.takeIf { it.fresh && !it.refused }?.let { return it.info }
         val mine = FutureTask {
-            val startedAt = SystemClock.elapsedRealtime()
-            StreamInfo.getInfo(ServiceList.YouTube, YouTube.watchUrl(id)).also {
-                val picked = StreamSelection.pick(it)
-                // Details came, but the stream request was refused: a bot check, not a dead
-                // video (or one with only ANDROID's 360p combined stream), so nothing is
-                // cached and the load can be retried. A live manifest is a real stream.
-                if (!picked.usesSeparate && it.liveSource() == null && BotCheck.refusedSince(id, startedAt)) throw StreamsRefused(id, it)
-                entries[id] = Entry(it, System.currentTimeMillis())
-                Net.noteMediaHost((picked.video ?: picked.muxed)?.content)
-            }
+            val info = extractWithLayer2Fallback(id)
+            val picked = StreamSelection.pick(info)
+            entries[id] = Entry(info, System.currentTimeMillis())
+            Net.noteMediaHost((picked.video ?: picked.muxed)?.content)
+            info
         }
         val running = inflight.putIfAbsent(id, mine)
         val task = running ?: mine.also { it.run() }
@@ -411,11 +406,42 @@ object StreamCache {
         }
     }
 
+    private fun extractWithLayer2Fallback(id: String): StreamInfo {
+        if (AuthenticatedPlayerFallback.shouldPreferAuthenticatedPrimary()) {
+            val authResult = runCatching { AuthenticatedPlayerFallback.extractStreamInfo(id) }
+            authResult.getOrNull()?.let { return it }
+            val authErr = authResult.exceptionOrNull()
+            if (authErr != null && !AuthenticatedPlayerFallback.isBotCheckError(authErr)) {
+                Log.w("Yuno", "preferred authenticated player failed for $id, trying NewPipe", authErr)
+                return StreamInfo.getInfo(ServiceList.YouTube, YouTube.watchUrl(id))
+            }
+            if (authErr != null) throw authErr
+        }
+
+        val startedAt = SystemClock.elapsedRealtime()
+        return try {
+            StreamInfo.getInfo(ServiceList.YouTube, YouTube.watchUrl(id)).also {
+                val picked = StreamSelection.pick(it)
+                if (!picked.usesSeparate && it.liveSource() == null && BotCheck.refusedSince(id, startedAt)) {
+                    throw StreamsRefused(id, it)
+                }
+            }
+        } catch (t: Throwable) {
+            if (t is StreamsRefused || AuthenticatedPlayerFallback.isBotCheckError(t)) {
+                AuthenticatedPlayerFallback.markBotCheck()
+                Log.i("Yuno", "BotCheck/403 on NewPipe for $id; switching immediately to fallback cascade")
+                AuthenticatedPlayerFallback.extractStreamInfo(id)
+            } else {
+                throw t
+            }
+        }
+    }
+
     /** Background warm-up; one at a time so prefetches never crowd a real open. */
     private val prefetcher = Executors.newSingleThreadExecutor()
 
     fun prefetch(id: String) {
-        if (get(id) != null || inflight.containsKey(id)) return
+        if (AuthenticatedPlayerFallback.hadRecentBotCheck() || get(id) != null || inflight.containsKey(id)) return
         prefetcher.execute { runCatching { getOrLoad(id) } }
     }
 }
@@ -435,7 +461,7 @@ class StreamsRefused(id: String, val info: StreamInfo) : SignInConfirmNotBotExce
  * than nothing; else the error stands. Prefetches don't retry; only loads someone waits for.
  */
 object BotCheck {
-    private val RetryDelaysMs = longArrayOf(3_000, 8_000, 20_000)
+    private val RetryDelaysMs = longArrayOf(1_200L)
 
     /** The video whose load is waiting out a bot check, for the player's note. */
     var waiting by mutableStateOf<String?>(null)
@@ -448,19 +474,19 @@ object BotCheck {
 
     fun refusedSince(id: String, since: Long) = (refusedAt[id] ?: Long.MIN_VALUE) >= since
 
-    /** [load] for [id], retried while YouTube answers with the bot check. */
+    /** [load] for [id], capped at max 2 attempts total (never loops on BotCheck). */
     suspend fun retrying(id: String, load: () -> StreamInfo): StreamInfo {
         try {
             for ((attempt, wait) in RetryDelaysMs.withIndex()) {
                 try {
                     return load()
                 } catch (e: SignInConfirmNotBotException) {
-                    Log.w("Yuno", "bot check for $id; trying again in ${wait / 1000}s (${attempt + 1}/${RetryDelaysMs.size})")
+                    Log.w("Yuno", "bot check for $id; final fallback attempt (${attempt + 1}/${RetryDelaysMs.size + 1})")
                     waiting = id
                     delay(wait)
                 }
             }
-            return load().also { Log.i("Yuno", "bot check for $id passed on the last try") }
+            return load()
         } catch (e: SignInConfirmNotBotException) {
             return giveUp(id, e)
         } finally {
