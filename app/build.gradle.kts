@@ -12,19 +12,28 @@ android {
         applicationId = "com.yuno"
         minSdk = 26
         targetSdk = 36
-        versionCode = 4
-        versionName = "1.2.0"
+        val ciVersionCode = (project.findProperty("yunoVersionCode") as? String)?.toIntOrNull()
+            ?: System.getenv("YUNO_VERSION_CODE")?.toIntOrNull()
+        val ciVersionName = (project.findProperty("yunoVersionName") as? String)?.takeIf { it.isNotBlank() }
+            ?: System.getenv("YUNO_VERSION_NAME")?.takeIf { it.isNotBlank() }
+        versionCode = ciVersionCode ?: 5
+        versionName = ciVersionName ?: "1.2.1"
         buildConfigField("String", "GITHUB_RELEASES_REPO", "\"yogshm/yunoyt\"")
     }
 
+    val releaseKeystoreFile = System.getenv("RELEASE_KEYSTORE_FILE")
+        ?.takeIf { it.isNotBlank() }
+        ?.let { file(it) }
+        ?.takeIf { it.exists() }
+        ?: rootProject.file("yuno-release.jks").takeIf { it.exists() }
+
     signingConfigs {
         create("release") {
-            val keystore = rootProject.file("yuno-release.jks")
-            if (keystore.exists()) {
-                storeFile = keystore
-                storePassword = "yuno-release-2026"
-                keyAlias = "yuno"
-                keyPassword = "yuno-release-2026"
+            if (releaseKeystoreFile != null) {
+                storeFile = releaseKeystoreFile
+                storePassword = System.getenv("RELEASE_STORE_PASSWORD")?.takeIf { it.isNotBlank() } ?: "yuno-release-2026"
+                keyAlias = System.getenv("RELEASE_KEY_ALIAS")?.takeIf { it.isNotBlank() } ?: "yuno"
+                keyPassword = System.getenv("RELEASE_KEY_PASSWORD")?.takeIf { it.isNotBlank() } ?: "yuno-release-2026"
             }
         }
     }
@@ -34,7 +43,7 @@ android {
             // Judge speed and smoothness on this build type, never on debug.
             isMinifyEnabled = true
             isShrinkResources = true
-            signingConfig = if (rootProject.file("yuno-release.jks").exists()) {
+            signingConfig = if (releaseKeystoreFile != null) {
                 signingConfigs.getByName("release")
             } else {
                 signingConfigs.getByName("debug")
