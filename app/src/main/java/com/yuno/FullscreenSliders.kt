@@ -298,16 +298,43 @@ fun rememberFullscreenSliders(
  */
 fun Modifier.fullscreenGestures(
     sliders: FullscreenSliders,
+    isLocked: () -> Boolean = { false },
     isZoomed: () -> Boolean = { false },
     isPinching: () -> Boolean = { false },
     onPan: (Offset) -> Unit = {},
+    onSwipeUpBottom: () -> Unit = {},
     onPull: (Float) -> Unit,
     onSwipeDown: () -> Unit,
 ) = pointerInput(sliders) {
     awaitEachGesture {
         val down = awaitFirstDown(requireUnconsumed = true)
-        if (isPinching()) return@awaitEachGesture
+        if (isLocked() || isPinching()) return@awaitEachGesture
         val guard = EdgeGuard.toPx()
+        val bottomEdgeZone = 64.dp.toPx()
+        if (!isZoomed() && down.position.y >= size.height - bottomEdgeZone) {
+            var over = 0f
+            val start = awaitVerticalTouchSlopOrCancellation(down.id) { change, overSlop ->
+                if (!isLocked() && !isPinching() && overSlop < 0f) {
+                    change.consume()
+                    over = overSlop
+                }
+            } ?: return@awaitEachGesture
+            if (over < 0f && !isLocked() && !isPinching()) {
+                val tracker = VelocityTracker()
+                tracker.addPosition(start.uptimeMillis, start.position)
+                var pulledUp = -over
+                val finished = verticalDrag(start.id) { change ->
+                    if (isLocked() || isPinching()) return@verticalDrag
+                    tracker.addPosition(change.uptimeMillis, change.position)
+                    pulledUp += -change.positionChange().y
+                    change.consume()
+                }
+                if (finished && (pulledUp > 48.dp.toPx() || tracker.calculateVelocity().y < -ExitFlick)) {
+                    onSwipeUpBottom()
+                }
+            }
+            return@awaitEachGesture
+        }
         if (down.position.y < guard || down.position.y > size.height - guard) return@awaitEachGesture
         if (isZoomed()) {
             var over = Offset.Zero

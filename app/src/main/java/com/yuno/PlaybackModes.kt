@@ -467,6 +467,13 @@ object AutoplayEngine {
 
     /** Current app/sheet visibility flags synced by MainActivity & PlayerState. */
     @Volatile
+    var activeVideoId: String? = null
+        private set
+    @Volatile
+    var hasPreviousItem: Boolean = false
+    @Volatile
+    var skipPreviousCallback: (() -> Unit)? = null
+    @Volatile
     var isAppInForeground: Boolean = true
     @Volatile
     var isPlayerExpanded: Boolean = false
@@ -480,6 +487,20 @@ object AutoplayEngine {
 
     val sessionPlayedSnapshot: Set<String>
         get() = synchronized(sessionPlayed) { LinkedHashSet(sessionPlayed) }
+
+    fun onVideoStarted(videoId: String?) {
+        val id = videoId?.takeIf { it.isNotBlank() }
+        activeVideoId = id
+        if (id == null) {
+            upNextForCurrent = null
+            return
+        }
+        recordPlayed(id)
+        if (upNextForCurrent?.first != id) {
+            upNextForCurrent = null
+            refreshUpNext(id)
+        }
+    }
 
     fun recordPlayed(videoId: String?) {
         val id = videoId?.takeIf { it.isNotBlank() } ?: return
@@ -512,7 +533,8 @@ object AutoplayEngine {
             recommendations.keys.firstOrNull()?.takeIf { it != videoId }?.let { recommendations.remove(it) }
         }
         val picked = pickBestNext(videoId, items)
-        if (picked != null && (upNextForCurrent == null || upNextForCurrent?.first == videoId)) {
+        val active = activeVideoId
+        if (picked != null && (active == null || active == videoId || upNextForCurrent == null || upNextForCurrent?.first == videoId)) {
             upNextForCurrent = videoId to picked
         }
     }

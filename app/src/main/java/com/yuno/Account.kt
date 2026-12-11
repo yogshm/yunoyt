@@ -946,6 +946,35 @@ object InnerTube {
         state
     }
 
+    data class RelatedChip(
+        val label: String,
+        val selected: Boolean,
+        val continuationToken: String? = null,
+    )
+
+    data class WatchNextData(
+        val videos: List<VideoItem>,
+        val chips: List<RelatedChip>,
+    )
+
+    /**
+     * Fetches YouTube's official server-computed Autoplay recommendation, Up Next sidebar list,
+     * and filter chips (`relatedChipCloudRenderer`) from `youtubei/v1/next`.
+     */
+    suspend fun watchNextData(videoId: String): WatchNextData = withContext(Dispatchers.IO) {
+        val next = postAny("next", JSONObject().put("videoId", videoId))
+        val data = parseWatchNextData(next, videoId)
+        if (data.videos.isNotEmpty()) AutoplayEngine.putRecommendations(videoId, data.videos)
+        data
+    }
+
+    /** Loads filtered related videos when tapping a chip inside Fullscreen "More videos". */
+    suspend fun watchNextFilter(currentVideoId: String, continuationToken: String): List<VideoItem> =
+        withContext(Dispatchers.IO) {
+            val next = postAny("next", JSONObject().put("continuation", continuationToken))
+            parseSecondaryVideos(next, currentVideoId)
+        }
+
     /**
      * Fetches YouTube's official server-computed Autoplay recommendation and Up Next sidebar list
      * from `youtubei/v1/next` (works both signed-in and anonymous via `visitorData`).
@@ -961,6 +990,95 @@ object InnerTube {
         return items
     }
 
+    private fun isAdRenderer(obj: JSONObject): Boolean {
+        val text = obj.toString()
+        return text.contains("adSlotRenderer") ||
+            text.contains("promotedSparkles") ||
+            text.contains("promotedVideoRenderer") ||
+            text.contains("compactPromotedVideoRenderer")
+    }
+
+    private fun parseSecondaryVideos(root: JSONObject, currentVideoId: String): List<VideoItem> {
+        val ordered = LinkedHashMap<String, VideoItem>()
+        runCatching {
+            val secondaryRoot = root.optJSONObject("contents")
+                ?.optJSONObject("twoColumnWatchNextResults")
+                ?.optJSONObject("secondaryResults")
+                ?.optJSONObject("secondaryResults")
+            (secondaryRoot ?: root).walk { key, obj ->
+                runCatching {
+                    when (key) {
+                        "lockupViewModel" -> {
+                            val ct = obj.optString("contentType")
+                            val isVideoLockup = ct == "LOCKUP_CONTENT_TYPE_VIDEO" || (ct.isEmpty() && obj.optString("contentId").length == 11)
+                            if (isVideoLockup && !isMembersOnly(obj) && !isLive(obj) && !isMovie(obj) && !isAdRenderer(obj)) {
+                                parseLockup(obj)?.takeIf { it.id != currentVideoId }?.let { ordered[it.id] = it }
+                            }
+                        }
+                        "compactVideoRenderer", "videoRenderer" -> {
+                            if (!isMembersOnly(obj) && !isLive(obj) && !isMovie(obj) && !isAdRenderer(obj)) {
+                                parseVideoRenderer(obj)?.takeIf { it.id != currentVideoId }?.let { ordered.putIfAbsent(it.id, it) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return ordered.values.toList()
+    }
+
+    private fun parseRelatedChips(root: JSONObject): List<RelatedChip> {
+        val chips = mutableListOf<RelatedChip>()
+        val seen = HashSet<String>()
+        runCatching {
+            val secondary = root.optJSONObject("contents")
+                ?.optJSONObject("twoColumnWatchNextResults")
+                ?.optJSONObject("secondaryResults")
+                ?: root
+            secondary.walk { key, obj ->
+                when (key) {
+                    "chipCloudChipRenderer" -> {
+                        val label = obj.text("text")?.trim()?.takeIf { it.isNotBlank() } ?: return@walk
+                        val token = obj.optJSONObject("navigationEndpoint")
+                            ?.optJSONObject("continuationCommand")
+                            ?.optString("token")
+                            ?.ifBlank { null }
+                        if (seen.add(label.lowercase())) {
+                            chips += RelatedChip(
+                                label = label,
+                                selected = obj.optBoolean("isSelected", false),
+                                continuationToken = token,
+                            )
+                        }
+                    }
+                    "chipViewModel" -> {
+                        val label = obj.optString("text").trim().ifBlank { obj.text("text")?.trim().orEmpty() }
+                            .takeIf { it.isNotBlank() } ?: return@walk
+                        val token = obj.optJSONObject("onTap")
+                            ?.optJSONObject("innertubeCommand")
+                            ?.optJSONObject("continuationCommand")
+                            ?.optString("token")
+                            ?.ifBlank { null }
+                        if (seen.add(label.lowercase())) {
+                            chips += RelatedChip(
+                                label = label,
+                                selected = obj.optBoolean("selected", false),
+                                continuationToken = token,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        return chips
+    }
+
+    internal fun parseWatchNextData(next: JSONObject, currentVideoId: String): WatchNextData =
+        WatchNextData(
+            videos = parseWatchNextRecommendations(next, currentVideoId),
+            chips = parseRelatedChips(next),
+        )
+
     /**
      * Parses `youtubei/v1/next` recommendations:
      * 1. Extracts `autoplay` video (`playerOverlayAutoplayRenderer` / `autoplay.sets[0].autoplayVideo.watchEndpoint.videoId`).
@@ -969,30 +1087,7 @@ object InnerTube {
      */
     internal fun parseWatchNextRecommendations(next: JSONObject, currentVideoId: String): List<VideoItem> {
         val ordered = LinkedHashMap<String, VideoItem>()
-        runCatching {
-            val secondaryRoot = next.optJSONObject("contents")
-                ?.optJSONObject("twoColumnWatchNextResults")
-                ?.optJSONObject("secondaryResults")
-                ?.optJSONObject("secondaryResults")
-            (secondaryRoot ?: next).walk { key, obj ->
-                runCatching {
-                    when (key) {
-                        "lockupViewModel" -> {
-                            val ct = obj.optString("contentType")
-                            val isVideoLockup = ct == "LOCKUP_CONTENT_TYPE_VIDEO" || (ct.isEmpty() && obj.optString("contentId").length == 11)
-                            if (isVideoLockup && !isMembersOnly(obj) && !isLive(obj) && !isMovie(obj)) {
-                                parseLockup(obj)?.takeIf { it.id != currentVideoId }?.let { ordered[it.id] = it }
-                            }
-                        }
-                        "compactVideoRenderer", "videoRenderer" -> {
-                            if (!isMembersOnly(obj) && !isLive(obj) && !isMovie(obj)) {
-                                parseVideoRenderer(obj)?.takeIf { it.id != currentVideoId }?.let { ordered.putIfAbsent(it.id, it) }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        parseSecondaryVideos(next, currentVideoId).forEach { ordered[it.id] = it }
 
         val autoplayNode = runCatching {
             next.optJSONObject("contents")

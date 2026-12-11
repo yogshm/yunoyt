@@ -205,12 +205,15 @@ class PlaybackService : MediaSessionService() {
                 // An opened video is already loaded (the player waited for it); this resolves
                 // restored and queued items, which nobody is waiting for yet.
                 val info = BotCheck.withoutWaiting(item.mediaId) { StreamCache.getOrLoad(item.mediaId) }
+                val artworkUri = item.mediaMetadata.artworkUri
+                    ?: info.thumbnails.maxByOrNull { it.width * it.height }?.url?.toUri()
                 item.buildUpon()
                     .setUri(YouTube.watchUrl(item.mediaId))
                     .setMediaMetadata(
                         item.mediaMetadata.buildUpon()
                             .setTitle(item.mediaMetadata.title ?: info.name)
                             .setArtist(item.mediaMetadata.artist ?: info.uploaderName)
+                            .setArtworkUri(artworkUri)
                             // Kept with the saved session, so a restored queue shows lengths.
                             .setDurationMs(item.mediaMetadata.durationMs ?: info.duration.takeIf { it > 0 }?.times(1000))
                             .setMediaType(MediaMetadata.MEDIA_TYPE_VIDEO)
@@ -1009,14 +1012,19 @@ private class AutoplayForwardingPlayer(
 
     override fun getAvailableCommands(): Player.Commands {
         val base = super.getAvailableCommands()
-        return if (!super.hasNextMediaItem() && canAutoplayNext()) {
-            base.buildUpon()
-                .add(Player.COMMAND_SEEK_TO_NEXT)
-                .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
-                .build()
-        } else {
-            base
-        }
+        val addNext = !super.hasNextMediaItem() && canAutoplayNext()
+        val addPrev = !super.hasPreviousMediaItem() && AutoplayEngine.hasPreviousItem
+        if (!addNext && !addPrev) return base
+        return base.buildUpon().apply {
+            if (addNext) {
+                add(Player.COMMAND_SEEK_TO_NEXT)
+                add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+            }
+            if (addPrev) {
+                add(Player.COMMAND_SEEK_TO_PREVIOUS)
+                add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
+            }
+        }.build()
     }
 
     override fun isCommandAvailable(command: Int): Boolean {
@@ -1025,10 +1033,17 @@ private class AutoplayForwardingPlayer(
         ) {
             return true
         }
+        if (!super.hasPreviousMediaItem() && AutoplayEngine.hasPreviousItem &&
+            (command == Player.COMMAND_SEEK_TO_PREVIOUS || command == Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
+        ) {
+            return true
+        }
         return super.isCommandAvailable(command)
     }
 
     override fun hasNextMediaItem(): Boolean = super.hasNextMediaItem() || canAutoplayNext()
+
+    override fun hasPreviousMediaItem(): Boolean = super.hasPreviousMediaItem() || AutoplayEngine.hasPreviousItem
 
     override fun seekToNext() {
         if (super.hasNextMediaItem()) super.seekToNext()
@@ -1038,5 +1053,15 @@ private class AutoplayForwardingPlayer(
     override fun seekToNextMediaItem() {
         if (super.hasNextMediaItem()) super.seekToNextMediaItem()
         else if (canAutoplayNext()) preloader.triggerAutoplayAdvance(onlyIfEnded = false)
+    }
+
+    override fun seekToPrevious() {
+        if (super.hasPreviousMediaItem()) super.seekToPrevious()
+        else AutoplayEngine.skipPreviousCallback?.let { cb -> main.post(cb) }
+    }
+
+    override fun seekToPreviousMediaItem() {
+        if (super.hasPreviousMediaItem()) super.seekToPreviousMediaItem()
+        else AutoplayEngine.skipPreviousCallback?.let { cb -> main.post(cb) }
     }
 }

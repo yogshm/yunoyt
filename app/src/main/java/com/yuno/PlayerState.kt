@@ -52,8 +52,16 @@ class PlayerState(private val scope: CoroutineScope) {
         private set
     var relatedVideos by mutableStateOf<List<VideoItem>>(emptyList())
         private set
+    var relatedChips by mutableStateOf<List<InnerTube.RelatedChip>>(emptyList())
+        private set
+    var selectedRelatedChip by mutableStateOf("All")
+        private set
     var relatedLoading by mutableStateOf(false)
         private set
+    private var unfilteredRelatedVideos: List<VideoItem> = emptyList()
+    private var relatedFilterJob: Job? = null
+    var screenLocked by mutableStateOf(false)
+    var moreVideosOpen by mutableStateOf(false)
     var loading by mutableStateOf(false)
         private set
     var error by mutableStateOf<String?>(null)
@@ -379,14 +387,21 @@ class PlayerState(private val scope: CoroutineScope) {
         upNextVideo = null
         ended = false
         AutoplayEngine.clearSleepTimerEnded()
-        AutoplayEngine.recordPlayed(item.id)
+        AutoplayEngine.onVideoStarted(item.id)
+        AutoplayEngine.hasPreviousItem = hasPrevious
+        AutoplayEngine.skipPreviousCallback = { playPrevious() }
         sessionPlayedVideoIds = AutoplayEngine.sessionPlayedSnapshot
         openedAt = android.os.SystemClock.elapsedRealtime()
         Log.i("YunoTime", "open ${item.id}")
         if (startPlayback) Net.prewarmMediaConnection()
         current = item
         details = null
+        relatedFilterJob?.cancel()
+        unfilteredRelatedVideos = emptyList()
         relatedVideos = emptyList()
+        relatedChips = emptyList()
+        selectedRelatedChip = "All"
+        moreVideosOpen = false
         relatedLoading = true
         error = null
         errorDetail = null
@@ -408,11 +423,20 @@ class PlayerState(private val scope: CoroutineScope) {
         // Decouple Comments & Up Next recommendations from StreamInfo so they load immediately in parallel.
         comments.load(item.id)
         scope.launch {
-            runCatching { InnerTube.watchNextRecommendations(item.id) }
-                .onSuccess { recs ->
+            runCatching { InnerTube.watchNextData(item.id) }
+                .onSuccess { data ->
                     if (current?.id == item.id) {
-                        if (recs.isNotEmpty()) relatedVideos = recs
-                        AutoplayEngine.upNextFor(item.id)?.let { next -> upNextVideo = next }
+                        if (data.videos.isNotEmpty()) {
+                            unfilteredRelatedVideos = data.videos
+                            if (selectedRelatedChip == "All") relatedVideos = data.videos
+                        }
+                        if (data.chips.isNotEmpty()) {
+                            val hasAll = data.chips.any { it.label.equals("All", ignoreCase = true) }
+                            relatedChips = if (hasAll) data.chips else {
+                                listOf(InnerTube.RelatedChip("All", selected = true, continuationToken = null)) + data.chips
+                            }
+                        }
+                        upNextVideo = nextAutoplayTarget(item.id)
                         relatedLoading = false
                     }
                 }
@@ -427,7 +451,7 @@ class PlayerState(private val scope: CoroutineScope) {
                         if (current?.id == item.id) {
                             accountState = it
                             originalLike = it.like
-                            AutoplayEngine.upNextFor(item.id)?.let { next -> upNextVideo = next }
+                            upNextVideo = nextAutoplayTarget(item.id)
                         }
                     }
                     .onFailure { Log.w(TAG, "account state for ${item.id}", it) }
@@ -448,12 +472,13 @@ class PlayerState(private val scope: CoroutineScope) {
                     WatchHistory.record(d.item)
                     if (!d.live) {
                         if (d.related.isNotEmpty()) {
-                            if (relatedVideos.isEmpty()) relatedVideos = d.related
+                            if (unfilteredRelatedVideos.isEmpty()) unfilteredRelatedVideos = d.related
+                            if (relatedVideos.isEmpty() && selectedRelatedChip == "All") relatedVideos = d.related
                             if (AutoplayEngine.upNextFor(item.id) == null) {
-                                AutoplayEngine.putRecommendations(item.id, d.related)
+                                AutoplayEngine.putRecommendations(item.id, unfilteredRelatedVideos.ifEmpty { d.related })
                             }
                         }
-                        AutoplayEngine.upNextFor(item.id)?.let { upNextVideo = it }
+                        upNextVideo = nextAutoplayTarget(item.id)
                     }
                     relatedLoading = false
                     if (!d.playable) {
@@ -482,6 +507,8 @@ class PlayerState(private val scope: CoroutineScope) {
                 .setTitle(item.title)
                 .setArtist(item.channel)
                 .setArtworkUri(item.thumbnail?.toUri())
+                .setDurationMs(item.durationSec.takeIf { it > 0 }?.times(1000))
+                .setMediaType(MediaMetadata.MEDIA_TYPE_VIDEO)
                 .build(),
         )
         .build()
@@ -550,15 +577,17 @@ class PlayerState(private val scope: CoroutineScope) {
         continueIfEnded(player)
     }
 
-    /** The bar's Next: the queue's first video (the bar only offers it while the queue has one). */
+    /** The bar's Next: the queue's first video or the resolved Autoplay recommendation. */
     fun playNextUp() {
         if (queue.isNotEmpty()) playFromQueue(0)
+        else playAutoplayNow()
     }
 
     /** Steps back to the previously played video in the queue/history, keeping current as Next Up. */
     fun playPrevious() {
         val prev = previousItems.removeLastOrNull() ?: return
         hasPrevious = previousItems.isNotEmpty()
+        AutoplayEngine.hasPreviousItem = hasPrevious
         val player = controller
         val cur = current
         if (player != null && cur != null && player.mediaItemCount > 0) {
@@ -566,6 +595,48 @@ class PlayerState(private val scope: CoroutineScope) {
             rebuildQueue()
         }
         show(prev, startPlayback = true, recordPrevious = false)
+    }
+
+    /** Switch filter chip inside Fullscreen "More videos" drawer. */
+    fun selectRelatedChip(chip: InnerTube.RelatedChip) {
+        val id = current?.id ?: return
+        selectedRelatedChip = chip.label
+        relatedFilterJob?.cancel()
+        if (chip.label.equals("All", ignoreCase = true) || chip.continuationToken.isNullOrBlank()) {
+            relatedVideos = unfilteredRelatedVideos
+            relatedLoading = false
+            return
+        }
+        relatedLoading = true
+        relatedFilterJob = scope.launch {
+            runCatching { InnerTube.watchNextFilter(id, chip.continuationToken) }
+                .onSuccess { filtered ->
+                    if (current?.id == id && selectedRelatedChip == chip.label) {
+                        if (filtered.isNotEmpty()) relatedVideos = filtered
+                        relatedLoading = false
+                    }
+                }
+                .onFailure {
+                    if (it is CancellationException) throw it
+                    if (current?.id == id && selectedRelatedChip == chip.label) {
+                        relatedVideos = unfilteredRelatedVideos
+                        relatedLoading = false
+                    }
+                }
+        }
+    }
+
+    /** 3-tier Autoplay resolver: active Queue -> InnerTube Autoplay -> relatedVideos / StreamInfo.relatedItems. */
+    private fun nextAutoplayTarget(videoId: String): VideoItem? {
+        queue.firstOrNull()?.let { return it }
+        AutoplayEngine.upNextFor(videoId)?.let { return it }
+        val pool = unfilteredRelatedVideos.ifEmpty { relatedVideos.ifEmpty { details?.related.orEmpty() } }
+        if (pool.isNotEmpty()) {
+            AutoplayEngine.putRecommendations(videoId, pool)
+            AutoplayEngine.upNextFor(videoId)?.let { return it }
+            AutoplayEngine.pickBestNext(videoId, pool)?.let { return it }
+        }
+        return null
     }
 
     /** The chapter playing at [ms], or null when the video has none. */
@@ -595,6 +666,7 @@ class PlayerState(private val scope: CoroutineScope) {
         val player = controller ?: return
         val from = player.currentMediaItemIndex + 1
         queue = (from until player.mediaItemCount).map { i -> itemFor(player.getMediaItemAt(i)) }
+        AutoplayEngine.hasPreviousItem = hasPrevious
     }
 
     private fun itemFor(media: MediaItem): VideoItem = known[media.mediaId] ?: VideoItem(
@@ -1089,6 +1161,7 @@ class PlayerState(private val scope: CoroutineScope) {
 
     fun close() {
         loadJob?.cancel()
+        relatedFilterJob?.cancel()
         playlistQueueJob?.cancel()
         cancelAutoplayCountdown(rememberDismissal = false)
         autoplayBannerJob?.cancel()
@@ -1098,6 +1171,8 @@ class PlayerState(private val scope: CoroutineScope) {
         pendingStartMs = null
         previousItems.clear()
         hasPrevious = false
+        AutoplayEngine.hasPreviousItem = false
+        AutoplayEngine.onVideoStarted(null)
         controller?.run {
             volume = 1f
             stop()
@@ -1110,10 +1185,15 @@ class PlayerState(private val scope: CoroutineScope) {
         openingFromPage = false
         pendingPageOpen = false
         fullscreen = false
+        screenLocked = false
+        moreVideosOpen = false
         sheet = null
         current = null
         details = null
+        unfilteredRelatedVideos = emptyList()
         relatedVideos = emptyList()
+        relatedChips = emptyList()
+        selectedRelatedChip = "All"
         relatedLoading = false
         error = null
         errorDetail = null
@@ -1202,7 +1282,7 @@ class PlayerState(private val scope: CoroutineScope) {
         speed = player.playbackParameters.speed
         val id = current?.id
         if (id != null && queue.isEmpty() && upNextVideo == null) {
-            AutoplayEngine.upNextFor(id)?.let { upNextVideo = it }
+            nextAutoplayTarget(id)?.let { upNextVideo = it }
         }
         applyVideoTrack()
     }
@@ -1238,7 +1318,7 @@ class PlayerState(private val scope: CoroutineScope) {
 
     fun playAutoplayNow() {
         val id = current?.id ?: return
-        val next = upNextVideo ?: AutoplayEngine.upNextFor(id) ?: return
+        val next = upNextVideo ?: nextAutoplayTarget(id) ?: return
         cancelAutoplayCountdown(rememberDismissal = false)
         AutoplayEngine.recordPlayed(id)
         AutoplayEngine.recordPlayed(next.id)
@@ -1253,9 +1333,12 @@ class PlayerState(private val scope: CoroutineScope) {
         if (autoplayCancelledForId == id || AutoplayEngine.wasStoppedBySleepTimer(id)) return
         if (autoplayCountdownJob?.isActive == true) return
         autoplayCountdownJob = scope.launch {
-            var next = upNextVideo ?: AutoplayEngine.upNextFor(id)
+            var next = upNextVideo ?: nextAutoplayTarget(id)
             if (next == null) {
                 next = withContext(Dispatchers.IO) { AutoplayEngine.resolveNextBlocking(id) }
+            }
+            if (next == null) {
+                next = nextAutoplayTarget(id)
             }
             if (next == null || current?.id != id || !ended || !AutoplayEnabled.on || queue.isNotEmpty()) {
                 autoplayCountdown = 0
