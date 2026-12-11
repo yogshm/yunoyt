@@ -71,11 +71,13 @@ object CommentFeed {
         }.getOrNull()
         if (raw != null && (raw.disabled || raw.comments.isNotEmpty())) return@withContext raw
 
-        // Fallback to NewPipeExtractor v0.27.1 CommentsInfo if raw InnerTube parsing returns empty/fails.
-        val info = org.schabi.newpipe.extractor.comments.CommentsInfo.getInfo(
-            org.schabi.newpipe.extractor.ServiceList.YouTube,
-            YouTube.watchUrl(videoId),
-        )
+        // Fallback to NewPipeExtractor CommentsInfo if raw InnerTube parsing returns empty/fails.
+        val info = runCatching {
+            org.schabi.newpipe.extractor.comments.CommentsInfo.getInfo(
+                org.schabi.newpipe.extractor.ServiceList.YouTube,
+                YouTube.watchUrl(videoId),
+            )
+        }.getOrNull() ?: return@withContext raw ?: CommentsPage(emptyList(), total = 0, disabled = false, next = null)
         val comments = info.relatedItems.orEmpty().mapNotNull { item ->
             val id = item.commentId?.ifBlank { null } ?: return@mapNotNull null
             val avatar = item.uploaderAvatars.orEmpty().lastOrNull()?.url?.let {
@@ -88,7 +90,7 @@ object CommentFeed {
                 author = item.uploaderName.orEmpty(),
                 channelId = channelId,
                 avatar = avatar,
-                text = item.commentText?.content()?.orEmpty()?.trim().orEmpty(),
+                text = item.commentText?.content?.trim().orEmpty(),
                 likes = item.likeCount.coerceAtLeast(0),
                 ago = item.textualUploadDate?.ifBlank { null },
                 pinned = item.isPinned,

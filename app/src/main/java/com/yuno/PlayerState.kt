@@ -57,6 +57,8 @@ class PlayerState(private val scope: CoroutineScope) {
     var loading by mutableStateOf(false)
         private set
     var error by mutableStateOf<String?>(null)
+    var errorDetail by mutableStateOf<String?>(null)
+        private set
     /** YouTube asked the player to confirm it isn't a bot ([SignInConfirmNotBotException]). */
     var botCheck by mutableStateOf(false)
         private set
@@ -387,6 +389,7 @@ class PlayerState(private val scope: CoroutineScope) {
         relatedVideos = emptyList()
         relatedLoading = true
         error = null
+        errorDetail = null
         botCheck = false
         firstFrameRendered = false
         videoAspect = 16f / 9f
@@ -453,8 +456,10 @@ class PlayerState(private val scope: CoroutineScope) {
                         AutoplayEngine.upNextFor(item.id)?.let { upNextVideo = it }
                     }
                     relatedLoading = false
-                    if (!d.playable) error = "No playable stream was found for this video."
-                    else if (startPlayback) startPlayback(d.item)
+                    if (!d.playable) {
+                        error = "No playable stream was found for this video."
+                        errorDetail = "No playable progressive/DASH stream"
+                    } else if (startPlayback) startPlayback(d.item)
                 }
                 .onFailure {
                     // Cancelled by the next open (a bot-check wait can last ~40 s): this
@@ -463,6 +468,7 @@ class PlayerState(private val scope: CoroutineScope) {
                     Log.w(TAG, "details failed for ${item.id}", it)
                     botCheck = it is org.schabi.newpipe.extractor.exceptions.SignInConfirmNotBotException
                     error = YouTube.friendlyError(it)
+                    errorDetail = sanitizeErrorDetail(it)
                     relatedLoading = false
                 }
             loading = false
@@ -1110,6 +1116,7 @@ class PlayerState(private val scope: CoroutineScope) {
         relatedVideos = emptyList()
         relatedLoading = false
         error = null
+        errorDetail = null
         botCheck = false
         loading = false
         blankUntilFrame = false
@@ -1309,7 +1316,7 @@ class PlayerState(private val scope: CoroutineScope) {
             ended = playbackState == Player.STATE_ENDED && controller?.isPlaying != true
             if (playbackState == Player.STATE_READY) {
                 suppressBufferingForVideoResume = false
-                if (error != null) error = null
+                if (error != null) { error = null; errorDetail = null }
                 cancelAutoplayCountdown(rememberDismissal = false)
             } else if (playbackState == Player.STATE_ENDED) {
                 maybeStartAutoplayCountdown()
@@ -1343,6 +1350,7 @@ class PlayerState(private val scope: CoroutineScope) {
                 PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS -> "YouTube refused the stream. Try again."
                 else -> "This video couldn't be played."
             }
+            errorDetail = (e.errorCodeName + (status?.let { " (HTTP $it)" } ?: "")).take(120)
         }
     }
 
@@ -1422,3 +1430,9 @@ val PlayerSheet?.isPanel: Boolean get() = this == PlayerSheet.Comments || this =
 private const val TAG = "Yuno"
 /** The video track drops in the background only after this long; quick app switches keep video loaded. */
 private const val BACKGROUND_VIDEO_OFF_DELAY_MS = 2_000L
+
+private fun sanitizeErrorDetail(t: Throwable): String {
+    val msg = t.message?.replace(Regex("https?://\\S+"), "[url]")?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
+    val name = t.javaClass.simpleName.ifBlank { "Error" }
+    return (if (msg.isNotEmpty()) "$name: $msg" else name).take(120)
+}

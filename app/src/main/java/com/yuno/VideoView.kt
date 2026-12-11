@@ -1573,6 +1573,18 @@ private fun BoxScope.ErrorPanel(message: String, state: PlayerState, onCollapse:
                 ) { Text(stringResource(R.string.video_open_in_youtube), color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1) }
             }
         }
+        state.errorDetail?.takeIf { it.isNotBlank() }?.let { detail ->
+            Spacer(Modifier.height(10.dp))
+            Text(
+                text = detail.take(120),
+                color = Color.White.copy(alpha = 0.62f),
+                fontSize = 11.sp,
+                lineHeight = 14.sp,
+                textAlign = TextAlign.Center,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 

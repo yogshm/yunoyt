@@ -17,21 +17,32 @@ object Net {
     val client: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .protocols(listOf(okhttp3.Protocol.HTTP_2, okhttp3.Protocol.HTTP_1_1))
-            .connectTimeout(12, TimeUnit.SECONDS)
+            .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
-            .retryOnConnectionFailure(true)
-            // Keep HTTP/2 and media connections warm across videos for fast-start playback.
-            .connectionPool(okhttp3.ConnectionPool(16, 5, TimeUnit.MINUTES))
+            // Keep HTTP/2 & TLS connections to YouTube and media hosts warm across videos.
+            .connectionPool(okhttp3.ConnectionPool(10, 5, TimeUnit.MINUTES))
             .build()
     }
 
-    /** Dedicated short-timeout client for lightweight startup / config checks (never blocks feeds). */
+    /** Short-timeout client for lightweight startup / config checks so feeds never block. */
     val quickClient: OkHttpClient by lazy {
         client.newBuilder()
             .connectTimeout(3, TimeUnit.SECONDS)
             .readTimeout(3, TimeUnit.SECONDS)
             .callTimeout(3, TimeUnit.SECONDS)
             .build()
+    }
+
+    /** Non-blocking DNS + TLS + HTTP/2 warm-up at app start before the first video tap. */
+    fun prewarmYouTube() {
+        runCatching {
+            val request = okhttp3.Request.Builder()
+                .url("https://www.youtube.com/generate_204")
+                .head()
+                .header("User-Agent", USER_AGENT)
+                .build()
+            quickClient.newCall(request).execute().close()
+        }
     }
 
     /** The video-server host YouTube last handed out; usually the same one next time. */
@@ -56,61 +67,28 @@ object Net {
     }
 }
 
-/** Bridges NewPipeExtractor's HTTP abstraction onto OkHttp without corrupting v0.27.1 headers. */
+/** Bridges NewPipeExtractor's HTTP abstraction onto OkHttp. */
 class NewPipeDownloader private constructor(private val client: OkHttpClient) : Downloader() {
 
     override fun execute(request: Request): Response {
         val body = request.dataToSend()?.toRequestBody()
-        val parsedUrl = request.url().toHttpUrlOrNull()
-        val host = parsedUrl?.host.orEmpty()
         val builder = okhttp3.Request.Builder()
             .method(request.httpMethod(), body)
             .url(request.url())
-
-        val hasUa = request.headers().keys.any { it.equals("User-Agent", ignoreCase = true) }
-        if (!hasUa) {
-            builder.header("User-Agent", Net.USER_AGENT)
-        }
+            .addHeader("User-Agent", Net.USER_AGENT)
         request.headers().forEach { (name, values) ->
             builder.removeHeader(name)
             values.forEach { builder.addHeader(name, it) }
         }
-
-        // Only attach full YouTube session cookies + SAPISIDHASH for web YouTube requests when signed in.
-        // Non-browser extractor clients (VISIONOS=101, IOS=5, ANDROID=3, TVHTML5=7) stay clean anonymous.
-        val clientId = request.headers().entries
-            .firstOrNull { it.key.equals("X-YouTube-Client-Name", ignoreCase = true) }
-            ?.value?.firstOrNull()
-        val isWebClient = clientId == null || clientId == "1" || clientId == "2"
-        val isYouTubeHost = host.endsWith("youtube.com") || host.endsWith("youtubei.googleapis.com")
-        val hasCookie = request.headers().keys.any { it.equals("Cookie", ignoreCase = true) }
-        if (isYouTubeHost && isWebClient && !hasCookie && Account.signedIn && Account.hasValidSessionCookies()) {
-            val cookie = Account.cookieHeader()
-            val auth = Account.authorization()
-            if (cookie.isNotEmpty() && auth != null) {
-                builder.header("Cookie", cookie)
-                if ("youtubei" in request.url()) {
-                    builder.header("Authorization", auth)
-                    builder.header("Origin", Account.ORIGIN)
-                    builder.header("X-Origin", Account.ORIGIN)
-                }
-            }
-        }
-
         client.newCall(builder.build()).execute().use { response ->
             // YouTube answers rate-limited clients with 429 + a captcha page.
             if (response.code == 429) throw ReCaptchaException("reCaptcha challenge requested", request.url())
             val text = response.body?.string()
-            val finalBody = if (response.isSuccessful && PlayerFallback.handles(request.url())) {
-                PlayerFallback.substitute(request.url(), request.dataToSend(), text)
-            } else {
-                text
-            }
             return Response(
                 response.code,
                 response.message,
                 response.headers.toMultimap(),
-                finalBody,
+                if (PlayerFallback.handles(request.url())) PlayerFallback.substitute(request.url(), request.dataToSend(), text) else text,
                 response.request.url.toString(),
             )
         }

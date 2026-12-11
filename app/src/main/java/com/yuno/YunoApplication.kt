@@ -4,7 +4,10 @@ import android.app.Application
 import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.memory.MemoryCache
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import org.schabi.newpipe.extractor.NewPipe
+import org.schabi.newpipe.extractor.services.youtube.extractors.YoutubeStreamExtractor
 
 class YunoApplication : Application(), ImageLoaderFactory {
 
@@ -18,6 +21,10 @@ class YunoApplication : Application(), ImageLoaderFactory {
         // First: everything below may already word something (str()).
         AppLanguage.init(this)
         NewPipe.init(NewPipeDownloader.instance)
+        YoutubeStreamExtractor.setFetchIosClient(false)
+        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO).launch {
+            Net.prewarmYouTube()
+        }
         ThemeSettings.init(this)
         ChannelColorSetting.init(this)
         Onboarding.init(this)

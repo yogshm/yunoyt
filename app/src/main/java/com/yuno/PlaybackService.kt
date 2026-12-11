@@ -747,9 +747,9 @@ private class StableVolumeController(private val player: ExoPlayer) : Player.Lis
             else -> 0
         }
         val sid = player.audioSessionId
-        if (targetGainMb <= 0 || sid == C.AUDIO_SESSION_ID_UNSET || sid == 0) {
+        if (targetGainMb <= 0 || sid == C.AUDIO_SESSION_ID_UNSET || sid <= 0) {
             runCatching { enhancer?.enabled = false }
-            if (sid == C.AUDIO_SESSION_ID_UNSET || sid == 0) release()
+            if (sid == C.AUDIO_SESSION_ID_UNSET || sid <= 0) release()
             return
         }
         if (enhancer != null && attachedSessionId == sid) {
@@ -880,7 +880,7 @@ private class QueuePreloader(
             val dur = player.duration
             val pos = player.currentPosition
             val currentId = player.currentMediaItem?.mediaId?.ifBlank { null }
-            if (dur > 0 && dur - pos in 1_000L..25_000L) {
+            if (dur > 0 && dur - pos in 1_000L..16_000L) {
                 if (player.hasNextMediaItem()) {
                     val nextIndex = player.nextMediaItemIndex
                     if (nextIndex in 0 until player.mediaItemCount) {
@@ -892,7 +892,7 @@ private class QueuePreloader(
                         }
                     }
                 } else if (AutoplayEnabled.on && !player.isCurrentMediaItemLive && currentId != null &&
-                    BotCheck.waiting == null && StreamRecovery.recovering == null
+                    player.playerError == null && BotCheck.waiting == null && StreamRecovery.recovering == null
                 ) {
                     if (lastAutoplayResolvedForId != currentId) {
                         lastAutoplayResolvedForId = currentId
