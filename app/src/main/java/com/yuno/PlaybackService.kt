@@ -12,9 +12,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.Timeline
 import androidx.media3.common.Player
 import androidx.annotation.OptIn
+import androidx.core.net.toUri
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -125,13 +127,20 @@ class PlaybackService : MediaSessionService() {
         stableVolume = StableVolumeController(player).also {
             player.addListener(it)
             StableVolume.onChanged = { _ -> it.sync() }
+            PlayerAudioEngine.onBoostChanged = { it.sync() }
         }
         sleepTimer = SleepTimerController(player).also {
             player.addListener(it)
             SleepTimer.onChanged = { it.sync() }
         }
-        queuePreloader = QueuePreloader(player).also(player::addListener)
-        session = MediaSession.Builder(this, player)
+        val preloader = QueuePreloader(player, resolver).also {
+            queuePreloader = it
+            player.addListener(it)
+        }
+        val forwarder = AutoplayForwardingPlayer(player, preloader)
+        sessionPlayer = forwarder
+        AutoplayEnabled.onChanged = { forwarder.notifyCommandsChanged() }
+        session = MediaSession.Builder(this, forwarder)
             .setSessionActivity(openApp)
             .setCallback(SessionCallback())
             .build()
@@ -159,10 +168,14 @@ class PlaybackService : MediaSessionService() {
     private var stableVolume: StableVolumeController? = null
     private var sleepTimer: SleepTimerController? = null
     private var queuePreloader: QueuePreloader? = null
+    private var sessionPlayer: AutoplayForwardingPlayer? = null
 
     override fun onDestroy() {
         StableVolume.onChanged = null
+        PlayerAudioEngine.onBoostChanged = null
+        PlayerAudioEngine.setUltraBoostMb(0)
         SleepTimer.onChanged = null
+        AutoplayEnabled.onChanged = null
         stableVolume?.release()
         sleepTimer?.release()
         queuePreloader?.release()
@@ -715,20 +728,30 @@ private class StableVolumeController(private val player: ExoPlayer) : Player.Lis
     }
 
     fun sync() {
-        val want = StableVolume.on
+        val ultraMb = PlayerAudioEngine.ultraBoostMb
+        val targetGainMb = when {
+            ultraMb > 0 && StableVolume.on -> minOf(1400, 400 + ultraMb)
+            ultraMb > 0 -> ultraMb
+            StableVolume.on -> 650
+            else -> 0
+        }
         val sid = player.audioSessionId
-        if (!want || sid == C.AUDIO_SESSION_ID_UNSET || sid == 0) {
-            release()
+        if (targetGainMb <= 0 || sid == C.AUDIO_SESSION_ID_UNSET || sid == 0) {
+            runCatching { enhancer?.enabled = false }
+            if (sid == C.AUDIO_SESSION_ID_UNSET || sid == 0) release()
             return
         }
         if (enhancer != null && attachedSessionId == sid) {
-            runCatching { enhancer?.enabled = true }
+            runCatching {
+                enhancer?.setTargetGain(targetGainMb)
+                enhancer?.enabled = true
+            }
             return
         }
         release()
         runCatching {
             enhancer = android.media.audiofx.LoudnessEnhancer(sid).apply {
-                setTargetGain(650)
+                setTargetGain(targetGainMb)
                 enabled = true
             }
             attachedSessionId = sid
@@ -773,6 +796,7 @@ private class SleepTimerController(private val player: ExoPlayer) : Player.Liste
 
     override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
         if (SleepTimer.mode == SleepTimer.Mode.EndOfVideo && reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
+            AutoplayEngine.markSleepTimerEnded(mediaItem?.mediaId)
             player.pause()
             SleepTimer.cancel()
         }
@@ -780,6 +804,7 @@ private class SleepTimerController(private val player: ExoPlayer) : Player.Liste
 
     override fun onPlaybackStateChanged(playbackState: Int) {
         if (SleepTimer.mode == SleepTimer.Mode.EndOfVideo && playbackState == Player.STATE_ENDED) {
+            AutoplayEngine.markSleepTimerEnded(player.currentMediaItem?.mediaId)
             player.pause()
             SleepTimer.cancel()
         }
@@ -824,25 +849,48 @@ private class SleepTimerController(private val player: ExoPlayer) : Player.Liste
 }
 
 /**
- * Pre-resolves stream metadata for the next queued video ~20 seconds before the current one finishes
- * so transitioning to the next video starts instantly.
+ * Pre-resolves stream metadata for the next queued (or Autoplay) video ~20 seconds before the current
+ * one finishes, and handles seamless Autoplay in background / locked-screen / floating mini player mode
+ * plus MediaSession lock-screen Skip-to-Next actions.
  */
-private class QueuePreloader(private val player: ExoPlayer) : Player.Listener {
+@OptIn(UnstableApi::class)
+private class QueuePreloader(
+    private val player: ExoPlayer,
+    private val io: java.util.concurrent.Executor,
+) : Player.Listener {
     private val main = Handler(Looper.getMainLooper())
     private var lastPrefetchedId: String? = null
+    private var lastAutoplayResolvedForId: String? = null
+    private var advancingForId: String? = null
+
     private val poll = object : Runnable {
         override fun run() {
             if (!player.isPlaying) return
             val dur = player.duration
             val pos = player.currentPosition
-            if (dur > 0 && dur - pos in 1_000L..22_000L && player.hasNextMediaItem()) {
-                val nextIndex = player.nextMediaItemIndex
-                if (nextIndex in 0 until player.mediaItemCount) {
-                    val nextId = player.getMediaItemAt(nextIndex).mediaId
-                    if (nextId.isNotBlank() && nextId != lastPrefetchedId) {
-                        lastPrefetchedId = nextId
-                        StreamCache.prefetch(nextId)
-                        Net.prewarmMediaConnection()
+            val currentId = player.currentMediaItem?.mediaId?.ifBlank { null }
+            if (dur > 0 && dur - pos in 1_000L..25_000L) {
+                if (player.hasNextMediaItem()) {
+                    val nextIndex = player.nextMediaItemIndex
+                    if (nextIndex in 0 until player.mediaItemCount) {
+                        val nextId = player.getMediaItemAt(nextIndex).mediaId
+                        if (nextId.isNotBlank() && nextId != lastPrefetchedId) {
+                            lastPrefetchedId = nextId
+                            StreamCache.prefetch(nextId)
+                            Net.prewarmMediaConnection()
+                        }
+                    }
+                } else if (AutoplayEnabled.on && !player.isCurrentMediaItemLive && currentId != null) {
+                    if (lastAutoplayResolvedForId != currentId) {
+                        lastAutoplayResolvedForId = currentId
+                        io.execute {
+                            val next = AutoplayEngine.resolveNextBlocking(currentId)
+                            if (next != null) {
+                                lastPrefetchedId = next.id
+                                StreamCache.prefetch(next.id)
+                                Net.prewarmMediaConnection()
+                            }
+                        }
                     }
                 }
             }
@@ -857,9 +905,125 @@ private class QueuePreloader(private val player: ExoPlayer) : Player.Listener {
 
     override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
         lastPrefetchedId = null
+        lastAutoplayResolvedForId = null
+        advancingForId = null
+        AutoplayEngine.clearSleepTimerEnded()
+        mediaItem?.mediaId?.takeIf { it.isNotBlank() }?.let(AutoplayEngine::recordPlayed)
+    }
+
+    override fun onPlaybackStateChanged(playbackState: Int) {
+        if (playbackState != Player.STATE_ENDED) return
+        val currentId = player.currentMediaItem?.mediaId?.ifBlank { null } ?: return
+        if (player.hasNextMediaItem()) return
+        if (!AutoplayEnabled.on || player.isCurrentMediaItemLive) return
+        if (AutoplayEngine.wasStoppedBySleepTimer(currentId)) return
+        // Foreground Portrait/Fullscreen uses the interactive 5s "Up Next" countdown card instead.
+        if (AutoplayEngine.isForegroundExpandedPlayer) return
+        triggerAutoplayAdvance(onlyIfEnded = true)
+    }
+
+    fun triggerAutoplayAdvance(onlyIfEnded: Boolean) {
+        val currentId = player.currentMediaItem?.mediaId?.ifBlank { null } ?: return
+        if (advancingForId == currentId) return
+        advancingForId = currentId
+        io.execute {
+            val next = AutoplayEngine.resolveNextBlocking(currentId)
+            main.post {
+                if (advancingForId == currentId) advancingForId = null
+                if (next == null) return@post
+                if (player.currentMediaItem?.mediaId != currentId) return@post
+                if (onlyIfEnded && (player.playbackState != Player.STATE_ENDED || AutoplayEngine.isForegroundExpandedPlayer)) return@post
+                if (AutoplayEngine.wasStoppedBySleepTimer(currentId)) return@post
+                if (!AutoplayEnabled.on && onlyIfEnded) return@post
+                AutoplayEngine.recordPlayed(currentId)
+                AutoplayEngine.recordPlayed(next.id)
+                val item = MediaItem.Builder()
+                    .setMediaId(next.id)
+                    .setUri(YouTube.watchUrl(next.id))
+                    .setMediaMetadata(
+                        MediaMetadata.Builder()
+                            .setTitle(next.title)
+                            .setArtist(next.channel)
+                            .setArtworkUri(next.thumbnail?.toUri())
+                            .setDurationMs(next.durationSec.takeIf { it > 0 }?.times(1000))
+                            .setMediaType(MediaMetadata.MEDIA_TYPE_VIDEO)
+                            .build(),
+                    )
+                    .build()
+                player.setMediaItem(item, 0L)
+                player.prepare()
+                player.play()
+            }
+        }
     }
 
     fun release() {
         main.removeCallbacksAndMessages(null)
+    }
+}
+
+/**
+ * Exposes `COMMAND_SEEK_TO_NEXT` on lock screen / media notifications whenever Autoplay is enabled
+ * and no queue/playlist item follows, jumping straight to YouTube's Autoplay recommendation.
+ */
+@OptIn(UnstableApi::class)
+private class AutoplayForwardingPlayer(
+    private val delegate: ExoPlayer,
+    private val preloader: QueuePreloader,
+) : ForwardingPlayer(delegate) {
+    private val main = Handler(Looper.getMainLooper())
+    private val listeners = java.util.concurrent.CopyOnWriteArrayList<Player.Listener>()
+
+    private fun canAutoplayNext(): Boolean =
+        AutoplayEnabled.on && !delegate.isCurrentMediaItemLive && delegate.mediaItemCount > 0
+
+    override fun addListener(listener: Player.Listener) {
+        listeners.addIfAbsent(listener)
+        super.addListener(listener)
+    }
+
+    override fun removeListener(listener: Player.Listener) {
+        listeners.remove(listener)
+        super.removeListener(listener)
+    }
+
+    fun notifyCommandsChanged() {
+        main.post {
+            val cmds = availableCommands
+            listeners.forEach { it.onAvailableCommandsChanged(cmds) }
+        }
+    }
+
+    override fun getAvailableCommands(): Player.Commands {
+        val base = super.getAvailableCommands()
+        return if (!super.hasNextMediaItem() && canAutoplayNext()) {
+            base.buildUpon()
+                .add(Player.COMMAND_SEEK_TO_NEXT)
+                .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+                .build()
+        } else {
+            base
+        }
+    }
+
+    override fun isCommandAvailable(command: Int): Boolean {
+        if (!super.hasNextMediaItem() && canAutoplayNext() &&
+            (command == Player.COMMAND_SEEK_TO_NEXT || command == Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+        ) {
+            return true
+        }
+        return super.isCommandAvailable(command)
+    }
+
+    override fun hasNextMediaItem(): Boolean = super.hasNextMediaItem() || canAutoplayNext()
+
+    override fun seekToNext() {
+        if (super.hasNextMediaItem()) super.seekToNext()
+        else if (canAutoplayNext()) preloader.triggerAutoplayAdvance(onlyIfEnded = false)
+    }
+
+    override fun seekToNextMediaItem() {
+        if (super.hasNextMediaItem()) super.seekToNextMediaItem()
+        else if (canAutoplayNext()) preloader.triggerAutoplayAdvance(onlyIfEnded = false)
     }
 }

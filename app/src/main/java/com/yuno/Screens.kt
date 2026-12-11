@@ -96,156 +96,30 @@ fun HomeScreen(
     scrollToTop: Int = 0,
     pullState: BarPullRefreshState? = null,
 ) {
-    // Guest or signed in: same Home feed. Signed out uses an anonymous visitor; sign-in swaps
-    // to the account's recommendations after [LibraryData.reset].
+    // Guest or signed in: same Home feed. Active recommendation chip token loads via InnerTube.
     val signedIn = Account.signedIn
-    LaunchedEffect(signedIn) { lib.home.ensureLoaded() }
-    val chips = lib.home.chips
-    if (chips.size > 1) {
-        HomeChipPager(lib, chips, contentPadding, onOpen, scrollToTop, pullState)
-    } else {
-        val listState = lib.home.scroll
-        // The bar itself is the refresh control. Other feeds still use the circular indicator.
-        BarPullRefresh(refreshing = lib.home.refreshing, onRefresh = lib.home::refresh, state = pullState) {
-            Box(Modifier.fillMaxSize()) {
-                FeedList(
-                    lib.home,
-                    contentPadding.withTop(pageContentTop() + 46.dp),
-                    onOpen,
-                    header = { item(key = "page-title") { LargePageBrandMark() } },
-                    scrollToTop = scrollToTop,
-                    pullToRefresh = false,
-                    listState = listState,
-                )
-                PageTopFade(listState)
-            }
+    val activeToken = lib.activeHomeChipToken
+    val activeChip = lib.home.chips.firstOrNull { it.token == activeToken }
+    val feed = if (activeChip != null) lib.category(activeChip) else lib.home
+    LaunchedEffect(signedIn, activeToken) {
+        if (activeChip != null) {
+            feed.ensureLoaded()
+        } else {
+            lib.home.ensureLoaded()
         }
     }
-}
-
-/**
- * Home's categories, paged like a channel: the wordmark and the tabs stay put while the
- * lists swipe, and they scroll away with whichever list is on screen.
- */
-@Composable
-private fun HomeChipPager(
-    lib: LibraryData,
-    chips: List<FeedChip>,
-    contentPadding: PaddingValues,
-    onOpen: (VideoItem) -> Unit,
-    scrollToTop: Int,
-    pullState: BarPullRefreshState?,
-) {
-    val scope = rememberCoroutineScope()
-    val pager = rememberPagerState(
-        initialPage = lib.homePage.coerceIn(0, (chips.size - 1).coerceAtLeast(0)),
-    ) { chips.size }
-    LaunchedEffect(lib.homePage, chips.size) {
-        if (chips.isEmpty()) return@LaunchedEffect
-        val target = lib.homePage.coerceIn(0, chips.lastIndex)
-        if (pager.currentPage != target && !pager.isScrollInProgress) {
-            pager.animateScrollToPage(target)
-        }
-    }
-    fun openedScroll(chip: FeedChip) = lib.feedIfOpen(chip)?.scroll
-    // A sideways move stays level. The page sliding in is put at the same scroll as the one
-    // you left, including when that one is scrolled down past the wordmark.
-    var capturedFrom by remember { mutableIntStateOf(-1) }
-    var anchorIndex by remember { mutableIntStateOf(0) }
-    var anchorOffset by remember { mutableIntStateOf(0) }
-    SideEffect {
-        val swiping = pager.isScrollInProgress
-        if (!swiping) {
-            capturedFrom = -1
-            return@SideEffect
-        }
-        val fromPage = pager.settledPage.coerceIn(0, chips.lastIndex)
-        if (capturedFrom != fromPage) {
-            capturedFrom = fromPage
-            val from = chips.getOrNull(fromPage)?.let { openedScroll(it) } ?: return@SideEffect
-            anchorIndex = from.firstVisibleItemIndex
-            anchorOffset = from.firstVisibleItemScrollOffset
-        }
-        chips.forEachIndexed { index, chip ->
-            if (index == fromPage) return@forEachIndexed
-            val list = openedScroll(chip) ?: return@forEachIndexed
-            if (list.firstVisibleItemIndex != anchorIndex || list.firstVisibleItemScrollOffset != anchorOffset) {
-                list.requestScrollToItem(anchorIndex, anchorOffset)
-            }
-        }
-    }
-    // The tab you stop on glides back to the top. A second swipe cancels the one in between,
-    // so only the page you actually land on keeps scrolling.
-    LaunchedEffect(chips) {
-        var seen = pager.settledPage
-        snapshotFlow { pager.isScrollInProgress to pager.settledPage }
-            .collectLatest { (moving, page) ->
-                if (moving || page == seen) return@collectLatest
-                seen = page
-                lib.homePage = page
-                val chip = chips.getOrNull(page) ?: return@collectLatest
-                val list = openedScroll(chip) ?: return@collectLatest
-                if (list.firstVisibleItemIndex == 0 && list.firstVisibleItemScrollOffset == 0) return@collectLatest
-                list.animateScrollToItem(0)
-            }
-    }
-    val follow = if (pager.isScrollInProgress) pager.settledPage else pager.currentPage
-    val followChip = chips.getOrNull(follow.coerceIn(0, chips.lastIndex))
-    val active = chips.getOrNull(pager.settledPage.coerceIn(0, chips.lastIndex))
-    val activeFeed = if (active == null || active.token == null) lib.home else lib.category(active)
-    var headerPx by remember { mutableIntStateOf(0) }
-    val followList = followChip?.let { if (it.token == null) lib.home.scroll else lib.category(it).scroll }
-    val scrollPx = when {
-        followList == null || headerPx <= 0 -> 0
-        followList.firstVisibleItemIndex > 0 -> headerPx
-        else -> followList.firstVisibleItemScrollOffset.coerceAtMost(headerPx)
-    }
-    val top = pageContentTop() + 46.dp
-    BarPullRefresh(refreshing = activeFeed.refreshing, onRefresh = activeFeed::refresh, state = pullState) {
-        // The list is composed only after the header is measured, so its spacer is never 0.
-        // A spacer that grows after the videos have laid out shoves the scroll down for a frame.
-        SubcomposeLayout(Modifier.fillMaxSize().clipToBounds()) { constraints ->
-            val loose = constraints.copy(minWidth = 0, minHeight = 0)
-            val header = subcompose("header") {
-                Column(Modifier.fillMaxWidth()) {
-                    Spacer(Modifier.height(top))
-                    LargePageBrandMark(contentGap = 4.dp)
-                    HomeChips(chips, pager.currentPage) { index ->
-                        if (index != pager.currentPage) scope.launch { pager.animateScrollToPage(index) }
-                    }
-                }
-            }.first().measure(loose)
-            if (headerPx != header.height) headerPx = header.height
-            val headerDp = header.height.toDp()
-            val body = subcompose("body") {
-                HorizontalPager(
-                    state = pager,
-                    modifier = Modifier.fillMaxSize(),
-                    verticalAlignment = Alignment.Top,
-                    beyondViewportPageCount = 1,
-                ) { page ->
-                    val chip = chips[page]
-                    val feed = if (chip.token == null) lib.home else lib.category(chip)
-                    LaunchedEffect(chip.token) { feed.ensureLoaded() }
-                    FeedList(
-                        feed,
-                        contentPadding.withTop(0.dp),
-                        onOpen,
-                        header = { item(key = "home-head") { Spacer(Modifier.height(headerDp)) } },
-                        scrollToTop = scrollToTop,
-                        pullToRefresh = false,
-                        listState = feed.scroll,
-                    )
-                }
-            }.first().measure(constraints)
-            val fade = subcompose("fade") {
-                PageTopFade(followList ?: lib.home.scroll)
-            }.first().measure(loose)
-            layout(constraints.maxWidth, constraints.maxHeight) {
-                body.place(0, 0)
-                header.place(0, -scrollPx)
-                fade.place(0, 0)
-            }
+    val listState = feed.scroll
+    BarPullRefresh(refreshing = feed.refreshing, onRefresh = feed::refresh, state = pullState) {
+        Box(Modifier.fillMaxSize()) {
+            FeedList(
+                feed,
+                contentPadding.withTop(topChipsHeaderHeight() + 6.dp),
+                onOpen,
+                scrollToTop = scrollToTop,
+                pullToRefresh = false,
+                listState = listState,
+            )
+            PageTopFade(listState)
         }
     }
 }
@@ -270,7 +144,7 @@ fun SubscriptionsScreen(
         }
     }
     val listState = lib.subscriptions.scroll
-    val top = pageContentTop() + 46.dp + 46.dp
+    val top = topChipsHeaderHeight() + 6.dp + 46.dp
     val showStrip = signedIn && lib.channels.isNotEmpty()
     if (!signedIn) {
         Box(Modifier.fillMaxSize()) {
@@ -311,25 +185,6 @@ fun SubscriptionsScreen(
             )
             PageTopFade(listState)
         }
-    }
-}
-
-/** Home's recommendation tabs. The channel page's tab row. It scrolls away with the open list. */
-@Composable
-private fun HomeChips(chips: List<FeedChip>, selected: Int, onPick: (Int) -> Unit) {
-    val scheme = MaterialTheme.colorScheme
-    val palette = ArtworkPalette(
-        background = scheme.background,
-        wash = scheme.background,
-        elevated = scheme.surfaceVariant,
-        accent = scheme.primary,
-        onBackground = scheme.onBackground,
-        onBackgroundVariant = scheme.onSurfaceVariant,
-        divider = scheme.outlineVariant,
-    )
-    Column(Modifier.fillMaxWidth()) {
-        ChannelTabRow(selected.coerceIn(0, chips.lastIndex), chips.map { it.title }, palette, onPick)
-        Spacer(Modifier.height(PageGutter))
     }
 }
 

@@ -531,7 +531,7 @@ private fun VideoStage(
             // the tapped thumbnail. A mini-player expand still waits for that slot,
             // and for a measurement taken after the sheet has actually been placed.
             val pageOpen = state.openingFromPage
-            if ((sheetMotion.placed || pageOpen) && (pageOpen || dock.miniArtOnScreen() != null)) dock.notePose()
+            if (dock.openFraction() >= 0.99f || ((sheetMotion.placed || pageOpen) && (pageOpen || dock.miniArtOnScreen() != null))) dock.notePose()
         }
         .graphicsLayer {
             // Rubber band: up to 6% bigger, ever more slowly, growing down from the top edge.
@@ -575,7 +575,12 @@ private fun VideoStage(
     }
     // Controls appear only once the video has nearly landed.
     val controlsAlpha = { ramp(progress(), 0.7f) }
-    val flying by remember { derivedStateOf { dock.poseReady && dock.openFraction() > 0f } }
+    val flying by remember {
+        derivedStateOf {
+            (dock.openFraction() >= 0.99f && !state.openingFromPage) ||
+                (dock.poseReady && dock.openFraction() > 0f)
+        }
+    }
     Box(
         Modifier
             .nestedScroll(sheetDrag)
@@ -1061,7 +1066,10 @@ fun FloatingMiniPlayer(
                         Thumbnail(item.thumbnail, Modifier.fillMaxSize().aspectFit(state.videoAspect), radius = 0)
                     }
                     if (showVideo) {
-                        LocalVideoSurface.current(Modifier.fillMaxSize().aspectFit(state.videoAspect).hideStaleVideo(state))
+                        LocalVideoSurface.current(
+                            VideoSurfaceSlot.MINI_PLAYER,
+                            Modifier.fillMaxSize().aspectFit(state.videoAspect).hideStaleVideo(state),
+                        )
                     }
                 }
 
@@ -1316,7 +1324,10 @@ fun MiniPlayer(
                 }
                 if (showVideo) {
                     Box(Modifier.fillMaxSize().aspectFit(state.stageAspect, cover = true)) {
-                        LocalVideoSurface.current(Modifier.fillMaxSize().aspectFit(state.videoAspect).hideStaleVideo(state))
+                        LocalVideoSurface.current(
+                            VideoSurfaceSlot.MINI_PLAYER,
+                            Modifier.fillMaxSize().aspectFit(state.videoAspect).hideStaleVideo(state),
+                        )
                     }
                 }
             }

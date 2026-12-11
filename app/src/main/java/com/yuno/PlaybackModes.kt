@@ -7,7 +7,12 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import java.util.Collections
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -290,6 +295,23 @@ object AudioTrackPreference {
 }
 
 /**
+ * Coordinates fullscreen Ultra Volume boost (101%–200%) with PlaybackService's LoudnessEnhancer.
+ */
+object PlayerAudioEngine {
+    private var _ultraBoostMb by mutableIntStateOf(0)
+    val ultraBoostMb: Int get() = _ultraBoostMb
+
+    var onBoostChanged: (() -> Unit)? = null
+
+    fun setUltraBoostMb(mb: Int) {
+        val clamped = mb.coerceIn(0, 1200)
+        if (clamped == _ultraBoostMb) return
+        _ultraBoostMb = clamped
+        onBoostChanged?.invoke()
+    }
+}
+
+/**
  * Evens out loud and quiet dialogue via Android's LoudnessEnhancer attached to ExoPlayer's audio session.
  */
 object StableVolume {
@@ -391,5 +413,182 @@ object SleepTimer {
             val s = totalSec % 60
             if (m > 0) "${m}m ${s.toString().padStart(2, '0')}s" else "${s}s"
         }
+    }
+}
+
+/**
+ * Persists YouTube-style Autoplay preference ("playback" SharedPreferences, default `true`),
+ * observable via Compose state and [flow] so toggles update every UI & background service instantly.
+ */
+object AutoplayEnabled {
+    private const val KEY = "autoplay_enabled"
+    private var prefs: SharedPreferences? = null
+
+    var on by mutableStateOf(true)
+        private set
+
+    private val _flow = MutableStateFlow(true)
+    val flow: StateFlow<Boolean> = _flow.asStateFlow()
+
+    var onChanged: ((Boolean) -> Unit)? = null
+
+    fun init(context: Context) {
+        prefs = context.getSharedPreferences("playback", Context.MODE_PRIVATE)
+        val initial = prefs?.getBoolean(KEY, true) != false
+        on = initial
+        _flow.value = initial
+    }
+
+    fun set(enabled: Boolean) {
+        if (on == enabled && _flow.value == enabled) return
+        on = enabled
+        _flow.value = enabled
+        prefs?.edit()?.putBoolean(KEY, enabled)?.apply()
+        onChanged?.invoke(enabled)
+    }
+
+    fun toggle(): Boolean {
+        val next = !on
+        set(next)
+        return next
+    }
+}
+
+/**
+ * Coordinates server-computed Autoplay recommendations, anti-loop protection across session +
+ * recent watch history, foreground vs background/mini-player behavior, and Sleep Timer safety.
+ */
+object AutoplayEngine {
+    private val sessionPlayed = Collections.synchronizedSet(LinkedHashSet<String>())
+    private val recommendations = ConcurrentHashMap<String, List<VideoItem>>()
+    private val sleepStoppedLock = Any()
+    @Volatile
+    private var sleepStoppedForId: String? = null
+
+    /** Current app/sheet visibility flags synced by MainActivity & PlayerState. */
+    @Volatile
+    var isAppInForeground: Boolean = true
+    @Volatile
+    var isPlayerExpanded: Boolean = false
+
+    val isForegroundExpandedPlayer: Boolean
+        get() = isAppInForeground && isPlayerExpanded
+
+    /** Observable `(sourceVideoId -> pickedNextVideo)` for UI & PlayerState. */
+    var upNextForCurrent by mutableStateOf<Pair<String, VideoItem>?>(null)
+        private set
+
+    val sessionPlayedSnapshot: Set<String>
+        get() = synchronized(sessionPlayed) { LinkedHashSet(sessionPlayed) }
+
+    fun recordPlayed(videoId: String?) {
+        val id = videoId?.takeIf { it.isNotBlank() } ?: return
+        sessionPlayed.add(id)
+    }
+
+    fun markSleepTimerEnded(videoId: String?) {
+        synchronized(sleepStoppedLock) {
+            sleepStoppedForId = videoId
+        }
+    }
+
+    fun wasStoppedBySleepTimer(videoId: String?): Boolean {
+        if (SleepTimer.mode == SleepTimer.Mode.EndOfVideo) return true
+        return synchronized(sleepStoppedLock) {
+            videoId != null && sleepStoppedForId == videoId
+        }
+    }
+
+    fun clearSleepTimerEnded() {
+        synchronized(sleepStoppedLock) {
+            sleepStoppedForId = null
+        }
+    }
+
+    fun putRecommendations(videoId: String, items: List<VideoItem>) {
+        if (videoId.isBlank() || items.isEmpty()) return
+        recommendations[videoId] = items
+        if (recommendations.size > 30) {
+            recommendations.keys.firstOrNull()?.takeIf { it != videoId }?.let { recommendations.remove(it) }
+        }
+        val picked = pickBestNext(videoId, items)
+        if (picked != null && (upNextForCurrent == null || upNextForCurrent?.first == videoId)) {
+            upNextForCurrent = videoId to picked
+        }
+    }
+
+    fun refreshUpNext(currentId: String) {
+        if (currentId.isBlank()) {
+            upNextForCurrent = null
+            return
+        }
+        val list = recommendations[currentId]
+        val picked = if (!list.isNullOrEmpty()) pickBestNext(currentId, list) else YouTube.cachedRelatedVideos(currentId).let { pickBestNext(currentId, it) }
+        upNextForCurrent = picked?.let { currentId to it }
+    }
+
+    fun upNextFor(currentId: String): VideoItem? {
+        if (currentId.isBlank()) return null
+        val cachedPair = upNextForCurrent
+        if (cachedPair != null && cachedPair.first == currentId && cachedPair.second.id != currentId) {
+            return cachedPair.second
+        }
+        val list = recommendations[currentId]
+        if (!list.isNullOrEmpty()) {
+            val picked = pickBestNext(currentId, list)
+            if (picked != null) {
+                upNextForCurrent = currentId to picked
+                return picked
+            }
+        }
+        val fallback = YouTube.cachedRelatedVideos(currentId)
+        if (fallback.isNotEmpty()) {
+            val picked = pickBestNext(currentId, fallback)
+            if (picked != null) {
+                upNextForCurrent = currentId to picked
+                return picked
+            }
+        }
+        return null
+    }
+
+    /** Blocking resolution for background service threads (InnerTube `/next` first, StreamCache fallback). */
+    fun resolveNextBlocking(currentId: String): VideoItem? {
+        if (currentId.isBlank()) return null
+        upNextFor(currentId)?.let { return it }
+        val innerTubeItems = runCatching { InnerTube.fetchWatchNextSync(currentId) }.getOrDefault(emptyList())
+        if (innerTubeItems.isNotEmpty()) {
+            putRecommendations(currentId, innerTubeItems)
+            pickBestNext(currentId, innerTubeItems)?.let {
+                upNextForCurrent = currentId to it
+                return it
+            }
+        }
+        val streamItems = runCatching {
+            val info = BotCheck.withoutWaiting(currentId) { StreamCache.getOrLoad(currentId) }
+            YouTube.extractRelatedVideos(info)
+        }.getOrDefault(emptyList())
+        if (streamItems.isNotEmpty()) {
+            putRecommendations(currentId, streamItems)
+            pickBestNext(currentId, streamItems)?.let {
+                upNextForCurrent = currentId to it
+                return it
+            }
+        }
+        return null
+    }
+
+    /**
+     * Anti-loop filter: never replay the current video or recently played session videos;
+     * prefers videos not in recent [WatchHistory] either.
+     */
+    fun pickBestNext(currentId: String, candidates: List<VideoItem>): VideoItem? {
+        val valid = candidates.filter { it.id.isNotBlank() && it.id != currentId && !it.live }
+        if (valid.isEmpty()) return null
+        val session = sessionPlayedSnapshot
+        val history = WatchHistory.recentIds(15)
+        return valid.firstOrNull { it.id !in session && it.id !in history }
+            ?: valid.firstOrNull { it.id !in session }
+            ?: valid.firstOrNull()
     }
 }

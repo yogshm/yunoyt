@@ -29,6 +29,7 @@ class YunoApplication : Application(), ImageLoaderFactory {
         OriginalAudioLock.init(this)
         StableVolume.init(this)
         AutoCaptionsOnMute.init(this)
+        AutoplayEnabled.init(this)
         PlayerControls.init(this)
         FullscreenZoom.init(this)
         MiniPlayerSize.init(this)

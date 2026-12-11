@@ -32,6 +32,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Forward10
 import androidx.compose.material.icons.rounded.Forward30
 import androidx.compose.material.icons.rounded.Forward5
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Replay10
 import androidx.compose.material.icons.rounded.Replay30
 import androidx.compose.material.icons.rounded.Replay5
@@ -387,20 +388,23 @@ fun VideoCard(video: VideoItem, onClick: () -> Unit, modifier: Modifier = Modifi
     ) {
         Box(
             Modifier
-                .padding(horizontal = FeedVideoThumbInset)
+                .padding(horizontal = 12.dp)
                 .videoAnchor(anchor)
-                .clip(RoundedCornerShape(FeedVideoThumbRadius.dp)),
+                .clip(RoundedCornerShape(12.dp)),
         ) {
             Thumbnail(
                 video.thumbnail,
                 Modifier.fillMaxWidth().aspectRatio(16f / 9f),
-                radius = FeedVideoThumbRadius,
+                radius = 12,
                 videoId = video.id,
             )
-            DurationPill(video.durationSec, Modifier.align(Alignment.BottomEnd).padding(5.dp), live = video.live)
+            DurationPill(video.durationSec, Modifier.align(Alignment.BottomEnd).padding(6.dp), live = video.live)
             ResumeBar(video.id, Modifier.align(Alignment.BottomStart))
         }
-        Row(modifier = Modifier.padding(horizontal = PageGutter, vertical = 12.dp)) {
+        Row(
+            modifier = Modifier.padding(start = PageGutter, end = 6.dp, top = 11.dp, bottom = 10.dp),
+            verticalAlignment = Alignment.Top,
+        ) {
             val openChannel = LocalChannelOpener.current
             Box(Modifier.pressable(enabled = video.channelUrl != null) { video.channelUrl?.let(openChannel) }) {
                 ChannelAvatar(video.feedAvatar(), video.channel)
@@ -410,18 +414,32 @@ fun VideoCard(video: VideoItem, onClick: () -> Unit, modifier: Modifier = Modifi
                 FadingTitle(
                     text = video.title,
                     style = TextStyle(
-                        fontWeight = FontWeight.Medium,
-                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 15.5.sp,
                         lineHeight = 20.sp,
                     ),
                 )
-                Spacer(Modifier.height(1.dp))
+                Spacer(Modifier.height(2.dp))
                 Text(
                     metaLine(video.channel, video.views, video.uploaded),
                     color = metaColor ?: c.onSurfaceVariant,
                     fontSize = 12.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Box(
+                Modifier
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .pressable(onClick = { menu(video) }),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    Icons.Rounded.MoreVert,
+                    contentDescription = "More options",
+                    tint = c.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp),
                 )
             }
         }

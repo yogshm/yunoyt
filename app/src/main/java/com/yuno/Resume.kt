@@ -89,6 +89,9 @@ object WatchHistory {
         videos = load(p)
     }
 
+    fun recentIds(limit: Int = 15): Set<String> =
+        videos.take(limit).mapTo(LinkedHashSet()) { it.id }
+
     fun record(item: VideoItem) {
         if (item.id.isBlank()) return
         val next = buildList {

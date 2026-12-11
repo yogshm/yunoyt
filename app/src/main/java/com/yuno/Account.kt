@@ -424,6 +424,14 @@ object InnerTube {
      */
     suspend fun guestHome(next: String? = null): FeedPage = withContext(Dispatchers.IO) {
         if (!Account.signedIn) Account.ensureVisitor()
+        if (next == null) {
+            val browsePage = runCatching {
+                val root = post("browse", JSONObject().put("browseId", "FEwhat_to_watch"), anonymous = true)
+                val parsed = parseFeed(root)
+                if (parsed.videos.isNotEmpty()) parsed.copy(chips = parseHomeChips(root)) else null
+            }.getOrNull()
+            if (browsePage != null) return@withContext browsePage
+        }
         val body = if (next != null) JSONObject().put("continuation", next)
         else JSONObject().put("query", GUEST_HOME_QUERY)
         val page = parseFeed(postAny("search", body))
@@ -918,7 +926,116 @@ object InnerTube {
         val state = parseVideoState(next)
         val owner = next.findObject("videoOwnerRenderer")
         state.channelId?.let { Bells.learn(it, state.subscribed, state.bell, owner?.text("title"), owner?.thumbnails()?.lastOrNull()?.let(::absoluteUrl)) }
+        val recs = parseWatchNextRecommendations(next, videoId)
+        if (recs.isNotEmpty()) AutoplayEngine.putRecommendations(videoId, recs)
         state
+    }
+
+    /**
+     * Fetches YouTube's official server-computed Autoplay recommendation and Up Next sidebar list
+     * from `youtubei/v1/next` (works both signed-in and anonymous via `visitorData`).
+     */
+    suspend fun watchNextRecommendations(videoId: String): List<VideoItem> = withContext(Dispatchers.IO) {
+        fetchWatchNextSync(videoId)
+    }
+
+    fun fetchWatchNextSync(videoId: String): List<VideoItem> {
+        val next = postAny("next", JSONObject().put("videoId", videoId))
+        val items = parseWatchNextRecommendations(next, videoId)
+        if (items.isNotEmpty()) AutoplayEngine.putRecommendations(videoId, items)
+        return items
+    }
+
+    /**
+     * Parses `youtubei/v1/next` recommendations:
+     * 1. Extracts `autoplay` video (`playerOverlayAutoplayRenderer` / `autoplay.sets[0].autoplayVideo.watchEndpoint.videoId`).
+     * 2. Extracts ordered `secondaryResults` (`lockupViewModel` first, `compactVideoRenderer`/`videoRenderer` fallback).
+     * Places the official Autoplay pick first (enriched with matching sidebar metadata) followed by unique sidebar picks.
+     */
+    internal fun parseWatchNextRecommendations(next: JSONObject, currentVideoId: String): List<VideoItem> {
+        val ordered = LinkedHashMap<String, VideoItem>()
+        val secondaryRoot = next.optJSONObject("contents")
+            ?.optJSONObject("twoColumnWatchNextResults")
+            ?.optJSONObject("secondaryResults")
+            ?.optJSONObject("secondaryResults")
+        (secondaryRoot ?: next).walk { key, obj ->
+            when (key) {
+                "lockupViewModel" -> {
+                    val ct = obj.optString("contentType")
+                    val isVideoLockup = ct == "LOCKUP_CONTENT_TYPE_VIDEO" || (ct.isEmpty() && obj.optString("contentId").length == 11)
+                    if (isVideoLockup && !isMembersOnly(obj) && !isLive(obj) && !isMovie(obj)) {
+                        parseLockup(obj)?.takeIf { it.id != currentVideoId }?.let { ordered[it.id] = it }
+                    }
+                }
+                "compactVideoRenderer", "videoRenderer" -> {
+                    if (!isMembersOnly(obj) && !isLive(obj) && !isMovie(obj)) {
+                        parseVideoRenderer(obj)?.takeIf { it.id != currentVideoId }?.let { ordered.putIfAbsent(it.id, it) }
+                    }
+                }
+            }
+        }
+
+        val autoplayNode = next.optJSONObject("contents")
+            ?.optJSONObject("twoColumnWatchNextResults")
+            ?.optJSONObject("autoplay")
+            ?.optJSONObject("autoplay")
+        val firstSet = autoplayNode?.optJSONArray("sets")?.optJSONObject(0)
+        val overlayAutoplay = next.optJSONObject("playerOverlays")
+            ?.optJSONObject("playerOverlayRenderer")
+            ?.optJSONObject("autoplay")
+            ?.optJSONObject("playerOverlayAutoplayRenderer")
+
+        val autoplayId = firstSet
+            ?.optJSONObject("autoplayVideo")
+            ?.optJSONObject("watchEndpoint")
+            ?.optString("videoId")
+            ?.takeIf { it.length == 11 && it != currentVideoId }
+            ?: overlayAutoplay
+                ?.optJSONObject("nextButton")
+                ?.optJSONObject("buttonRenderer")
+                ?.optJSONObject("navigationEndpoint")
+                ?.optJSONObject("watchEndpoint")
+                ?.optString("videoId")
+                ?.takeIf { it.length == 11 && it != currentVideoId }
+            ?: overlayAutoplay
+                ?.optString("videoId")
+                ?.takeIf { it.length == 11 && it != currentVideoId }
+
+        if (autoplayId == null) {
+            return ordered.values.toList()
+        }
+
+        val sidebarMatch = ordered.remove(autoplayId)
+        val autoplayItem = sidebarMatch ?: run {
+            val title = overlayAutoplay?.text("videoTitle")
+                ?: firstSet?.optJSONObject("autoplayVideoRenderer")?.text("title")
+                ?: ""
+            val byline = overlayAutoplay?.text("byline")
+                ?: overlayAutoplay?.text("shortBylineText")
+                ?: ""
+            val durationText = overlayAutoplay?.optJSONArray("thumbnailOverlays")
+                ?.let { arr ->
+                    (0 until arr.length()).firstNotNullOfOrNull {
+                        arr.optJSONObject(it)?.optJSONObject("thumbnailOverlayTimeStatusRenderer")?.text("text")
+                    }
+                }
+            VideoItem(
+                id = autoplayId,
+                title = title,
+                channel = byline,
+                channelUrl = overlayAutoplay?.optJSONObject("byline")?.collectStrings("browseId")?.firstOrNull { it.startsWith("UC") }?.let { "https://www.youtube.com/channel/$it" },
+                thumbnail = sharpenFeedThumbnail("https://i.ytimg.com/vi/$autoplayId/hqdefault.jpg", autoplayId),
+                avatar = null,
+                durationSec = parseDuration(durationText),
+                views = -1,
+                uploaded = null,
+            )
+        }
+
+        return buildList(ordered.size + 1) {
+            add(autoplayItem)
+            addAll(ordered.values)
+        }
     }
 
     internal fun parseVideoState(next: JSONObject): VideoAccountState {
@@ -1397,10 +1514,11 @@ object InnerTube {
     }
 
     /**
-     * Home chips Skipii can't fill: "Your custom feed" is a prompt box with no videos (Derek,
-     * 6632.png), and "Live" is all live streams, which aren't played (6633.png).
+     * Home chips Yuno shouldn't show as filter chips: "Custom feed" / "Your custom feed"
+     * are AI prompt boxes with no continuation videos. Real category chips (Live, Music,
+     * Podcasts, Gaming, Mixes, etc.) stay intact.
      */
-    private val SKIPPED_CHIPS = listOf("Your custom feed", "Live")
+    private val SKIPPED_CHIPS = listOf("Your custom feed", "Custom feed", "Customise", "Customize")
 
     /**
      * A channel page (its Home tab selected): `twoColumnBrowseResultsRenderer.tabs[].tabRenderer`

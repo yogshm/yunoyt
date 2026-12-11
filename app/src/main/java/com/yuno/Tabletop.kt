@@ -88,7 +88,9 @@ fun TabletopPlayer(player: PlayerState, foldTop: Dp, foldBottom: Dp) {
             Box(Modifier.fillMaxSize().aspectFit(player.videoAspect)) {
                 if (player.hidesStaleVideo) Thumbnail(item.thumbnail, Modifier.fillMaxSize(), radius = 0)
                 val surface = LocalVideoSurface.current
-                Box(Modifier.fillMaxSize().graphicsLayer { alpha = if (player.hidesStaleVideo) 0f else 1f }) { surface(Modifier.fillMaxSize()) }
+                Box(Modifier.fillMaxSize().graphicsLayer { alpha = if (player.hidesStaleVideo) 0f else 1f }) {
+                    surface(VideoSurfaceSlot.FULLSCREEN, Modifier.fillMaxSize())
+                }
                 CaptionLayer(player, bottom = 10.dp)
             }
             if (player.isBuffering) CircularProgressIndicator(color = DeckInk, strokeWidth = 4.dp, modifier = Modifier.size(40.dp))

@@ -10,6 +10,7 @@ import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -71,6 +72,9 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -183,6 +187,47 @@ fun PaddingValues.withTop(top: Dp) = PaddingValues(top = top, bottom = calculate
 @Composable
 fun topBarHeight(): Dp =
     WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + TopBarContentHeight
+
+/** Combined height of Row 1 (52dp logo/actions) + Row 2 (44dp chip bar) under the status bar. */
+@Composable
+fun topChipsHeaderHeight(): Dp =
+    WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 52.dp + 44.dp + 1.dp
+
+/** Crisp YouTube-style red play badge + bold "Yuno" brand mark for Row 1 of the Home header. */
+@Composable
+fun YunoLogoBadge(modifier: Modifier = Modifier) {
+    val c = MaterialTheme.colorScheme
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier
+                .width(28.dp)
+                .height(20.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(YouTubeRed),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                androidx.compose.material.icons.Icons.Rounded.PlayArrow,
+                contentDescription = null,
+                tint = Color.White,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+        Spacer(Modifier.width(7.dp))
+        Text(
+            "Yuno",
+            color = c.onBackground,
+            fontFamily = RoundedHeavy,
+            fontWeight = FontWeight.ExtraBold,
+            fontSize = 20.sp,
+            letterSpacing = (-0.5).sp,
+            maxLines = 1,
+        )
+    }
+}
 
 /**
  * Where a page's first row starts: [LargePageTitle]'s vertical centre lines up with
@@ -355,19 +400,12 @@ internal fun TopChromeLayer(host: TopChromeHost, modifier: Modifier = Modifier) 
 fun PageTopBar(
     onBack: (() -> Unit)? = null,
     accessory: (@Composable () -> Unit)? = null,
-    // False while the page is closing. The exit animation keeps the screen
-    // composed, and without this the search field would stay until that finished.
     shown: Boolean = true,
-    // Passed through to the chrome layer. That layer is outside the page, so it
-    // cannot see [LocalBarPullRefresh] itself.
     pull: BarPullRefreshState? = null,
-    // Sits just before the actions pill, outside it. The update chip keeps its
-    // own fill; the pill is only the icon actions.
+    leading: (@Composable () -> Unit)? = null,
+    dockedHeader: Boolean = false,
     beside: @Composable () -> Unit = {},
-    // Drawn under the bar, in the same chrome layer, so it can use the bar's glass.
     footer: @Composable () -> Unit = {},
-    // The search chips. Scroll folds them into the bar with the mini player's morph.
-    // The fold stays up for the whole search visit, so the field is not rebuilt when results arrive.
     collapseFooter: Boolean = false,
     chipFooter: Boolean = false,
     footerCollapsed: Boolean = false,
@@ -389,7 +427,8 @@ fun PageTopBar(
             SideEffect {
                 entry.content = {
                     PageTopBar(
-                        onBack, accessory, pull = pullState, beside = beside, footer = footer,
+                        onBack, accessory, pull = pullState, leading = leading,
+                        dockedHeader = dockedHeader, beside = beside, footer = footer,
                         collapseFooter = collapseFooter, chipFooter = chipFooter,
                         footerCollapsed = footerCollapsed, actions = actions,
                     )
@@ -400,10 +439,13 @@ fun PageTopBar(
         return
     }
     if (!shown) return
-    val iconTint = MaterialTheme.colorScheme.onSurface
+    val c = MaterialTheme.colorScheme
+    val iconTint = c.onSurface
     val extra = (pull ?: LocalBarPullRefresh.current)?.extraPadding() ?: 0.dp
+    val headerBg = if (dockedHeader) Modifier.background(c.background.copy(alpha = 0.94f)) else Modifier
     val chromeMod = Modifier
         .fillMaxWidth()
+        .then(headerBg)
         .statusBarsPadding()
         .then(if (extra > 0.dp) Modifier.padding(top = extra) else Modifier)
     if (collapseFooter) {
@@ -422,61 +464,72 @@ fun PageTopBar(
         return
     }
     Column(chromeMod) {
-    Box(
-        Modifier
-            .fillMaxWidth()
-            .then(if (extra > 0.dp) Modifier.padding(bottom = extra) else Modifier)
-            .height(TopBarContentHeight),
-    ) {
-        if (onBack != null) {
-            Box(
-                Modifier
-                    .align(Alignment.CenterStart)
-                    .padding(start = PageGutter)
-                    .size(TopControl)
-                    // Glass outside the press scale. The scale is a graphics layer,
-                    // and sampling the page from inside one shifts the circle's reflection.
-                    .floatingChrome(CircleShape)
-                    .pressable(onClick = onBack),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(SfIcons.ArrowBack, contentDescription = "Back", tint = iconTint)
-            }
-        }
-        val leading = if (onBack != null) PageGutter + TopControl + AccessoryGap else PageGutter
-        // BitChord's trailing row (FrostedTopBar): the accessory takes the
-        // space up to the actions, and the actions keep their own width at
-        // the end. The size animation is on the pill, not on this row — a
-        // spring out here clips the buttons instead of shrinking the glass.
-        Row(
+        Box(
             Modifier
-                .align(Alignment.CenterEnd)
-                .then(if (accessory != null) Modifier.fillMaxWidth().padding(start = leading) else Modifier)
-                .padding(end = PageGutter),
-            verticalAlignment = Alignment.CenterVertically,
+                .fillMaxWidth()
+                .then(if (extra > 0.dp) Modifier.padding(bottom = extra) else Modifier)
+                .height(if (dockedHeader) 52.dp else TopBarContentHeight),
         ) {
-            if (accessory != null) {
+            if (onBack != null) {
                 Box(
                     Modifier
-                        .weight(1f)
-                        .height(TopControl)
-                        .floatingChrome(RoundedCornerShape(percent = 50)),
-                ) { accessory() }
-                Spacer(Modifier.width(AccessoryGap))
-            }
-            // The update chip keeps the same gap the search field uses before this pill.
-            // An empty beside (no update) adds none, so the actions stay on the gutter.
-            Box(Modifier.layout { measurable, constraints ->
-                val placeable = measurable.measure(constraints.copy(minWidth = 0))
-                val gap = if (placeable.width > 0) AccessoryGap.roundToPx() else 0
-                layout(placeable.width + gap, placeable.height) {
-                    placeable.placeRelative(0, 0)
+                        .align(Alignment.CenterStart)
+                        .padding(start = PageGutter)
+                        .size(TopControl)
+                        .floatingChrome(CircleShape)
+                        .pressable(onClick = onBack),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(SfIcons.ArrowBack, contentDescription = "Back", tint = iconTint)
                 }
-            }) { beside() }
-            PageActions(content = actions)
+            } else if (leading != null) {
+                Box(
+                    Modifier
+                        .align(Alignment.CenterStart)
+                        .padding(start = PageGutter),
+                    contentAlignment = Alignment.CenterStart,
+                ) { leading() }
+            }
+            val startPad = when {
+                onBack != null -> PageGutter + TopControl + AccessoryGap
+                else -> PageGutter
+            }
+            Row(
+                Modifier
+                    .align(Alignment.CenterEnd)
+                    .then(if (accessory != null) Modifier.fillMaxWidth().padding(start = startPad) else Modifier)
+                    .padding(end = PageGutter),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (accessory != null) {
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .height(TopControl)
+                            .floatingChrome(RoundedCornerShape(percent = 50)),
+                    ) { accessory() }
+                    Spacer(Modifier.width(AccessoryGap))
+                }
+                Box(Modifier.layout { measurable, constraints ->
+                    val placeable = measurable.measure(constraints.copy(minWidth = 0))
+                    val gap = if (placeable.width > 0) AccessoryGap.roundToPx() else 0
+                    layout(placeable.width + gap, placeable.height) {
+                        placeable.placeRelative(0, 0)
+                    }
+                }) { beside() }
+                if (dockedHeader) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        actions()
+                    }
+                } else {
+                    PageActions(content = actions)
+                }
+            }
         }
-    }
         footer()
+        if (dockedHeader) {
+            Box(Modifier.fillMaxWidth().height(0.5.dp).background(c.outline.copy(alpha = 0.35f)))
+        }
     }
 }
 

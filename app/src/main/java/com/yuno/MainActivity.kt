@@ -280,7 +280,13 @@ fun YunoApp() {
     // Known before the sheet exists, so a pull starts at the bottom instead of
     // flashing the page fully open and then clearing it.
     playerSheetMotion.windowInfo = androidx.compose.ui.platform.LocalWindowInfo.current
-    LaunchedEffect(player.current?.id) { HeldFrame.image = null }
+    LaunchedEffect(player.current?.id) { HeldFrame.clear() }
+    LaunchedEffect(HeldFrame.token) {
+        if (HeldFrame.image != null) {
+            kotlinx.coroutines.delay(250L)
+            HeldFrame.clear()
+        }
+    }
 
     // The screen stays on while a video plays
     val rootView = LocalView.current
@@ -306,9 +312,17 @@ fun YunoApp() {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
             when (event) {
                 androidx.lifecycle.Lifecycle.Event.ON_STOP -> if (!host.isChangingConfigurations) {
+                    AutoplayEngine.isAppInForeground = false
+                    player.cancelAutoplayCountdown(rememberDismissal = false)
                     player.setBackground(true); shorts.setForeground(false)
                 }
-                androidx.lifecycle.Lifecycle.Event.ON_START -> { player.setBackground(false); shorts.setForeground(true) }
+                androidx.lifecycle.Lifecycle.Event.ON_START -> {
+                    AutoplayEngine.isAppInForeground = true
+                    player.setBackground(false); shorts.setForeground(true)
+                }
+                androidx.lifecycle.Lifecycle.Event.ON_RESUME -> {
+                    player.reassertVideoSurface()
+                }
                 else -> Unit
             }
         }
@@ -350,6 +364,10 @@ fun YunoApp() {
     val activity = LocalContext.current as Activity
     val orientation = rememberOrientationController(activity as ComponentActivity)
     val playerOpen = showNowPlaying && player.current != null
+    LaunchedEffect(playerOpen) {
+        AutoplayEngine.isPlayerExpanded = playerOpen
+        if (!playerOpen) player.cancelAutoplayCountdown(rememberDismissal = false)
+    }
     val config = LocalConfiguration.current
     val windowLandscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE
     val landscape = remember(windowLandscape, config.screenWidthDp, config.screenHeightDp, config.densityDpi, orientation.multiWindow) {
@@ -365,7 +383,10 @@ fun YunoApp() {
     val tabletop = windowLayout.tabletopY != null && playerOpen && !pip.active
     val showFullscreen = !tabletop && if (pip.active) fullscreenBeforePip.value else orientation.showsFullscreen(playerOpen, landscape)
     SideEffect { if (!pip.active) fullscreenBeforePip.value = showFullscreen }
-    LaunchedEffect(showFullscreen) { player.fullscreen = showFullscreen }
+    LaunchedEffect(showFullscreen, windowLandscape) {
+        player.fullscreen = showFullscreen
+        player.reassertVideoSurface()
+    }
     SystemBarsHidden(showFullscreen || tabletop)
     // A vertical video's fullscreen stays upright (Fullscreen.kt).
     fun toggleFullscreen() = if (showFullscreen) orientation.exitFullscreen() else orientation.enterFullscreen(vertical = player.videoAspect < 1f)
@@ -563,11 +584,11 @@ fun YunoApp() {
     BoxWithConstraints(Modifier.fillMaxSize().background(c.background)) {
         val stageFloor = maxOf(StageMinAspect, constraints.maxWidth / (constraints.maxHeight * StageMaxHeightShare))
         SideEffect { player.stageFloor = stageFloor }
-        val sharedSurface = remember(player) {
-            androidx.compose.runtime.movableContentOf { m: Modifier -> VideoSurface(player.controller, m) }
+        val slotVideoSurface: @Composable (VideoSurfaceSlot, Modifier) -> Unit = remember(player) {
+            { slot, m -> VideoSurface(player.controller, slot, m) }
         }
         CompositionLocalProvider(
-            LocalVideoSurface provides if (pip.active) NoVideoSurface else sharedSurface,
+            LocalVideoSurface provides if (pip.active) NoVideoSurface else slotVideoSurface,
             LocalPictureInPicture provides pip,
             LocalVideoMenu provides { video ->
                 optionsHeld = LongPressOrigin.consume()
@@ -702,6 +723,8 @@ fun YunoApp() {
                     tab == Tab.Library -> libraryPull
                     else -> null
                 },
+                leading = if (route == null && (tab == Tab.Home || tab == Tab.Subscriptions)) {{ YunoLogoBadge() }} else null,
+                dockedHeader = (route == null && (tab == Tab.Home || tab == Tab.Subscriptions)),
                 accessory = when {
                     route is AppRoute.Search -> {{ SearchTopAccessory(search) }}
                     else -> null
@@ -850,26 +873,19 @@ fun YunoApp() {
             }
         }
         if (!wide) {
-            Column(
-                Modifier
+            NavPill(
+                selected = tab,
+                onSelect = onSelectTab,
+                shorts = { 0f },
+                tabsEnabled = true,
+                modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .widthIn(max = FloatingBarMaxWidth)
                     .fillMaxWidth()
-                    .padding(bottom = stackBottom)
                     .graphicsLayer {
-                        translationY = navAside * (NavHeight + stackBottom + 24.dp).toPx()
+                        translationY = navAside * (NavHeight + navBottom + 24.dp).toPx()
                         alpha = 1f - navAside
                     },
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                NavPill(
-                    selected = tab,
-                    onSelect = onSelectTab,
-                    shorts = { 0f },
-                    tabsEnabled = true,
-                    modifier = Modifier.padding(horizontal = NavBarGutter).fillMaxWidth(),
-                )
-            }
+            )
         }
 
         if (showMini && !pip.active) {
@@ -877,7 +893,7 @@ fun YunoApp() {
             val marginPx = with(density) { 12.dp.toPx() }
             val leftSafePx = with(density) { pagesStart.toPx() } + marginPx
             val topSafePx = with(density) { statusTop.toPx() } + marginPx
-            val bottomNavClearance = if (wide) stackBottom else stackBottom + NavHeight
+            val bottomNavClearance = if (wide) stackBottom else navBottom + NavHeight
             val bottomSafePx = with(density) { bottomNavClearance.toPx() } + marginPx
             FloatingMiniPlayer(
                 state = player,
@@ -889,7 +905,7 @@ fun YunoApp() {
                 bottomSafePx = bottomSafePx,
                 onExpand = { player.expanded = true },
                 onDismiss = player::close,
-                showVideo = !showFullscreen && !playerDock.coversMiniArt,
+                showVideo = !showNowPlaying && !showFullscreen && !playerDock.coversMiniArt,
                 dock = activeDock,
             )
         }
@@ -926,7 +942,7 @@ fun YunoApp() {
         if (pip.active) {
             Box(Modifier.fillMaxSize().background(Color.Black)) {
                 Box(Modifier.fillMaxSize().aspectFit(player.videoAspect)) {
-                    sharedSurface(Modifier.fillMaxSize())
+                    slotVideoSurface(VideoSurfaceSlot.PIP, Modifier.fillMaxSize())
                     CaptionLayer(player, bottom = 4.dp)
                 }
             }
@@ -957,43 +973,41 @@ private fun TopFeedChipBar(
     selectedTab: Tab,
     onSelectTab: (Tab) -> Unit,
 ) {
-    val c = MaterialTheme.colorScheme
-    val homeChips = lib.home.chips
-    val customTitles = listOf("Music", "Live")
+    val chips = lib.home.chips
     Row(
         Modifier
             .fillMaxWidth()
+            .height(44.dp)
             .horizontalScroll(rememberScrollState())
-            .padding(horizontal = PageGutter, vertical = 6.dp),
+            .padding(horizontal = PageGutter),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        TopChip(label = "All", selected = selectedTab == Tab.Home && lib.homePage == 0) {
+        TopChip(
+            label = "Home",
+            selected = selectedTab == Tab.Home && lib.activeHomeChipToken == null,
+        ) {
             onSelectTab(Tab.Home)
-            lib.homePage = 0
+            lib.selectHomeChip(null)
         }
-        TopChip(label = "Subs", selected = selectedTab == Tab.Subscriptions) {
+        TopChip(
+            label = "Subs",
+            selected = selectedTab == Tab.Subscriptions,
+        ) {
             onSelectTab(Tab.Subscriptions)
         }
-        customTitles.forEach { title ->
-            val matchIdx = homeChips.indexOfFirst { it.title.equals(title, ignoreCase = true) }
-            val isSelected = selectedTab == Tab.Home && matchIdx >= 0 && lib.homePage == matchIdx
-            TopChip(label = title, selected = isSelected) {
-                onSelectTab(Tab.Home)
-                if (matchIdx >= 0) {
-                    lib.homePage = matchIdx
-                } else {
-                    lib.home.refresh()
-                }
+        chips.forEach { chip ->
+            val token = chip.token ?: return@forEach
+            val lower = chip.title.trim().lowercase()
+            if (lower == "all" || lower == "home" || lower == "custom feed" || lower == "your custom feed") {
+                return@forEach
             }
-        }
-        homeChips.forEachIndexed { idx, chip ->
-            if (chip.title.equals("All", ignoreCase = true) || customTitles.any { it.equals(chip.title, ignoreCase = true) }) {
-                return@forEachIndexed
-            }
-            TopChip(label = chip.title, selected = selectedTab == Tab.Home && lib.homePage == idx) {
+            TopChip(
+                label = chip.title,
+                selected = selectedTab == Tab.Home && lib.activeHomeChipToken == token,
+            ) {
                 onSelectTab(Tab.Home)
-                lib.homePage = idx
+                lib.selectHomeChip(chip)
             }
         }
     }
@@ -1002,14 +1016,15 @@ private fun TopFeedChipBar(
 @Composable
 private fun TopChip(label: String, selected: Boolean, onClick: () -> Unit) {
     val c = MaterialTheme.colorScheme
-    val container = if (selected) c.onSurface else c.surfaceContainerHigh.copy(alpha = 0.88f)
+    val container = if (selected) c.onSurface else c.surfaceContainerHigh
     val textColor = if (selected) c.surface else c.onSurface
     Box(
         Modifier
-            .height(34.dp)
-            .frostedSurface(shape = RoundedCornerShape(10.dp), containerColor = container, elevation = 2.dp)
+            .height(32.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(container, RoundedCornerShape(8.dp))
             .pressable(onClick = onClick)
-            .padding(horizontal = 14.dp),
+            .padding(horizontal = 12.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(

@@ -96,7 +96,7 @@ object VideoTopSampler {
     private fun tick() {
         val barPx = statusBarPx
         if (barPx <= 0) return
-        val fresh = SharedVideoTexture.captureStatusStrip(barPx) ?: return
+        val fresh = VideoSurfaceCoordinator.captureStatusStrip(barPx) ?: return
         publish(fresh)
     }
 

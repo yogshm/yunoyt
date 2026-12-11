@@ -260,6 +260,13 @@ class LibraryData(scope: CoroutineScope, context: Context) {
         return categories[token]
     }
 
+    /** Token of the active Home recommendation filter chip; null = plain Home feed ("All" / "Home"). */
+    var activeHomeChipToken by mutableStateOf<String?>(null)
+
+    fun selectHomeChip(chip: FeedChip?) {
+        activeHomeChipToken = chip?.token
+    }
+
     /** The recommendation tab left on screen, so coming back opens that one, still scrolled. */
     var homePage by mutableStateOf(0)
 
@@ -319,6 +326,7 @@ class LibraryData(scope: CoroutineScope, context: Context) {
         home.reset(); subscriptions.reset(); history.reset()
         categories.values.forEach { it.reset() }
         categories.clear()
+        activeHomeChipToken = null
         homePage = 0
         libraryScroll.requestScrollToItem(0)
         channelsJob?.cancel(); channelsJob = null; subscriptionsShown = false

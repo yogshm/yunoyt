@@ -29,10 +29,12 @@ import kotlin.math.roundToInt
 import androidx.media3.session.SessionToken
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * The UI's view of playback. Holds the MediaController plus everything the player
@@ -59,6 +61,18 @@ class PlayerState(private val scope: CoroutineScope) {
         private set
     var isBuffering by mutableStateOf(false)
         private set
+    var ended by mutableStateOf(false)
+        private set
+    var sessionPlayedVideoIds by mutableStateOf<Set<String>>(emptySet())
+        private set
+    var upNextVideo by mutableStateOf<VideoItem?>(null)
+        private set
+    var autoplayCountdown by mutableIntStateOf(0)
+        private set
+    var autoplayStatusBanner by mutableStateOf<String?>(null)
+    private var autoplayCancelledForId: String? = null
+    private var autoplayCountdownJob: Job? = null
+    private var autoplayBannerJob: Job? = null
     var positionMs by mutableLongStateOf(0L)
         private set
     var bufferedMs by mutableLongStateOf(0L)
@@ -354,6 +368,13 @@ class PlayerState(private val scope: CoroutineScope) {
             controller?.pause()
         }
         endHoldSpeed()
+        cancelAutoplayCountdown(rememberDismissal = false)
+        autoplayCancelledForId = null
+        upNextVideo = null
+        ended = false
+        AutoplayEngine.clearSleepTimerEnded()
+        AutoplayEngine.recordPlayed(item.id)
+        sessionPlayedVideoIds = AutoplayEngine.sessionPlayedSnapshot
         openedAt = android.os.SystemClock.elapsedRealtime()
         Log.i("YunoTime", "open ${item.id}")
         if (startPlayback) Net.prewarmMediaConnection()
@@ -378,8 +399,23 @@ class PlayerState(private val scope: CoroutineScope) {
         if (Account.signedIn) {
             scope.launch {
                 runCatching { InnerTube.videoState(item.id) }
-                    .onSuccess { if (current?.id == item.id) { accountState = it; originalLike = it.like } }
+                    .onSuccess {
+                        if (current?.id == item.id) {
+                            accountState = it
+                            originalLike = it.like
+                            AutoplayEngine.upNextFor(item.id)?.let { next -> upNextVideo = next }
+                        }
+                    }
                     .onFailure { Log.w(TAG, "account state for ${item.id}", it) }
+            }
+        } else {
+            scope.launch {
+                runCatching { InnerTube.watchNextRecommendations(item.id) }
+                    .onSuccess {
+                        if (current?.id == item.id) {
+                            AutoplayEngine.upNextFor(item.id)?.let { next -> upNextVideo = next }
+                        }
+                    }
             }
         }
         loadJob?.cancel()
@@ -397,6 +433,19 @@ class PlayerState(private val scope: CoroutineScope) {
                     known[item.id] = d.item
                     // Refresh the history row with title/thumb/duration from details.
                     WatchHistory.record(d.item)
+                    if (!d.live) {
+                        if (d.related.isNotEmpty() && AutoplayEngine.upNextFor(item.id) == null) {
+                            AutoplayEngine.putRecommendations(item.id, d.related)
+                        }
+                        if (AutoplayEngine.upNextFor(item.id) == null) {
+                            scope.launch {
+                                runCatching { InnerTube.watchNextRecommendations(item.id) }
+                                if (current?.id == item.id) upNextVideo = AutoplayEngine.upNextFor(item.id)
+                            }
+                        } else {
+                            upNextVideo = AutoplayEngine.upNextFor(item.id)
+                        }
+                    }
                     if (!d.playable) error = "No playable stream was found for this video."
                     else if (startPlayback) startPlayback(d.item)
                 }
@@ -852,8 +901,12 @@ class PlayerState(private val scope: CoroutineScope) {
 
     fun togglePlay() {
         val player = controller ?: return
+        cancelAutoplayCountdown(rememberDismissal = false)
         if (player.isPlaying) player.pause() else {
-            if (player.playbackState == Player.STATE_ENDED) player.seekTo(0)
+            if (player.playbackState == Player.STATE_ENDED) {
+                autoplayCancelledForId = null
+                player.seekTo(0)
+            }
             if (player.playbackState == Player.STATE_IDLE) player.prepare()
             player.play()
         }
@@ -881,6 +934,7 @@ class PlayerState(private val scope: CoroutineScope) {
     fun seekTo(ms: Long) {
         if (live && !liveDvr) return
         val player = controller ?: return
+        cancelAutoplayCountdown(rememberDismissal = true)
         val max = player.duration.takeIf { it > 0 } ?: Long.MAX_VALUE
         val to = ms.coerceIn(0L, max)
         // A restored, not-yet-prepared item isn't known to be seekable, so Media3 drops a plain
@@ -892,6 +946,7 @@ class PlayerState(private val scope: CoroutineScope) {
 
     fun beginScrubDragging() {
         if (scrubDragging) return
+        cancelAutoplayCountdown(rememberDismissal = true)
         val player = controller
         resumePlayAfterScrub = player?.isPlaying == true
         if (resumePlayAfterScrub) player?.pause()
@@ -965,7 +1020,7 @@ class PlayerState(private val scope: CoroutineScope) {
                 delay(BACKGROUND_VIDEO_OFF_DELAY_MS)
                 if (!wantBackground || !isPlaying) return@launch
                 backgroundVideoOff = true
-                SharedVideoTexture.captureFrame()
+                VideoSurfaceCoordinator.captureFrame()
                 applyVideoTrack()
             }
         } else {
@@ -975,7 +1030,14 @@ class PlayerState(private val scope: CoroutineScope) {
             backgroundVideoOff = false
             if (resumeVideo && isPlaying) suppressBufferingForVideoResume = true
             applyVideoTrack()
+            VideoSurfaceCoordinator.reassert(controller)
         }
+    }
+
+    /** Re-asserts the active TextureView surface after lifecycle, orientation, or dialog transitions. */
+    fun reassertVideoSurface() {
+        applyVideoTrack()
+        VideoSurfaceCoordinator.reassert(controller)
     }
 
     /**
@@ -1016,6 +1078,11 @@ class PlayerState(private val scope: CoroutineScope) {
     fun close() {
         loadJob?.cancel()
         playlistQueueJob?.cancel()
+        cancelAutoplayCountdown(rememberDismissal = false)
+        autoplayBannerJob?.cancel()
+        autoplayStatusBanner = null
+        upNextVideo = null
+        ended = false
         pendingStartMs = null
         previousItems.clear()
         hasPrevious = false
@@ -1103,6 +1170,10 @@ class PlayerState(private val scope: CoroutineScope) {
     internal fun syncFromPlayer() {
         val player = controller ?: return
         isPlaying = player.isPlaying
+        ended = player.playbackState == Player.STATE_ENDED && !player.isPlaying
+        if (!ended && autoplayCountdown > 0) {
+            cancelAutoplayCountdown(rememberDismissal = false)
+        }
         // While the service refetches refused links the player sits idle; show the spinner.
         isBuffering = !suppressBufferingForVideoResume &&
             (player.playbackState == Player.STATE_BUFFERING || StreamRecovery.recovering == current?.id)
@@ -1114,7 +1185,83 @@ class PlayerState(private val scope: CoroutineScope) {
         // A real rewind window is seekable and longer than the few seconds a locked live keeps buffered.
         liveDvr = onAir && player.isCurrentMediaItemSeekable && player.duration > 30_000
         speed = player.playbackParameters.speed
+        val id = current?.id
+        if (id != null && queue.isEmpty() && upNextVideo == null) {
+            AutoplayEngine.upNextFor(id)?.let { upNextVideo = it }
+        }
         applyVideoTrack()
+    }
+
+    /** Toggles Autoplay on/off immediately with sleek status pill feedback. */
+    fun toggleAutoplay(): Boolean {
+        val next = AutoplayEnabled.toggle()
+        if (!next) {
+            cancelAutoplayCountdown(rememberDismissal = true)
+        } else if (ended && queue.isEmpty() && !live && AutoplayEngine.isForegroundExpandedPlayer) {
+            autoplayCancelledForId = null
+            maybeStartAutoplayCountdown()
+        }
+        val msg = if (next) "Autoplay is on" else "Autoplay is off"
+        autoplayBannerJob?.cancel()
+        autoplayStatusBanner = msg
+        autoplayBannerJob = scope.launch {
+            delay(1_800L)
+            if (autoplayStatusBanner == msg) autoplayStatusBanner = null
+        }
+        actionMessage = msg
+        return next
+    }
+
+    fun cancelAutoplayCountdown(rememberDismissal: Boolean = true) {
+        autoplayCountdownJob?.cancel()
+        autoplayCountdownJob = null
+        autoplayCountdown = 0
+        if (rememberDismissal) {
+            autoplayCancelledForId = current?.id
+        }
+    }
+
+    fun playAutoplayNow() {
+        val id = current?.id ?: return
+        val next = upNextVideo ?: AutoplayEngine.upNextFor(id) ?: return
+        cancelAutoplayCountdown(rememberDismissal = false)
+        AutoplayEngine.recordPlayed(id)
+        AutoplayEngine.recordPlayed(next.id)
+        sessionPlayedVideoIds = AutoplayEngine.sessionPlayedSnapshot
+        open(next, expand = false)
+    }
+
+    fun maybeStartAutoplayCountdown() {
+        val id = current?.id ?: return
+        if (!AutoplayEnabled.on || queue.isNotEmpty() || live) return
+        if (!AutoplayEngine.isForegroundExpandedPlayer) return
+        if (autoplayCancelledForId == id || AutoplayEngine.wasStoppedBySleepTimer(id)) return
+        if (autoplayCountdownJob?.isActive == true) return
+        autoplayCountdownJob = scope.launch {
+            var next = upNextVideo ?: AutoplayEngine.upNextFor(id)
+            if (next == null) {
+                next = withContext(Dispatchers.IO) { AutoplayEngine.resolveNextBlocking(id) }
+            }
+            if (next == null || current?.id != id || !ended || !AutoplayEnabled.on || queue.isNotEmpty()) {
+                autoplayCountdown = 0
+                return@launch
+            }
+            upNextVideo = next
+            StreamCache.prefetch(next.id)
+            for (sec in 5 downTo 1) {
+                if (!isActive || current?.id != id || !ended || !AutoplayEnabled.on ||
+                    !AutoplayEngine.isForegroundExpandedPlayer || AutoplayEngine.wasStoppedBySleepTimer(id) ||
+                    queue.isNotEmpty()
+                ) {
+                    autoplayCountdown = 0
+                    return@launch
+                }
+                autoplayCountdown = sec
+                delay(1_000L)
+            }
+            autoplayCountdown = 0
+            playAutoplayNow()
+        }
     }
 
     internal val listener = object : Player.Listener {
@@ -1145,14 +1292,19 @@ class PlayerState(private val scope: CoroutineScope) {
             videoStale = false
             blankUntilFrame = false
             coverWithPoster = false
+            HeldFrame.clear()
             VideoTopSampler.releaseLive()
             suppressBufferingForVideoResume = false
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
+            ended = playbackState == Player.STATE_ENDED && controller?.isPlaying != true
             if (playbackState == Player.STATE_READY) {
                 suppressBufferingForVideoResume = false
                 if (error != null) error = null
+                cancelAutoplayCountdown(rememberDismissal = false)
+            } else if (playbackState == Player.STATE_ENDED) {
+                maybeStartAutoplayCountdown()
             }
         }
 

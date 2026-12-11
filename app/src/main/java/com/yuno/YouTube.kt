@@ -287,6 +287,12 @@ object YouTube {
         )
     }
 
+    fun cachedRelatedVideos(id: String): List<VideoItem> =
+        StreamCache.get(id)?.let(::extractRelatedVideos).orEmpty()
+
+    fun extractRelatedVideos(info: StreamInfo): List<VideoItem> =
+        info.relatedItems.filterIsInstance<StreamInfoItem>().mapNotNull { it.toVideoItem() }
+
     private fun StreamInfoItem.toVideoItem(): VideoItem? {
         // Live and upcoming entries need HLS handling that isn't built yet.
         if (streamType != StreamType.VIDEO_STREAM) return null

@@ -194,10 +194,12 @@ private fun PlayerSheetWindow(
         window?.setWindowAnimations(0)
         if (!reducedMotion) motion.attachWindow(window)
         dialog.show()
+        VideoSurfaceCoordinator.reassert()
         onDispose {
             // The exit animation is chosen as the window is removed.
             window?.setWindowAnimations(0)
             dialog.dismiss()
+            VideoSurfaceCoordinator.reassert()
         }
     }
     SideEffect {
@@ -206,6 +208,9 @@ private fun PlayerSheetWindow(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
         )
+    }
+    LaunchedEffect(fullscreen, configuration.orientation) {
+        VideoSurfaceCoordinator.reassert()
     }
     DisposableEffect(dialog, fullscreen) {
         val window = dialog.window

@@ -3,6 +3,7 @@ package com.yuno
 import android.content.Context
 import android.os.Build
 import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.view.Choreographer
 import androidx.annotation.OptIn
@@ -74,6 +75,26 @@ object AvSync {
             // Runs before this frame's draw; keeps going only while video frames keep coming.
             if (System.nanoTime() - lastDrawnNs < IDLE_NS) Choreographer.getInstance().postVsyncCallback(this)
             else watching = false
+        }
+    }
+
+    /** Clears cached Vsync state on surface handoffs or rotation so frames never stall behind an old clock. */
+    fun reset() {
+        releaseNs = 0L
+        offsetUs = 0L
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            lastSampledNs = 0L
+            sampleCount = 0
+            nextSample = 0
+            samples.fill(0L)
+            usedVsyncNs = 0L
+            frameVsyncNs = 0L
+            framePresentNs = 0L
+            framePeriodNs = 0L
+            if (Build.VERSION.SDK_INT >= 33 && watching) {
+                watching = false
+                runCatching { Choreographer.getInstance().removeVsyncCallback(vsync) }
+            }
         }
     }
 

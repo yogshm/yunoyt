@@ -1,5 +1,8 @@
 package com.yuno
 
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.os.Build
 import android.view.HapticFeedbackConstants
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.VectorConverter
@@ -20,6 +23,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ClosedCaption
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.FullscreenExit
@@ -28,6 +32,7 @@ import androidx.compose.material.icons.rounded.HighQuality
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.SkipNext
@@ -44,6 +49,8 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
 import kotlinx.coroutines.CoroutineScope
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
@@ -116,6 +123,9 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.geometry.isSpecified
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asComposeRenderEffect
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -175,6 +185,8 @@ fun VideoContent(
     liveSurface: Boolean = true,
     /** Fullscreen zoom & pan state shared with [FullscreenPlayer]'s single-finger pan handler. */
     zoomState: FullscreenZoomState? = null,
+    /** Ultra-brightness frame boost multiplier (`1f` normally, up to `1.35f` at 150% Ultra). */
+    brightnessBoost: () -> Float = { 1f },
 ) {
     // Hidden until the video is tapped: opening the player (from the mini-player too) and
     // rotating in or out of fullscreen never pop the controls up.
@@ -187,6 +199,11 @@ fun VideoContent(
         if (controlsVisible && state.isPlaying) {
             delay(Motion.ControlsHideMs)
             controlsVisible = false
+        }
+    }
+    LaunchedEffect(state.ended, state.autoplayCountdown, interactive) {
+        if (interactive && state.ended && state.autoplayCountdown == 0 && state.error == null) {
+            controlsVisible = true
         }
     }
     val reduced = rememberReducedMotion()
@@ -455,12 +472,39 @@ fun VideoContent(
                     }
                     .clipToBounds(),
             ) {
+                val boostEffectCache = remember {
+                    object {
+                        var lastBoost = 1f
+                        var lastEffect: androidx.compose.ui.graphics.RenderEffect? = null
+                    }
+                }
                 Box(
                     Modifier.fillMaxSize().graphicsLayer {
                         val n = nudge.value
                         translationX = burstSide * 5.dp.toPx() * n
                         scaleX = 1f + 0.03f * n
                         scaleY = 1f + 0.03f * n
+                        val b = if (fullscreen) brightnessBoost().coerceIn(1f, 1.35f) else 1f
+                        if (b > 1.005f && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            if (kotlin.math.abs(b - boostEffectCache.lastBoost) > 0.002f || boostEffectCache.lastEffect == null) {
+                                val lift = ((b - 1f) / 0.35f) * 4f
+                                val cm = ColorMatrix(
+                                    floatArrayOf(
+                                        b, 0f, 0f, 0f, lift,
+                                        0f, b, 0f, 0f, lift,
+                                        0f, 0f, b, 0f, lift,
+                                        0f, 0f, 0f, 1f, 0f,
+                                    ),
+                                )
+                                boostEffectCache.lastBoost = b
+                                boostEffectCache.lastEffect = android.graphics.RenderEffect
+                                    .createColorFilterEffect(ColorMatrixColorFilter(cm))
+                                    .asComposeRenderEffect()
+                            }
+                            renderEffect = boostEffectCache.lastEffect
+                        } else {
+                            renderEffect = null
+                        }
                     },
                 ) {
                     // Switching videos: nothing of the last one, and not the next one's poster.
@@ -485,7 +529,10 @@ fun VideoContent(
                         HeldFrameImage(Modifier.fillMaxSize().graphicsLayer { alpha = if (scrubbing) 0f else 1f })
                     }
                     if (liveSurface) {
-                        LocalVideoSurface.current(Modifier.fillMaxSize().hideStaleVideo(state))
+                        LocalVideoSurface.current(
+                            if (fullscreen) VideoSurfaceSlot.FULLSCREEN else VideoSurfaceSlot.PORTRAIT,
+                            Modifier.fillMaxSize().hideStaleVideo(state),
+                        )
                     }
                     if (scrubbing && scrubPreviewMs != null) {
                         ScrubVideoPreview(
@@ -606,8 +653,8 @@ fun VideoContent(
             }
             Box(Modifier.fillMaxSize().then(inset).onGloballyPositioned { dropAnchors[0] = it }) {
                 Row(
-                    Modifier.align(Alignment.TopStart).fillMaxWidth().padding(10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    Modifier.align(Alignment.TopStart).fillMaxWidth().padding(if (fullscreen) 10.dp else 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(if (fullscreen) 8.dp else 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     if (fullscreen) {
@@ -620,9 +667,19 @@ fun VideoContent(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f),
                         )
-                    } else {
-                        Spacer(Modifier.weight(1f))
                     }
+                    Row(
+                        modifier = Modifier
+                            .then(if (fullscreen) Modifier else Modifier.weight(1f))
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(if (fullscreen) 8.dp else 6.dp, Alignment.End),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                    AutoplayOverlayToggle(
+                        checked = AutoplayEnabled.on,
+                        enabled = enabled,
+                        onToggle = { touched(); state.toggleAutoplay() },
+                    )
                     val stickySpeed = PlaybackSpeed.remember && !PlaybackSpeed.isNormal(state.speed)
                     OverlayPill(
                         PlaybackSpeed.label(state.speed) + "×", stringResource(R.string.video_playback_speed), enabled, tool, filled = stickySpeed,
@@ -678,6 +735,7 @@ fun VideoContent(
                         filled = SleepTimer.active || StableVolume.on,
                         onClick = { touched(); state.sheet = PlayerSheet.Settings },
                     ) { ink -> Icon(Icons.Rounded.Settings, null, tint = ink, modifier = Modifier.size(tool * 0.5f)) }
+                    }
                 }
                 val seek = if (fullscreen) 60.dp else 51.dp
                 val canSeek = enabled && (!state.live || state.liveDvr)
@@ -689,6 +747,7 @@ fun VideoContent(
                     OverlaySeek(-1, canSeek, seek) { touched(); state.seekBy(-SeekStep.ms) }
                     OverlayPlay(
                         playing = state.isPlaying,
+                        ended = state.ended,
                         buffering = state.isBuffering || (state.loading && state.details == null),
                         size = if (fullscreen) 78.dp else 66.dp,
                         enabled = enabled,
@@ -841,6 +900,27 @@ fun VideoContent(
                 )
             }
         }
+        state.autoplayStatusBanner?.let { banner ->
+            AutoplayBannerPill(
+                text = banner,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = if (fullscreen) 58.dp else 14.dp)
+                    .zIndex(12f),
+            )
+        }
+        val upNext = state.upNextVideo
+        if (interactive && state.error == null && state.ended && state.autoplayCountdown > 0 && upNext != null) {
+            UpNextCountdownOverlay(
+                upNext = upNext,
+                secondsRemaining = state.autoplayCountdown,
+                fullscreen = fullscreen,
+                onPlayNow = { state.playAutoplayNow() },
+                onCancel = { state.cancelAutoplayCountdown(rememberDismissal = true) },
+                onToggleAutoplay = { state.toggleAutoplay() },
+                modifier = Modifier.fillMaxSize().zIndex(13f),
+            )
+        }
     }
 }
 
@@ -888,7 +968,10 @@ fun FullscreenPlayer(state: PlayerState, onExit: () -> Unit) {
     var drag by remember { mutableStateOf(0f) }
     // Up/down on the left = brightness, on the right = volume; the middle swipes down to exit.
     // When zoomed past fillScale, single-finger drags pan the zoomed video instead.
-    val sliders = rememberFullscreenSliders()
+    val sliders = rememberFullscreenSliders(
+        playerProvider = { state.controller },
+        isMuted = { state.muted },
+    )
     val zoomState = rememberFullscreenZoomState(state)
     Box(Modifier.fillMaxSize()) {
         VideoContent(
@@ -897,6 +980,7 @@ fun FullscreenPlayer(state: PlayerState, onExit: () -> Unit) {
             onCollapse = onExit,
             onToggleFullscreen = onExit,
             zoomState = zoomState,
+            brightnessBoost = { sliders.videoBrightnessBoost },
             modifier = Modifier
                 .fillMaxSize()
                 .fullscreenGestures(
@@ -1623,7 +1707,7 @@ private fun OverlaySeek(side: Int, enabled: Boolean, size: Dp, tile: Color = Mat
 
 /** Play / pause on the video: a full-primary circle [size] across (Derek, 2026-10-31); a spinner while loading. */
 @Composable
-private fun OverlayPlay(playing: Boolean, buffering: Boolean, size: Dp, enabled: Boolean, onClick: () -> Unit) {
+private fun OverlayPlay(playing: Boolean, ended: Boolean, buffering: Boolean, size: Dp, enabled: Boolean, onClick: () -> Unit) {
     val c = MaterialTheme.colorScheme
     val view = LocalView.current
     Box(
@@ -1638,11 +1722,254 @@ private fun OverlayPlay(playing: Boolean, buffering: Boolean, size: Dp, enabled:
             CircularProgressIndicator(color = c.onPrimary, strokeWidth = 3.dp, modifier = Modifier.size(size * 0.4f))
         } else {
             Icon(
-                if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                stringResource(if (playing) R.string.video_pause else R.string.video_play),
+                when {
+                    playing -> Icons.Rounded.Pause
+                    ended -> Icons.Rounded.Replay
+                    else -> Icons.Rounded.PlayArrow
+                },
+                when {
+                    playing -> stringResource(R.string.video_pause)
+                    ended -> "Replay"
+                    else -> stringResource(R.string.video_play)
+                },
                 tint = c.onPrimary,
                 modifier = Modifier.size(size * 0.46f).squishOn(playing),
             )
+        }
+    }
+}
+
+/**
+ * YouTube's compact top-bar Autoplay toggle pill: slides a circular play/pause thumb with light haptics.
+ */
+@Composable
+private fun AutoplayOverlayToggle(
+    checked: Boolean,
+    enabled: Boolean,
+    onToggle: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val haptic = LocalHapticFeedback.current
+    val reduced = rememberReducedMotion()
+    val thumbX by animateDpAsState(
+        targetValue = if (checked) 16.dp else 0.dp,
+        animationSpec = if (reduced) tween(0) else spring(dampingRatio = 0.78f, stiffness = 500f),
+        label = "autoplayThumb",
+    )
+    val trackColor by animateColorAsState(
+        targetValue = if (checked) Color.White.copy(alpha = 0.90f) else Color.Black.copy(alpha = 0.56f),
+        animationSpec = if (reduced) tween(0) else tween(160),
+        label = "autoplayTrack",
+    )
+    Box(
+        modifier = modifier
+            .size(width = 40.dp, height = 24.dp)
+            .clip(CircleShape)
+            .background(trackColor)
+            .border(1.dp, Color.White.copy(alpha = if (checked) 0.15f else 0.35f), CircleShape)
+            .pressable(enabled = enabled) {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onToggle()
+            }
+            .padding(2.dp)
+            .semantics { contentDescription = if (checked) "Autoplay is on" else "Autoplay is off" },
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        Box(
+            Modifier
+                .offset(x = thumbX)
+                .size(20.dp)
+                .clip(CircleShape)
+                .background(if (checked) Color(0xFF0F0F0F) else Color.White.copy(alpha = 0.92f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                if (checked) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                null,
+                tint = if (checked) Color.White else Color(0xFF0F0F0F),
+                modifier = Modifier.size(13.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun AutoplayBannerPill(text: String, modifier: Modifier = Modifier) {
+    Box(
+        modifier = modifier
+            .clip(CircleShape)
+            .background(Color(0xE0141414))
+            .border(0.6.dp, Color.White.copy(alpha = 0.16f), CircleShape)
+            .padding(horizontal = 14.dp, vertical = 7.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(text, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+/**
+ * YouTube Premium-style foreground "Up next in 5..." countdown card over the ended player.
+ */
+@Composable
+private fun UpNextCountdownOverlay(
+    upNext: VideoItem,
+    secondsRemaining: Int,
+    fullscreen: Boolean,
+    onPlayNow: () -> Unit,
+    onCancel: () -> Unit,
+    onToggleAutoplay: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val progress = remember(upNext.id) { Animatable(1f) }
+    LaunchedEffect(upNext.id) {
+        progress.snapTo(1f)
+        progress.animateTo(0f, tween(durationMillis = 5_000, easing = androidx.compose.animation.core.LinearEasing))
+    }
+    Box(
+        modifier = modifier
+            .background(Color.Black.copy(alpha = 0.64f))
+            .pointerInput(Unit) { detectTapGestures { /* consume touches behind overlay */ } }
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            modifier = Modifier
+                .widthIn(max = if (fullscreen) 410.dp else 360.dp)
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(16.dp))
+                .background(Color(0xEB161616))
+                .border(0.8.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(16.dp))
+                .padding(if (fullscreen) 16.dp else 14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Box(Modifier.size(26.dp), contentAlignment = Alignment.Center) {
+                        Canvas(Modifier.fillMaxSize()) {
+                            drawArc(
+                                color = Color.White.copy(alpha = 0.22f),
+                                startAngle = 0f,
+                                sweepAngle = 360f,
+                                useCenter = false,
+                                style = Stroke(width = 2.5.dp.toPx()),
+                            )
+                            drawArc(
+                                color = Color(0xFFFF0033),
+                                startAngle = -90f,
+                                sweepAngle = 360f * progress.value,
+                                useCenter = false,
+                                style = Stroke(width = 2.5.dp.toPx(), cap = StrokeCap.Round),
+                            )
+                        }
+                        Text(
+                            secondsRemaining.toString(),
+                            color = Color.White,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                    Text(
+                        "Up next in ${secondsRemaining}...",
+                        color = Color.White,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Autoplay", color = Color(0xFFAAAAAA), fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    AutoplayOverlayToggle(checked = AutoplayEnabled.on, enabled = true, onToggle = onToggleAutoplay)
+                }
+            }
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .pressable(onClick = onPlayNow),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    Modifier
+                        .size(
+                            width = if (fullscreen) 136.dp else 112.dp,
+                            height = if (fullscreen) 76.dp else 63.dp,
+                        )
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color.Black),
+                ) {
+                    Thumbnail(upNext.thumbnail, Modifier.fillMaxSize(), radius = 0)
+                    if (upNext.durationSec > 0) {
+                        Box(
+                            Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(4.dp)
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(Color.Black.copy(alpha = 0.78f))
+                                .padding(horizontal = 4.dp, vertical = 1.dp),
+                        ) {
+                            Text(
+                                formatDuration(upNext.durationSec * 1000),
+                                color = Color.White,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                    }
+                }
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text(
+                        upNext.title.ifBlank { "Next recommended video" },
+                        color = Color.White,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (upNext.channel.isNotBlank()) {
+                        Text(
+                            upNext.channel,
+                            color = Color(0xFFAAAAAA),
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Box(
+                    Modifier
+                        .weight(1f)
+                        .height(38.dp)
+                        .clip(CircleShape)
+                        .background(Color.White.copy(alpha = 0.14f))
+                        .pressable(onClick = onCancel),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("Cancel", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                }
+                Row(
+                    Modifier
+                        .weight(1f)
+                        .height(38.dp)
+                        .clip(CircleShape)
+                        .background(Color.White)
+                        .pressable(onClick = onPlayNow),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(Icons.Rounded.PlayArrow, null, tint = Color(0xFF0F0F0F), modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Play now", color = Color(0xFF0F0F0F), fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                }
+            }
         }
     }
 }

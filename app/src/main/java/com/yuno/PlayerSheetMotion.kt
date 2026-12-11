@@ -180,7 +180,7 @@ class PlayerSheetMotion(
             held = travel
             dock.sheetUp = true
             dock.fadeArmed = false
-            SharedVideoTexture.captureFrame()
+            VideoSurfaceCoordinator.captureFrame()
             setShown(true)
             settle = scope.launch {
                 withTimeoutOrNull(LAYOUT_WAIT_MS) { snapshotFlow { laidOut }.first { it } }
@@ -230,7 +230,7 @@ class PlayerSheetMotion(
         isClosing = true
         quietWindow()
         passTouchesThrough(true)
-        SharedVideoTexture.captureFrame()
+        VideoSurfaceCoordinator.captureFrame()
         settle?.cancel()
         val from = position().takeUnless { it.isNaN() } ?: run {
             dismissQuietly()
@@ -256,7 +256,7 @@ class PlayerSheetMotion(
                 pullStartNanos = System.nanoTime()
                 dock.sheetUp = true
                 dock.fadeArmed = false
-                SharedVideoTexture.captureFrame()
+                VideoSurfaceCoordinator.captureFrame()
                 setShown(true)
             } else {
                 // Already open: follow the finger down. Upward is the fullscreen pull.
@@ -267,7 +267,7 @@ class PlayerSheetMotion(
                 held = from
                 pullStartAt = from
                 pullStartNanos = System.nanoTime()
-                SharedVideoTexture.captureFrame()
+                VideoSurfaceCoordinator.captureFrame()
             }
         }
         settle?.cancel()
@@ -329,7 +329,7 @@ class PlayerSheetMotion(
 
     private fun dismissQuietly() {
         quietWindow()
-        SharedVideoTexture.captureFrame()
+        VideoSurfaceCoordinator.captureFrame()
         dock.sheetUp = false
         endLaunch()
         setShown(false)

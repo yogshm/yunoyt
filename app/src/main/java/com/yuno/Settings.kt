@@ -41,6 +41,7 @@ import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
+import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.SystemUpdateAlt
 import androidx.compose.material.icons.rounded.Translate
@@ -310,6 +311,13 @@ private fun PlaybackBody(player: PlayerState, search: SettingsSearch) {
         row(muteCaptionsTitle, muteCaptionsLine, "mute", "captions", "subtitles") {
             ToggleRow(Icons.Rounded.ClosedCaption, muteCaptionsTitle, muteCaptionsLine, AutoCaptionsOnMute.on) {
                 AutoCaptionsOnMute.set(it)
+            }
+        }
+        val autoplayTitle = "Autoplay next video"
+        val autoplayLine = "Automatically play the next recommended video when a video finishes"
+        row(autoplayTitle, autoplayLine, "autoplay", "up next", "next", "recommend") {
+            ToggleRow(Icons.Rounded.SkipNext, autoplayTitle, autoplayLine, AutoplayEnabled.on) {
+                AutoplayEnabled.set(it)
             }
         }
         DefaultLinksRow(player, search)

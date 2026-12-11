@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -63,37 +64,31 @@ import kotlin.math.roundToInt
 
 // Floating capsule: full width minus gutters, every tab shows its label.
 // Mini-player still sits 8 dp above it. Height stays 62 dp, the same the Shorts bar morphs from.
-internal val NavHeight = 58.dp
+internal val NavHeight = 62.dp
 /** How wide the floating bars are ever allowed to get. */
 internal val FloatingBarMaxWidth = 440.dp
 /** Side margin of the nav and the mini player. The same inset as the lists ([PageGutter]). */
 internal val NavBarGutter = PageGutter
 /** How far above the navigation inset the bar sits. */
-internal val NavBarLift = 6.dp
+internal val NavBarLift = 0.dp
 /** The bar never sits closer than a gesture inset. */
-internal val GestureBarFloor = 15.dp
+internal val GestureBarFloor = 0.dp
 /** List clearance with nothing playing, and with a video up. */
-internal val ListBottomIdle = 140.dp
-internal val ListBottomPlaying = 210.dp
-private val TabPillInset = 4.dp
-// Tab sizing: 28 dp glyphs with 6.5 dp of tab padding → 62 dp bar.
-private val TabIconSize = 28.dp
-private val TabIconLabelGap = 1.dp
-private val TabVerticalPadding = 6.5.dp
-private val TabRowGap = 6.dp
+internal val ListBottomIdle = 96.dp
+internal val ListBottomPlaying = 180.dp
+private val TabPillInset = 0.dp
+private val TabIconSize = 24.dp
+private val TabIconLabelGap = 3.dp
+private val TabVerticalPadding = 6.dp
+private val TabRowGap = 0.dp
 
-/**
- * A tab's label: 10sp W600 with 0.5 tracking. [lineHeight] is unspecified so the
- * line is the font's own (~1.2×) rather than Material's 16–24sp; that keeps the bar
- * 62 dp instead of growing taller around the text.
- */
 @Composable
 internal fun tabLabelStyle(): TextStyle =
     MaterialTheme.typography.labelSmall.copy(
-        fontSize = 10.sp,
-        fontWeight = FontWeight.SemiBold,
-        letterSpacing = 0.5.sp,
-        lineHeight = TextUnit.Unspecified,
+        fontSize = 11.sp,
+        fontWeight = FontWeight.Medium,
+        letterSpacing = 0.1.sp,
+        lineHeight = 13.sp,
     )
 /** How far the selection pill stretches along its travel. */
 private const val PillStretch = 0.16f
@@ -121,17 +116,15 @@ internal fun NavPill(
 ) {
     val c = MaterialTheme.colorScheme
     val reduced = rememberReducedMotion()
-    val pillShape = RoundedCornerShape(percent = 50)
-
-    Box(modifier.fillMaxWidth().height(NavHeight)) {
-        Box(
-            Modifier
-                .fillMaxSize()
-                .graphicsLayer {
-                    alpha = 1f - shortsBarFade(shorts())
-                }
-                .frostedSurface(shape = pillShape, elevation = 10.dp),
-        ) {
+    Column(
+        modifier
+            .fillMaxWidth()
+            .graphicsLayer { alpha = 1f - shortsBarFade(shorts()) }
+            .background(c.background.copy(alpha = 0.95f))
+            .navigationBarsPadding(),
+    ) {
+        Box(Modifier.fillMaxWidth().height(0.5.dp).background(c.outline.copy(alpha = 0.35f)))
+        Box(Modifier.fillMaxWidth().height(NavHeight)) {
             CompositionLocalProvider(LocalContentColor provides c.onSurfaceVariant) {
                 GlassTabRow(
                     selected = selected,
@@ -155,7 +148,6 @@ private fun GlassTabRow(
 ) {
     val c = MaterialTheme.colorScheme
     val view = LocalView.current
-    val density = LocalDensity.current
     val shown = Tab.entries.filter { tab ->
         when (tab) {
             Tab.Shorts -> ShortsSetting.isVisible
@@ -163,137 +155,65 @@ private fun GlassTabRow(
             else -> true
         }
     }
-    val selectedIndex = shown.indexOf(selected).coerceAtLeast(0)
     val glassSpec: AnimationSpec<Float> = if (reduced) snap() else GlassSpring
     val selectedTint = c.onSurface
-    val pillFill = c.onSurface.copy(alpha = 0.14f)
 
-    var dragOffset by remember { mutableFloatStateOf(0f) }
-    var lastHapticTab by remember { mutableIntStateOf(selectedIndex) }
-    var rowSize by remember { mutableStateOf(IntSize.Zero) }
-    val gapPx = with(density) { TabRowGap.toPx() }
-    val n = shown.size
-    val tabWidthPx = if (rowSize.width > 0 && n > 0) (rowSize.width - gapPx * (n - 1)) / n else 0f
-    val tabStepPx = if (rowSize.width > 0 && n > 0) (rowSize.width + gapPx) / n else 0f
-    val currentSelectedIndex by rememberUpdatedState(selectedIndex)
-    val currentTabStepPx by rememberUpdatedState(tabStepPx)
-    val currentLastIndex by rememberUpdatedState(shown.lastIndex)
-    val currentOnSelect by rememberUpdatedState(onSelect)
-    val currentShown by rememberUpdatedState(shown)
-
-    val pillTargetPx = if (tabStepPx > 0f) selectedIndex * tabStepPx + dragOffset else 0f
-    val animatedPillOffset by animateFloatAsState(pillTargetPx, glassSpec, label = "pillOffset")
-    val lag = if (tabStepPx > 0f) (abs(pillTargetPx - animatedPillOffset) / tabStepPx).coerceIn(0f, 1f) else 0f
-    LaunchedEffect(selectedIndex) { dragOffset = 0f; lastHapticTab = selectedIndex }
-
-    Box(
-        Modifier
-            .fillMaxSize()
-            .padding(TabPillInset),
+    Row(
+        Modifier.fillMaxSize().padding(horizontal = 8.dp),
+        horizontalArrangement = Arrangement.SpaceEvenly,
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (tabWidthPx > 0f) {
-            Box(
-                Modifier
-                    .width(with(density) { tabWidthPx.toDp() })
+        shown.forEachIndexed { i, t ->
+            val active = t == selected
+            val tint by animateColorAsState(
+                if (active) selectedTint else c.onSurfaceVariant,
+                tween(180),
+                label = "tabTint",
+            )
+            val scale by animateFloatAsState(if (active) 1.05f else 1f, glassSpec, label = "tabScale")
+            val interaction = remember(t) { MutableInteractionSource() }
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+                modifier = Modifier
+                    .weight(1f)
                     .fillMaxHeight()
                     .graphicsLayer {
-                        translationX = animatedPillOffset
-                        scaleX = 1f + lag * PillStretch
-                        scaleY = 1f - lag * PillStretch * PillSquash
+                        val sp = shorts()
+                        val d = shortsTabDrop(sp, i)
+                        alpha = if (i == 0) 1f - shortsHomeFade(sp) else 1f - d
+                        translationY = 16.dp.toPx() * d
+                        scaleX = 1f - 0.15f * d
+                        scaleY = scaleX
                     }
-                    .background(pillFill, RoundedCornerShape(percent = 50)),
-            )
-        }
-        Row(
-            Modifier
-                .fillMaxSize()
-                .onSizeChanged { rowSize = it }
-                .pointerInput(tabsEnabled) {
-                    if (!tabsEnabled) return@pointerInput
-                    var totalDrag = 0f
-                    var dragStartIndex = currentSelectedIndex
-                    detectHorizontalDragGestures(
-                        onDragStart = {
-                            totalDrag = 0f
-                            dragStartIndex = currentSelectedIndex
-                        },
-                        onDragCancel = { dragOffset = 0f },
-                        onDragEnd = {
-                            val step = currentTabStepPx
-                            if (step > 0f) {
-                                val absolute = (dragStartIndex + totalDrag / step).coerceIn(0f, currentLastIndex.toFloat())
-                                val newIndex = absolute.roundToInt()
-                                val next = currentShown.getOrNull(newIndex)
-                                if (next != null && newIndex != currentSelectedIndex) currentOnSelect(next)
-                            }
-                            dragOffset = 0f
-                        },
-                        onHorizontalDrag = { _, delta ->
-                            val step = currentTabStepPx
-                            if (step <= 0f) return@detectHorizontalDragGestures
-                            totalDrag += delta
-                            val absolute = (dragStartIndex + totalDrag / step).coerceIn(0f, currentLastIndex.toFloat())
-                            dragOffset = absolute * step - currentSelectedIndex * step
-                            val approx = absolute.roundToInt()
-                            if (approx != lastHapticTab) {
-                                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                                lastHapticTab = approx
-                            }
+                    .then(
+                        if (!tabsEnabled) Modifier
+                        else Modifier.clickable(interactionSource = interaction, indication = null) {
+                            if (!active) view.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
+                            onSelect(t)
                         },
                     )
-                },
-            horizontalArrangement = Arrangement.spacedBy(TabRowGap),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            shown.forEachIndexed { i, t ->
-                val active = t == selected
-                val tint by animateColorAsState(
-                    if (active) selectedTint else c.onSurfaceVariant,
-                    tween(200),
-                    label = "tabTint",
+                    .padding(vertical = TabVerticalPadding),
+            ) {
+                Icon(
+                    if (active) t.selectedIcon else t.icon,
+                    contentDescription = t.label,
+                    tint = tint,
+                    modifier = Modifier.size(TabIconSize).graphicsLayer {
+                        scaleX = scale * t.iconScale
+                        scaleY = scale * t.iconScale
+                    },
                 )
-                val scale by animateFloatAsState(if (active) 1.08f else 1f, glassSpec, label = "tabScale")
-                val interaction = remember(t) { MutableInteractionSource() }
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                        .graphicsLayer {
-                            val sp = shorts()
-                            val d = shortsTabDrop(sp, i)
-                            alpha = if (i == 0) 1f - shortsHomeFade(sp) else 1f - d
-                            translationY = 16.dp.toPx() * d
-                            scaleX = 1f - 0.15f * d
-                            scaleY = scaleX
-                        }
-                        .then(
-                            if (!tabsEnabled) Modifier
-                            else Modifier.clickable(interactionSource = interaction, indication = null) {
-                                if (!active) view.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
-                                onSelect(t)
-                            },
-                        )
-                        .padding(vertical = TabVerticalPadding),
-                ) {
-                    Icon(
-                        t.icon,
-                        contentDescription = t.label,
-                        tint = tint,
-                        modifier = Modifier.size(TabIconSize).graphicsLayer {
-                            scaleX = scale * t.iconScale
-                            scaleY = scale * t.iconScale
-                        },
-                    )
-                    Spacer(Modifier.height(TabIconLabelGap))
-                    Text(
-                        t.label,
-                        style = tabLabelStyle(),
-                        color = tint,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+                Spacer(Modifier.height(TabIconLabelGap))
+                Text(
+                    text = t.label,
+                    style = tabLabelStyle(),
+                    color = tint,
+                    fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Clip,
+                )
             }
         }
     }
