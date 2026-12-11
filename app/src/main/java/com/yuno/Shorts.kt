@@ -823,7 +823,6 @@ class ShortsState(context: Context, private val scope: CoroutineScope) {
      */
     private fun fillBank() {
         if (!active || saved != null) return
-        if (AuthenticatedPlayerFallback.hadRecentBotCheck()) return
         val list = items
         if (list.isEmpty()) return
         if (pendingFresh) appendFresh()

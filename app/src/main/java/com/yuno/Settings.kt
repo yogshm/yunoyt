@@ -41,7 +41,6 @@ import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
-import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.SystemUpdateAlt
@@ -319,17 +318,6 @@ private fun PlaybackBody(player: PlayerState, search: SettingsSearch) {
         row(autoplayTitle, autoplayLine, "autoplay", "up next", "next", "recommend") {
             ToggleRow(Icons.Rounded.SkipNext, autoplayTitle, autoplayLine, AutoplayEnabled.on) {
                 AutoplayEnabled.set(it)
-            }
-        }
-        val authPlayTitle = "Authenticated playback (Fix bot checks)"
-        val authPlayLine = if (Account.signedIn) {
-            "Use your signed-in YouTube session for video streams when anonymous clients trigger bot checks"
-        } else {
-            "Uses client fallback automatically; sign in under You to bypass IP bot checks"
-        }
-        row(authPlayTitle, authPlayLine, "bot", "auth", "login", "playback", "cookies") {
-            ToggleRow(Icons.Rounded.Shield, authPlayTitle, authPlayLine, AuthenticatedPlayback.on) {
-                AuthenticatedPlayback.set(it)
             }
         }
         DefaultLinksRow(player, search)

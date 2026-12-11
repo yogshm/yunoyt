@@ -222,9 +222,6 @@ fun Modifier.prefetchOnPress(videoId: String): Modifier = pointerInput(videoId) 
 /** Long-pressing any video opens its options (Play next, Add to queue, …). Provided by the app shell. */
 val LocalVideoMenu = staticCompositionLocalOf<(VideoItem) -> Unit> { {} }
 
-/** Opens the YouTube sign-in sheet from anywhere (e.g., BotCheck recovery card). */
-val LocalRequestSignIn = staticCompositionLocalOf<() -> Unit> { {} }
-
 /** Home / Subscriptions / channel uploads — the page gutter, so the thumb lines up with the title. */
 internal val FeedVideoThumbInset = PageGutter
 internal const val FeedVideoThumbRadius = 9

@@ -18,8 +18,6 @@
 -keep class com.yuno.Account** { *; }
 -keep class com.yuno.InnerTube** { *; }
 -keep class com.yuno.PlayerFallback** { *; }
--keep class com.yuno.AuthenticatedPlayerFallback** { *; }
--keep class org.schabi.newpipe.extractor.services.youtube.YoutubeJavaScriptPlayerManager { *; }
 -dontwarn org.schabi.newpipe.extractor.**
 -dontwarn com.grack.nanojson.**
 -dontwarn org.jsoup.**

@@ -455,29 +455,6 @@ object AutoplayEnabled {
 }
 
 /**
- * Layer 1 BotCheck defense: prefers signed-in YouTube cookies & SAPISIDHASH on player fallback
- * (`MWEB` / `TVHTML5` / `ANDROID_VR` / `WEB`), matching official YouTube behavior when signed in.
- */
-object AuthenticatedPlayback {
-    private const val KEY = "authenticated_playback"
-    private var prefs: SharedPreferences? = null
-
-    var on by mutableStateOf(true)
-        private set
-
-    fun init(context: Context) {
-        prefs = context.getSharedPreferences("playback", Context.MODE_PRIVATE)
-        on = prefs?.getBoolean(KEY, true) != false
-    }
-
-    fun set(enabled: Boolean) {
-        on = enabled
-        prefs?.edit()?.putBoolean(KEY, enabled)?.apply()
-        AuthenticatedPlayerFallback.onSessionChanged()
-    }
-}
-
-/**
  * Coordinates server-computed Autoplay recommendations, anti-loop protection across session +
  * recent watch history, foreground vs background/mini-player behavior, and Sleep Timer safety.
  */

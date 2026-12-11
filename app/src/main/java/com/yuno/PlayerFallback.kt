@@ -54,9 +54,8 @@ object PlayerFallback {
         val status = runCatching { JSONObject(responseBody.orEmpty()) }.getOrNull()?.optJSONObject("playabilityStatus")
         if (!isBotCheck(status)) return
         val videoId = url.toHttpUrlOrNull()?.queryParameter("id") ?: return
-        Log.w("Yuno", "bot check on VISIONOS for $videoId; routing to fallback cascade")
+        Log.w("Yuno", "bot check on VISIONOS for $videoId; no stream links this time")
         BotCheck.noteRefused(videoId)
-        AuthenticatedPlayerFallback.markBotCheck()
     }
 
     /**
@@ -100,7 +99,6 @@ object PlayerFallback {
 
     private fun ask(player: JSONObject, original: JSONObject?): JSONObject {
         val visitorData = original?.optString("visitorData").orEmpty()
-            .ifBlank { Account.ensureVisitorSnapshot().orEmpty() }
         val client = JSONObject()
             .put("clientName", CLIENT_NAME)
             .put("clientVersion", CLIENT_VERSION)

@@ -243,7 +243,6 @@ object Account {
         store?.apply {
             put(KEY_NAME, p.name); put(KEY_HANDLE, p.handle); put(KEY_AVATAR, p.avatar)
         }
-        AuthenticatedPlayerFallback.onSessionChanged()
         withContext(Dispatchers.Main) { profile = p }
     }
 
@@ -254,7 +253,6 @@ object Account {
         dataSyncId = null
         lastConfigAtMs = 0L
         profile = null
-        AuthenticatedPlayerFallback.onSessionChanged()
         // The bells are the account's; signed out there are none (and no new-video notifications).
         Bells.clear()
         android.webkit.CookieManager.getInstance().apply { removeAllCookies(null); flush() }
@@ -299,20 +297,6 @@ object Account {
         val stale = System.currentTimeMillis() - lastConfigAtMs > CONFIG_REFRESH_MS
         if (visitorData != null && !stale) return
         refreshClientConfig()
-    }
-
-    /** Returns the persisted stable `visitorData`, fetching once if missing (never rotated per video). */
-    internal fun ensureVisitorSnapshot(): String? {
-        val current = visitorData
-        if (!current.isNullOrBlank()) return current
-        ensureVisitor()
-        return visitorData
-    }
-
-    /** Refreshes `clientVersion`, `visitorData`, and cookies for Layer 4 "Refresh session". */
-    internal fun refreshSessionBlocking() {
-        refreshClientConfig()
-        AuthenticatedPlayerFallback.onSessionChanged()
     }
 
     internal fun clientVersion() = clientVersion

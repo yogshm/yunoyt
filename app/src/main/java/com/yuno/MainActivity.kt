@@ -594,11 +594,6 @@ fun YunoApp() {
                 optionsHeld = LongPressOrigin.consume()
                 optionsFor = video
             },
-            LocalRequestSignIn provides {
-                player.fullscreen = false
-                player.expanded = false
-                signingIn = true
-            },
             LocalChannelOpener provides { url -> showChannel(url) },
             LocalWindowLayout provides windowLayout,
             LocalSortMenu provides remember { SortMenuHost() },
@@ -917,13 +912,7 @@ fun YunoApp() {
 
         if (signingIn) {
             SignInScreen(
-                onDone = {
-                    signingIn = false
-                    AuthenticatedPlayerFallback.onSessionChanged()
-                    lib.reset()
-                    player.refreshAccountState()
-                    if (player.current != null && player.error != null) player.retry()
-                },
+                onDone = { signingIn = false; lib.reset(); player.refreshAccountState() },
                 onCancel = { signingIn = false },
             )
         }
