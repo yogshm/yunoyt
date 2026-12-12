@@ -16,33 +16,11 @@ object Net {
 
     val client: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .protocols(listOf(okhttp3.Protocol.HTTP_2, okhttp3.Protocol.HTTP_1_1))
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
-            // Keep HTTP/2 & TLS connections to YouTube and media hosts warm across videos.
-            .connectionPool(okhttp3.ConnectionPool(10, 5, TimeUnit.MINUTES))
+            // Idle connections to the video servers stay warm between videos.
+            .connectionPool(okhttp3.ConnectionPool(8, 5, TimeUnit.MINUTES))
             .build()
-    }
-
-    /** Short-timeout client for lightweight startup / config checks so feeds never block. */
-    val quickClient: OkHttpClient by lazy {
-        client.newBuilder()
-            .connectTimeout(3, TimeUnit.SECONDS)
-            .readTimeout(3, TimeUnit.SECONDS)
-            .callTimeout(3, TimeUnit.SECONDS)
-            .build()
-    }
-
-    /** Non-blocking DNS + TLS + HTTP/2 warm-up at app start before the first video tap. */
-    fun prewarmYouTube() {
-        runCatching {
-            val request = okhttp3.Request.Builder()
-                .url("https://www.youtube.com/generate_204")
-                .head()
-                .header("User-Agent", USER_AGENT)
-                .build()
-            quickClient.newCall(request).execute().close()
-        }
     }
 
     /** The video-server host YouTube last handed out; usually the same one next time. */

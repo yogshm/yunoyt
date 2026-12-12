@@ -253,82 +253,39 @@ private class StreamRecoverer(
     private var lastId: String? = null
     private var lastPositionMs = 0L
     private var lastAttemptMs = 0L
-    private var attemptsForCurrent = 0
-    private var stallingId: String? = null
-    private val stallCheck = Runnable {
-        if (player.playbackState == Player.STATE_BUFFERING && player.playWhenReady) {
-            val item = player.currentMediaItem ?: return@Runnable
-            if (item.mediaId == stallingId) {
-                Log.w("Yuno", "playback stalled >12s for ${item.mediaId}; recovering")
-                recover(item, refreshPoToken = true, isStall = true)
-            }
-        }
-    }
-
-    override fun onPlaybackStateChanged(playbackState: Int) {
-        main.removeCallbacks(stallCheck)
-        if (playbackState == Player.STATE_BUFFERING && player.playWhenReady) {
-            val id = player.currentMediaItem?.mediaId?.ifBlank { null } ?: return
-            stallingId = id
-            main.postDelayed(stallCheck, STALL_TIMEOUT_MS)
-        } else {
-            stallingId = null
-        }
-    }
 
     override fun onPlayerError(error: PlaybackException) {
-        val recoverable = error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
-            error.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED ||
-            error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
-            error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
-            error.errorCode == PlaybackException.ERROR_CODE_TIMEOUT
-        if (!recoverable) return
+        if (error.errorCode != PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS) return
         val item = player.currentMediaItem ?: return
-        recover(item, refreshPoToken = error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS, isStall = false)
-    }
-
-    private fun recover(item: MediaItem, refreshPoToken: Boolean, isStall: Boolean) {
         val id = item.mediaId
         val position = player.currentPosition
         val live = player.isCurrentMediaItemLive
         val now = android.os.SystemClock.elapsedRealtime()
-        if (id != lastId) {
-            attemptsForCurrent = 0
-        }
-        if (attemptsForCurrent >= 2) {
-            Log.w("Yuno", "recovery cap reached (max 2 attempts) for $id; stopping retries")
-            StreamRecovery.recovering = null
-            StreamRecovery.failed = id to java.io.IOException("YouTube refused the stream")
-            return
-        }
         if (live) {
+            // A live refusal reloads the manifest at the edge. Another one inside 15s is a real stop.
             if (id == lastId && now - lastAttemptMs < LIVE_RETRY_MS) {
                 Log.w("Yuno", "live stream refused again for $id; giving up")
                 StreamRecovery.recovering = null
                 StreamRecovery.failed = id to java.io.IOException("YouTube refused the stream")
                 return
             }
-        } else if (id == lastId && position < lastPositionMs + PROGRESS_MS && now - lastAttemptMs < SAME_SPOT_COOLDOWN_MS) {
-            Log.w("Yuno", "stream failed again for $id at ${position / 1000}s; giving up")
+        } else if (id == lastId && position < lastPositionMs + PROGRESS_MS) {
+            Log.w("Yuno", "stream refused again for $id at ${position / 1000}s; giving up")
             return
         }
         lastId = id
-        attemptsForCurrent++
         lastPositionMs = position
         lastAttemptMs = now
-        Log.i("Yuno", "recovering $id attempt #$attemptsForCurrent (${if (isStall) "stall" else "error"})" + if (live) " at the live edge" else " resuming at ${position / 1000}s")
+        Log.i("Yuno", "stream refused for $id; re-extracting" + if (live) " at the live edge" else " and resuming at ${position / 1000}s")
         StreamRecovery.failed = null
         StreamRecovery.recovering = id
         StreamCache.invalidate(id)
         resolver.execute {
-            runCatching { org.schabi.newpipe.extractor.services.youtube.YoutubeJavaScriptPlayerManager.clearAllCaches() }
-            val result = runCatching {
-                BotCheck.withoutWaiting(id) { StreamCache.getOrLoad(id) }
-            }
+            val result = runCatching { BotCheck.retryingBlocking(id) { StreamCache.getOrLoad(id) } }
             main.post {
                 StreamRecovery.recovering = null
-                if (player.currentMediaItem?.mediaId != id) return@post
-                if (!isStall && player.playerError == null) return@post
+                // The user moved on (another video, Try again) while the links loaded.
+                if (player.currentMediaItem?.mediaId != id || player.playerError == null) return@post
                 result
                     .onSuccess { resume(item, if (live) C.TIME_UNSET else position) }
                     .onFailure {
@@ -339,21 +296,21 @@ private class StreamRecoverer(
         }
     }
 
+    /**
+     * A fresh source for the same item: added behind the refused one, which is then dropped
+     * so the new one takes its index (no transient jump the UI's queue trimming could see).
+     */
     private fun resume(item: MediaItem, positionMs: Long) {
         val index = player.currentMediaItemIndex
-        val play = player.playWhenReady
         player.addMediaSource(index + 1, sources.createMediaSource(item))
         player.removeMediaItem(index)
         player.seekTo(index, positionMs)
-        player.playWhenReady = play
         player.prepare()
     }
 
     private companion object {
         const val PROGRESS_MS = 30_000L
         const val LIVE_RETRY_MS = 15_000L
-        const val STALL_TIMEOUT_MS = 12_000L
-        const val SAME_SPOT_COOLDOWN_MS = 20_000L
     }
 }
 
@@ -490,7 +447,7 @@ private class MemoryBudgetLoadControl(
     private val budgetBytes: Long = context.getSystemService(ActivityManager::class.java)
         .largeMemoryClass * 1024L * 1024L * 60 / 100,
     private val inner: DefaultLoadControl = DefaultLoadControl.Builder()
-        .setBufferDurationsMs(MIN_AHEAD_MS, MAX_BUFFER_MS, 1_000, 2_000)
+        .setBufferDurationsMs(MIN_AHEAD_MS, Int.MAX_VALUE, 1_000, 2_000)
         .setBackBuffer(BACK_BUFFER_MS, /* retainBackBufferFromKeyframe = */ true)
         .setTargetBufferBytes(budgetBytes.toInt())
         .build(),
@@ -519,8 +476,6 @@ private class MemoryBudgetLoadControl(
     ) = inner.shouldContinuePreloading(playerId, timeline, mediaPeriodId, bufferedDurationUs)
 
     override fun shouldContinueLoading(parameters: LoadControl.Parameters): Boolean {
-        val maxUs = (MAX_BUFFER_MS * 1_000L * maxOf(1f, parameters.playbackSpeed)).toLong()
-        if (parameters.bufferedDurationUs >= maxUs) return false
         // Media time drains faster at higher speeds; keep the same wall-clock cushion.
         val minAheadUs = (MIN_AHEAD_MS * 1_000L * maxOf(1f, parameters.playbackSpeed)).toLong()
         if (parameters.bufferedDurationUs < minAheadUs) return true
@@ -529,8 +484,7 @@ private class MemoryBudgetLoadControl(
 
     companion object {
         const val MIN_AHEAD_MS = 15_000
-        const val MAX_BUFFER_MS = 60_000
-        const val BACK_BUFFER_MS = 30_000
+        const val BACK_BUFFER_MS = 3 * 60_000
     }
 }
 

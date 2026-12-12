@@ -258,6 +258,14 @@ object Account {
         android.webkit.CookieManager.getInstance().apply { removeAllCookies(null); flush() }
     }
 
+    private val configClient by lazy {
+        Net.client.newBuilder()
+            .connectTimeout(3, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(3, java.util.concurrent.TimeUnit.SECONDS)
+            .callTimeout(3, java.util.concurrent.TimeUnit.SECONDS)
+            .build()
+    }
+
     /** youtube.com embeds the current web client version; strict 3s timeout prevents blocking InnerTube. */
     private fun refreshClientConfig() {
         runCatching {
@@ -268,7 +276,7 @@ object Account {
                     if (cookie.isNotEmpty() && hasValidSessionCookies()) header("Cookie", cookie)
                 }
                 .build()
-            Net.quickClient.newCall(request).execute().use { r ->
+            configClient.newCall(request).execute().use { r ->
                 absorbSetCookies(r.headers("Set-Cookie"))
                 val html = r.body?.string().orEmpty()
                 Regex("\"INNERTUBE_CLIENT_VERSION\":\"([^\"]+)\"").find(html)?.groupValues?.get(1)
