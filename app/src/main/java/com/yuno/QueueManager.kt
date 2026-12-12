@@ -54,6 +54,7 @@ fun VideoItem.toQueueItem(): QueueItem = QueueItem(
  */
 object QueueManager {
     enum class InsertOutcome { StartNow, Inserted }
+    enum class RepeatMode { OFF, ALL, ONE }
 
     private val uidCounter = AtomicLong(1L)
     internal fun nextUid(): Long = uidCounter.getAndIncrement()
@@ -66,8 +67,53 @@ object QueueManager {
     private val _currentIndex = MutableStateFlow(-1)
     val currentIndex: StateFlow<Int> = _currentIndex.asStateFlow()
 
+    private val _repeatMode = MutableStateFlow(RepeatMode.OFF)
+    val repeatMode: StateFlow<RepeatMode> = _repeatMode.asStateFlow()
+
+    private val _shuffleEnabled = MutableStateFlow(false)
+    val shuffleEnabled: StateFlow<Boolean> = _shuffleEnabled.asStateFlow()
+
     @Volatile
     var onQueueChanged: (() -> Unit)? = null
+
+    @Volatile
+    var onRepeatModeChanged: ((RepeatMode) -> Unit)? = null
+
+    fun setRepeatMode(mode: RepeatMode) {
+        if (_repeatMode.value == mode) return
+        _repeatMode.value = mode
+        onRepeatModeChanged?.invoke(mode)
+        onQueueChanged?.invoke()
+    }
+
+    fun cycleRepeatMode(): RepeatMode {
+        val next = when (_repeatMode.value) {
+            RepeatMode.OFF -> RepeatMode.ALL
+            RepeatMode.ALL -> RepeatMode.ONE
+            RepeatMode.ONE -> RepeatMode.OFF
+        }
+        setRepeatMode(next)
+        return next
+    }
+
+    /** Toggles shuffle; when turned ON, shuffles upcoming items cleanly while keeping current track pinned. */
+    fun toggleShuffle(): Boolean {
+        val next = !_shuffleEnabled.value
+        synchronized(lock) {
+            _shuffleEnabled.value = next
+            if (next) {
+                val list = _queueItems.value
+                val idx = _currentIndex.value
+                if (idx in list.indices && idx + 1 < list.size) {
+                    val head = list.subList(0, idx + 1)
+                    val shuffledTail = list.subList(idx + 1, list.size).shuffled()
+                    _queueItems.value = head + shuffledTail
+                }
+            }
+        }
+        onQueueChanged?.invoke()
+        return next
+    }
 
     fun hasQueue(): Boolean = synchronized(lock) {
         val list = _queueItems.value
@@ -78,22 +124,35 @@ object QueueManager {
     fun hasNext(): Boolean = synchronized(lock) {
         val list = _queueItems.value
         val idx = _currentIndex.value
-        idx >= 0 && idx + 1 < list.size
+        (idx >= 0 && idx + 1 < list.size) || (_repeatMode.value == RepeatMode.ALL && list.size > 1 && idx in list.indices)
     }
 
     fun hasPrevious(): Boolean = synchronized(lock) {
         val list = _queueItems.value
         val idx = _currentIndex.value
-        idx > 0 && idx < list.size
+        (idx > 0 && idx < list.size) || (_repeatMode.value == RepeatMode.ALL && list.size > 1 && idx in list.indices)
     }
 
     fun peekNext(): QueueItem? = synchronized(lock) {
-        _queueItems.value.getOrNull(_currentIndex.value + 1)
+        val list = _queueItems.value
+        val idx = _currentIndex.value
+        when {
+            idx < 0 || list.isEmpty() -> null
+            idx + 1 < list.size -> list[idx + 1]
+            _repeatMode.value == RepeatMode.ALL && list.size > 1 -> list.firstOrNull()
+            else -> null
+        }
     }
 
     fun peekPrevious(): QueueItem? = synchronized(lock) {
+        val list = _queueItems.value
         val idx = _currentIndex.value
-        if (idx > 0) _queueItems.value.getOrNull(idx - 1) else null
+        when {
+            idx < 0 || list.isEmpty() -> null
+            idx > 0 && idx < list.size -> list[idx - 1]
+            _repeatMode.value == RepeatMode.ALL && list.size > 1 -> list.lastOrNull()
+            else -> null
+        }
     }
 
     fun upcomingItems(): List<QueueItem> = synchronized(lock) {
@@ -172,6 +231,24 @@ object QueueManager {
         return outcome
     }
 
+    fun appendUpcoming(items: List<QueueItem>, currentVideo: QueueItem? = null) {
+        if (items.isEmpty()) return
+        synchronized(lock) {
+            val base = _queueItems.value.toMutableList()
+            val curIdx = _currentIndex.value
+            if (base.isEmpty() && currentVideo != null && currentVideo.videoId.isNotBlank()) {
+                base += currentVideo
+                _currentIndex.value = 0
+            } else if (curIdx !in base.indices && base.isNotEmpty()) {
+                _currentIndex.value = 0
+            }
+            val existingIds = base.mapTo(HashSet()) { it.videoId }
+            items.filter { it.videoId.isNotBlank() && existingIds.add(it.videoId) }.forEach { base.add(it) }
+            _queueItems.value = base
+        }
+        onQueueChanged?.invoke()
+    }
+
     fun seedList(items: List<QueueItem>, startIndex: Int) {
         if (items.isEmpty()) {
             clearQueue()
@@ -200,11 +277,18 @@ object QueueManager {
     fun advanceNext(): QueueItem? {
         val next = synchronized(lock) {
             val list = _queueItems.value
-            val nextIdx = _currentIndex.value + 1
-            if (nextIdx !in list.indices) null
-            else {
-                _currentIndex.value = nextIdx
-                list[nextIdx]
+            val idx = _currentIndex.value
+            when {
+                idx < 0 || list.isEmpty() -> null
+                idx + 1 < list.size -> {
+                    _currentIndex.value = idx + 1
+                    list[idx + 1]
+                }
+                _repeatMode.value == RepeatMode.ALL && list.size > 1 -> {
+                    _currentIndex.value = 0
+                    list[0]
+                }
+                else -> null
             }
         }
         if (next != null) onQueueChanged?.invoke()
@@ -214,11 +298,18 @@ object QueueManager {
     fun stepPrevious(): QueueItem? {
         val prev = synchronized(lock) {
             val list = _queueItems.value
-            val prevIdx = _currentIndex.value - 1
-            if (prevIdx !in list.indices) null
-            else {
-                _currentIndex.value = prevIdx
-                list[prevIdx]
+            val idx = _currentIndex.value
+            when {
+                idx < 0 || list.isEmpty() -> null
+                idx - 1 >= 0 && idx - 1 < list.size -> {
+                    _currentIndex.value = idx - 1
+                    list[idx - 1]
+                }
+                _repeatMode.value == RepeatMode.ALL && list.size > 1 -> {
+                    _currentIndex.value = list.lastIndex
+                    list.last()
+                }
+                else -> null
             }
         }
         if (prev != null) onQueueChanged?.invoke()
@@ -282,9 +373,10 @@ object QueueManager {
 
     fun clearQueue() {
         val hadAny = synchronized(lock) {
-            val nonEmpty = _queueItems.value.isNotEmpty() || _currentIndex.value != -1
+            val nonEmpty = _queueItems.value.isNotEmpty() || _currentIndex.value != -1 || _shuffleEnabled.value
             _queueItems.value = emptyList()
             _currentIndex.value = -1
+            _shuffleEnabled.value = false
             nonEmpty
         }
         if (hadAny) onQueueChanged?.invoke()

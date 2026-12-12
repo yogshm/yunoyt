@@ -29,6 +29,7 @@ class YunoApplication : Application(), ImageLoaderFactory {
         HighQualityAudio.init(this)
         OriginalAudioLock.init(this)
         StableVolume.init(this)
+        com.yuno.music.AudioEffectsManager.init(this)
         AutoCaptionsOnMute.init(this)
         AutoplayEnabled.init(this)
         PlayerControls.init(this)

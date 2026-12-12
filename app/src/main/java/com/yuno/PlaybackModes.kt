@@ -301,6 +301,7 @@ object PlayerAudioEngine {
     private var _ultraBoostMb by mutableIntStateOf(0)
     val ultraBoostMb: Int get() = _ultraBoostMb
 
+    var isMusicMode by mutableStateOf(false)
     var onBoostChanged: (() -> Unit)? = null
 
     fun setUltraBoostMb(mb: Int) {

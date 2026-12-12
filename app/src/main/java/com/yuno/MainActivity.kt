@@ -49,6 +49,8 @@ import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -171,6 +173,7 @@ class MainActivity : ComponentActivity() {
 enum class Tab(val label: String, val icon: ImageVector, val selectedIcon: ImageVector, val iconScale: Float = 1f) {
     Home("Home", YunoIcons.Home, YunoIcons.Home),
     Shorts("Shorts", SfIcons.Shorts, SfIcons.Shorts, 0.85f),
+    Music("Music", Icons.Rounded.LibraryMusic, Icons.Rounded.LibraryMusic, 0.90f),
     Subscriptions("Subs", SfIcons.Subscriptions, SfIcons.Subscriptions, 1.08f),
     Library("You", YunoIcons.TabLibrary, YunoIcons.TabLibrary, 0.84f),
 }
@@ -648,6 +651,12 @@ fun YunoApp() {
                             overlayBottom = stackBottom + NavHeight + 28.dp,
                             onChannel = ::showChannel,
                         )
+                        Tab.Music -> com.yuno.music.MusicHomeScreen(
+                            player = player,
+                            contentPadding = contentPadding,
+                            onAccount = openSettingsPage,
+                            onOpenAsVideo = { player.open(it) },
+                        )
                         Tab.Library -> LibraryScreen(
                             lib, contentPadding, onOpen = player::open,
                             onOpenPlaylist = { navigator.push(AppRoute.Playlist(it)) },
@@ -712,7 +721,7 @@ fun YunoApp() {
         val channelLayout = channel != null && channel.current in setOf(
             ChannelTab.Videos, ChannelTab.Live, ChannelTab.Shows, ChannelTab.Podcasts, ChannelTab.Playlists,
         )
-        if (!(route == null && tab == Tab.Shorts)) {
+        if (!(route == null && (tab == Tab.Shorts || tab == Tab.Music))) {
             val shareContext = LocalContext.current
             PageTopBar(
                 onBack = if (route != null) goBack else null,
@@ -905,7 +914,8 @@ fun YunoApp() {
                 bottomSafePx = bottomSafePx,
                 onExpand = { player.expanded = true },
                 onDismiss = player::close,
-                showVideo = !showNowPlaying && !showFullscreen && !playerDock.coversMiniArt,
+                showVideo = !showNowPlaying && !showFullscreen && !playerDock.coversMiniArt &&
+                    player.playbackMode != PlaybackMode.MUSIC_AUDIO_ONLY,
                 dock = activeDock,
             )
         }
@@ -927,6 +937,7 @@ fun YunoApp() {
             PlayerSheet.Settings -> PlayerSettingsSheet(player, onDismiss = { player.sheet = null })
             PlayerSheet.AudioTrack -> AudioTrackSheet(player, onDismiss = { player.sheet = null })
             PlayerSheet.SleepTimer -> SleepTimerSheet(onDismiss = { player.sheet = null })
+            PlayerSheet.Equalizer -> com.yuno.music.EqualizerSheet(onDismiss = { player.sheet = null })
             null -> Unit
         }
         player.playlistTarget?.let { video ->

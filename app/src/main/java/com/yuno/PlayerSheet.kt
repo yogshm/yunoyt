@@ -114,15 +114,23 @@ fun NowPlayingSheet(
                 .fillMaxSize(),
         ) {
             CompositionLocalProvider(LocalPlayerDock provides dock) {
-                PlayerScreen(
-                    state = player,
-                    sheetMotion = motion,
-                    dock = dock,
-                    onOpen = onOpen,
-                    onCollapse = { motion.close() },
-                    onFullscreen = onFullscreen,
-                    bottomClearance = bottomClearance,
-                )
+                if (player.openedFromMusicTab || player.playbackMode == PlaybackMode.MUSIC_AUDIO_ONLY) {
+                    com.yuno.music.MusicPlayerScreen(
+                        state = player,
+                        onCollapse = { if (reducedMotion) onDismiss() else motion.close() },
+                        onSwitchToVideo = { player.switchPlaybackMode(PlaybackMode.VIDEO) },
+                    )
+                } else {
+                    PlayerScreen(
+                        state = player,
+                        sheetMotion = motion,
+                        dock = dock,
+                        onOpen = onOpen,
+                        onCollapse = { motion.close() },
+                        onFullscreen = onFullscreen,
+                        bottomClearance = bottomClearance,
+                    )
+                }
             }
         }
         }

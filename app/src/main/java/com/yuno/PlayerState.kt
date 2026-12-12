@@ -105,6 +105,36 @@ class PlayerState(private val scope: CoroutineScope) {
         private set
     private var captionsBeforeMute: Boolean? = null
     var speedPanelOpen by mutableStateOf(false)
+    var playbackMode by mutableStateOf(PlaybackMode.VIDEO)
+        private set
+    var openedFromMusicTab by mutableStateOf(false)
+        internal set
+    var shuffleEnabled by mutableStateOf(QueueManager.shuffleEnabled.value)
+        private set
+    var repeatMode by mutableStateOf(QueueManager.repeatMode.value)
+        private set
+
+    val audioCodecBadge: String?
+        get() {
+            val groups = controller?.currentTracks?.groups.orEmpty()
+            val selected = groups
+                .filter { it.type == C.TRACK_TYPE_AUDIO && it.isSelected }
+                .flatMap { g -> (0 until g.length).filter { g.isTrackSelected(it) }.map { g.getTrackFormat(it) } }
+                .firstOrNull()
+                ?: groups.filter { it.type == C.TRACK_TYPE_AUDIO }.firstNotNullOfOrNull { g ->
+                    if (g.length > 0) g.getTrackFormat(0) else null
+                }
+                ?: return null
+            val mime = selected.sampleMimeType.orEmpty().lowercase()
+            val codec = selected.codecs.orEmpty().lowercase()
+            return when {
+                "opus" in codec || "opus" in mime -> "OPUS"
+                "mp4a" in codec || "aac" in mime || "mp4" in mime -> "AAC"
+                "vorbis" in codec || "vorbis" in mime -> "VORBIS"
+                "flac" in codec || "flac" in mime -> "FLAC"
+                else -> "HQ"
+            }
+        }
     /** Finger is held for temporary 2× playback. */
     var holdSpeedActive by mutableStateOf(false)
         internal set
@@ -129,6 +159,12 @@ class PlayerState(private val scope: CoroutineScope) {
                 queueIndex = idx
                 syncQueueUiState()
             }
+        }
+        scope.launch {
+            QueueManager.shuffleEnabled.collect { on -> shuffleEnabled = on }
+        }
+        scope.launch {
+            QueueManager.repeatMode.collect { mode -> repeatMode = mode }
         }
         // The service's stream recovery has no player event for its outcome: follow its state.
         scope.launch {
@@ -260,14 +296,106 @@ class PlayerState(private val scope: CoroutineScope) {
     val hasNext: Boolean get() = QueueManager.hasNext() || queue.isNotEmpty()
 
     fun open(item: VideoItem, expand: Boolean = true, startMs: Long? = null) =
-        openInternal(item, expand = expand, startMs = startMs, preserveQueue = false)
+        openInternal(item, expand = expand, startMs = startMs, preserveQueue = false, musicMode = false)
+
+    /** Opens a track from YouTube Music in Audio-Only mode and optionally seeds RDAMVM Radio into QueueManager. */
+    fun playMusicTrack(
+        track: com.yuno.music.MusicTrack,
+        startRadio: Boolean = true,
+        expand: Boolean = true,
+    ) {
+        val item = track.toVideoItem()
+        openInternal(item, expand = expand, startMs = 0L, preserveQueue = false, musicMode = true)
+        if (startRadio) {
+            scope.launch {
+                val radioTracks = com.yuno.music.YouTubeMusicApi.startRadio(track.videoId)
+                if (current?.id != track.videoId) return@launch
+                val filtered = radioTracks.filter { it.videoId != track.videoId }
+                if (filtered.isNotEmpty()) {
+                    QueueManager.appendUpcoming(
+                        items = filtered.map { it.toQueueItem() },
+                        currentVideo = track.toQueueItem(),
+                    )
+                    filtered.forEach { known[it.videoId] = it.toVideoItem() }
+                    rebuildQueue()
+                }
+            }
+        }
+    }
+
+    /** Opens an album/playlist/shelf of tracks in Music Audio-Only mode with optional shuffle. */
+    fun playMusicQueue(
+        tracks: List<com.yuno.music.MusicTrack>,
+        startIndex: Int = 0,
+        shuffle: Boolean = false,
+        expand: Boolean = true,
+    ) {
+        val clean = tracks.filter { it.videoId.isNotBlank() }
+        if (clean.isEmpty()) return
+        val order = if (shuffle) clean.shuffled() else clean
+        val idx = if (shuffle) 0 else startIndex.coerceIn(0, order.lastIndex)
+        playbackMode = PlaybackMode.MUSIC_AUDIO_ONLY
+        openedFromMusicTab = true
+        PlayerAudioEngine.isMusicMode = true
+        applyVideoTrack()
+        val videoItems = order.map { it.toVideoItem() }
+        videoItems.forEach { known[it.id] = it }
+        openList(videoItems, start = idx, shuffle = false, musicMode = true)
+        if (!expand) expanded = false
+    }
+
+    /** Replaces upcoming queue items with fresh YouTube Music Radio (`RDAMVM`) for the active track. */
+    fun startRadioForCurrent() {
+        val cur = current ?: return
+        scope.launch {
+            val tracks = com.yuno.music.YouTubeMusicApi.startRadio(cur.id)
+            if (current?.id != cur.id || tracks.isEmpty()) return@launch
+            val upcoming = tracks.filter { it.videoId != cur.id }
+            QueueManager.seedList(listOf(cur.toQueueItem()) + upcoming.map { it.toQueueItem() }, 0)
+            upcoming.forEach { known[it.videoId] = it.toVideoItem() }
+            rebuildQueue()
+            actionMessage = "Radio started"
+        }
+    }
+
+    /** Switches smoothly between Music Audio-Only and Video at the exact current millisecond. */
+    fun switchPlaybackMode(target: PlaybackMode) {
+        if (playbackMode == target) {
+            if (target == PlaybackMode.VIDEO) openedFromMusicTab = false
+            return
+        }
+        playbackMode = target
+        PlayerAudioEngine.isMusicMode = target == PlaybackMode.MUSIC_AUDIO_ONLY
+        if (target == PlaybackMode.VIDEO) {
+            openedFromMusicTab = false
+        }
+        applyVideoTrack()
+        if (target == PlaybackMode.VIDEO) {
+            VideoSurfaceCoordinator.reassert(controller)
+        }
+    }
+
+    fun toggleShuffle(): Boolean {
+        val next = QueueManager.toggleShuffle()
+        rebuildQueue()
+        return next
+    }
+
+    fun cycleRepeatMode(): QueueManager.RepeatMode = QueueManager.cycleRepeatMode()
 
     private fun openInternal(
         item: VideoItem,
         expand: Boolean = true,
         startMs: Long? = null,
         preserveQueue: Boolean = false,
+        musicMode: Boolean = playbackMode == PlaybackMode.MUSIC_AUDIO_ONLY && preserveQueue,
     ) {
+        val targetMode = if (musicMode) PlaybackMode.MUSIC_AUDIO_ONLY else PlaybackMode.VIDEO
+        val modeChanged = playbackMode != targetMode
+        playbackMode = targetMode
+        openedFromMusicTab = musicMode
+        PlayerAudioEngine.isMusicMode = musicMode
+        if (modeChanged) applyVideoTrack()
         val same = current?.id == item.id && error == null
         if (expand) {
             // The video already in the bar just expands. A different one may grow from its thumbnail.
@@ -277,6 +405,7 @@ class PlayerState(private val scope: CoroutineScope) {
         }
         if (same) {
             if (startMs != null) seekTo(startMs)
+            if (targetMode == PlaybackMode.VIDEO) VideoSurfaceCoordinator.reassert(controller)
             return
         }
         if (!preserveQueue) QueueManager.clearQueue()
@@ -339,10 +468,14 @@ class PlayerState(private val scope: CoroutineScope) {
      * Plays [items] as one queue, starting at [start]. [shuffle] reorders a copy first and
      * starts at the new front. The list on screen is left as it is.
      */
-    fun openList(items: List<VideoItem>, start: Int = 0, shuffle: Boolean = false) {
+    fun openList(items: List<VideoItem>, start: Int = 0, shuffle: Boolean = false, musicMode: Boolean = false) {
         val order = items.filter { it.id.isNotBlank() }.let { if (shuffle) it.shuffled() else it }
         if (order.isEmpty()) return
         val index = if (shuffle) 0 else start.coerceIn(0, order.lastIndex)
+        playbackMode = if (musicMode) PlaybackMode.MUSIC_AUDIO_ONLY else PlaybackMode.VIDEO
+        openedFromMusicTab = musicMode
+        PlayerAudioEngine.isMusicMode = musicMode
+        applyVideoTrack()
         if (!shuffle && current?.id == order[index].id && error == null) {
             expanded = true
             openRequest++
@@ -1195,12 +1328,12 @@ class PlayerState(private val scope: CoroutineScope) {
 
     private var wantAside = false
 
-    /** Video off only after sustained background playback, or while Shorts has the decoder. */
+    /** Video off in Music Audio-Only mode, after sustained background playback, or while Shorts has the decoder. */
     private fun applyVideoTrack() {
-        val off = backgroundVideoOff || wantAside
+        val off = backgroundVideoOff || wantAside || playbackMode == PlaybackMode.MUSIC_AUDIO_ONLY
         val player = controller ?: return
         if (player.trackSelectionParameters.disabledTrackTypes.contains(androidx.media3.common.C.TRACK_TYPE_VIDEO) == off) return
-        Log.i(TAG, if (off) "video off (${if (wantAside) "Shorts" else "background playback"})" else "video on")
+        Log.i(TAG, if (off) "video off (${if (playbackMode == PlaybackMode.MUSIC_AUDIO_ONLY) "Music Audio-Only" else if (wantAside) "Shorts" else "background playback"})" else "video on")
         player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
             .setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_VIDEO, off)
             .build()
@@ -1226,6 +1359,9 @@ class PlayerState(private val scope: CoroutineScope) {
             stop()
             clearMediaItems()
         }
+        playbackMode = PlaybackMode.VIDEO
+        openedFromMusicTab = false
+        PlayerAudioEngine.isMusicMode = false
         muted = false
         captionsBeforeMute = null
         queue = emptyList()
@@ -1557,7 +1693,9 @@ fun rememberPlayerState(): PlayerState {
     return state
 }
 
-enum class PlayerSheet { Quality, Speed, Chapters, Comments, LiveChat, Queue, Captions, Transcript, Settings, AudioTrack, SleepTimer }
+enum class PlaybackMode { VIDEO, MUSIC_AUDIO_ONLY }
+
+enum class PlayerSheet { Quality, Speed, Chapters, Comments, LiveChat, Queue, Captions, Transcript, Settings, AudioTrack, SleepTimer, Equalizer }
 
 val PlayerSheet?.isPanel: Boolean get() = this == PlayerSheet.Comments || this == PlayerSheet.LiveChat || this == PlayerSheet.Transcript
 

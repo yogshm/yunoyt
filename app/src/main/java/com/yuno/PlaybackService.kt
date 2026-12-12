@@ -129,6 +129,33 @@ class PlaybackService : MediaSessionService() {
             StableVolume.onChanged = { _ -> it.sync() }
             PlayerAudioEngine.onBoostChanged = { it.sync() }
         }
+        val eqListener = object : Player.Listener {
+            override fun onAudioSessionIdChanged(audioSessionId: Int) =
+                com.yuno.music.AudioEffectsManager.sync(audioSessionId)
+
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (isPlaying && com.yuno.music.AudioEffectsManager.enabled) {
+                    com.yuno.music.AudioEffectsManager.sync(player.audioSessionId)
+                }
+            }
+        }
+        audioEffectsListener = eqListener
+        player.addListener(eqListener)
+        player.repeatMode = if (QueueManager.repeatMode.value == QueueManager.RepeatMode.ONE) {
+            Player.REPEAT_MODE_ONE
+        } else {
+            Player.REPEAT_MODE_OFF
+        }
+        val mainHandler = Handler(Looper.getMainLooper())
+        QueueManager.onRepeatModeChanged = { mode ->
+            mainHandler.post {
+                player.repeatMode = if (mode == QueueManager.RepeatMode.ONE) {
+                    Player.REPEAT_MODE_ONE
+                } else {
+                    Player.REPEAT_MODE_OFF
+                }
+            }
+        }
         sleepTimer = SleepTimerController(player).also {
             player.addListener(it)
             SleepTimer.onChanged = { it.sync() }
@@ -167,6 +194,7 @@ class PlaybackService : MediaSessionService() {
     private var resumeSaver: ResumeSaver? = null
     private var watchTime: WatchTimeReporter? = null
     private var stableVolume: StableVolumeController? = null
+    private var audioEffectsListener: Player.Listener? = null
     private var sleepTimer: SleepTimerController? = null
     private var queuePreloader: QueuePreloader? = null
     private var sessionPlayer: AutoplayForwardingPlayer? = null
@@ -178,6 +206,9 @@ class PlaybackService : MediaSessionService() {
         SleepTimer.onChanged = null
         AutoplayEnabled.onChanged = null
         QueueManager.onQueueChanged = null
+        QueueManager.onRepeatModeChanged = null
+        audioEffectsListener = null
+        com.yuno.music.AudioEffectsManager.release()
         stableVolume?.release()
         sleepTimer?.release()
         queuePreloader?.release()
@@ -956,7 +987,17 @@ private class QueuePreloader(
         if (advancingForId == currentId) return
         advancingForId = currentId
         io.execute {
-            val next = AutoplayEngine.resolveNextBlocking(currentId)
+            val musicRadioNext = if (PlayerAudioEngine.isMusicMode) {
+                val radio = com.yuno.music.YouTubeMusicApi.startRadioBlocking(currentId)
+                val played = AutoplayEngine.sessionPlayedSnapshot
+                val fresh = radio.filter { it.videoId != currentId && it.videoId !in played }
+                    .ifEmpty { radio.filter { it.videoId != currentId } }
+                if (fresh.isNotEmpty()) {
+                    QueueManager.appendUpcoming(fresh.map { it.toQueueItem() })
+                }
+                fresh.firstOrNull()?.toVideoItem()
+            } else null
+            val next = musicRadioNext ?: AutoplayEngine.resolveNextBlocking(currentId)
             main.post {
                 if (advancingForId == currentId) advancingForId = null
                 if (next == null) return@post
@@ -964,6 +1005,10 @@ private class QueuePreloader(
                 if (onlyIfEnded && (player.playbackState != Player.STATE_ENDED || AutoplayEngine.isForegroundExpandedPlayer)) return@post
                 if (AutoplayEngine.wasStoppedBySleepTimer(currentId)) return@post
                 if (!AutoplayEnabled.on && onlyIfEnded) return@post
+                if (musicRadioNext != null && QueueManager.hasNext()) {
+                    advanceQueueItem()
+                    return@post
+                }
                 AutoplayEngine.recordPlayed(currentId)
                 AutoplayEngine.recordPlayed(next.id)
                 val item = MediaItem.Builder()
