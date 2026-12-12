@@ -22,21 +22,26 @@ import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.annotation.StringRes
 import androidx.compose.ui.res.stringResource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
@@ -48,6 +53,10 @@ import androidx.compose.material.icons.rounded.ArrowDropDown
 import androidx.compose.material.icons.rounded.ClearAll
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PlaylistPlay
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.DoNotDisturbOn
@@ -57,6 +66,7 @@ import androidx.compose.material.icons.rounded.LibraryAdd
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -124,11 +134,20 @@ fun VideoOptionsSheet(video: VideoItem, player: PlayerState, onDismiss: () -> Un
                 Text(video.channel, color = c.onSurfaceVariant, fontSize = 13.sp, maxLines = 1)
             }
         }
-        OptionRow(Icons.Rounded.PlaylistPlay, stringResource(R.string.ui_play_next)) { player.playNext(video); onDismiss() }
-        OptionRow(Icons.AutoMirrored.Rounded.PlaylistAdd, stringResource(R.string.ui_add_to_queue)) { player.addToQueue(video); onDismiss() }
+        OptionRow(Icons.Rounded.PlaylistPlay, "Play next in queue") { player.playNext(video); onDismiss() }
+        OptionRow(Icons.AutoMirrored.Rounded.PlaylistAdd, "Add to queue") { player.addToQueue(video); onDismiss() }
         if (Account.signedIn) {
             OptionRow(Icons.Rounded.WatchLater, stringResource(R.string.ui_save_to_watch_later)) { player.saveToWatchLater(video); onDismiss() }
             OptionRow(Icons.Rounded.LibraryAdd, stringResource(R.string.ui_save_to_playlist)) { onDismiss(); player.openPlaylists(video) }
+        }
+        video.channelUrl?.let { channelUrl ->
+            val openChannel = LocalChannelOpener.current
+            OptionRow(Icons.Rounded.Person, "Go to channel") {
+                onDismiss()
+                player.fullscreen = false
+                player.expanded = false
+                openChannel(channelUrl)
+            }
         }
         OptionRow(Icons.Rounded.Share, stringResource(R.string.ui_share)) {
             shareLink(context, "https://youtu.be/${video.id}", video.title)
@@ -431,77 +450,268 @@ fun QueueCard(player: PlayerState, onOpen: () -> Unit) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun QueueSheet(player: PlayerState, onDismiss: () -> Unit) {
+    val dark = isDarkTheme()
     val c = MaterialTheme.colorScheme
-    val scope = rememberCoroutineScope()
-    val listState = rememberLazyListState()
-    // Clear empties the queue at once; the rows it had stay on screen to slide away.
-    var leavingRows by remember { mutableStateOf<List<VideoItem>?>(null) }
-    /** Ms into the rows' staggered slide; on the animation clock so the close never starts early. */
-    val sweep = remember { Animatable(0f) }
-    val rows = leavingRows ?: player.queue
-    /** 0 = the list, 1 = the empty state; between, the space closes from one height to the other. */
-    val emptied = remember { Animatable(if (player.queue.isEmpty()) 1f else 0f, visibilityThreshold = 0.0005f) }
-    LaunchedEffect(player.queue.isEmpty()) {
-        if (leavingRows == null) emptied.animateTo(if (player.queue.isEmpty()) 1f else 0f, QueueCloseSpec)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = if (dark) Color(0xFF161616) else c.surfaceContainerLow,
+    ) {
+        QueuePanelContent(
+            player = player,
+            darkChrome = dark,
+            onDismiss = onDismiss,
+            modifier = Modifier.fillMaxWidth().fillMaxHeight(0.68f),
+        )
     }
-    val clearAlpha by animateFloatAsState(if (leavingRows == null && player.queue.isNotEmpty()) 1f else 0f, label = "clearAlpha")
-    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = c.surfaceContainerLow) {
-        Row(Modifier.padding(horizontal = PageGutter).padding(bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("Queue", fontFamily = RoundedHeavy, fontWeight = FontWeight.ExtraBold, fontSize = 21.sp, modifier = Modifier.weight(1f))
-            Text(
-                stringResource(R.string.ui_clear), color = c.primary, fontWeight = FontWeight.ExtraBold, fontSize = 14.sp,
-                modifier = Modifier
-                    .graphicsLayer { alpha = clearAlpha }
-                    .pressable(enabled = leavingRows == null && player.queue.isNotEmpty()) {
-                        val visible = listState.layoutInfo.visibleItemsInfo.size.coerceAtLeast(1)
-                        leavingRows = player.queue
-                        player.clearQueue()
-                        scope.launch {
-                            val total = SlideAwayMs + SlideAwayStaggerMs * (visible - 1)
-                            sweep.snapTo(0f)
-                            sweep.animateTo(total.toFloat(), tween(total, easing = LinearEasing))
-                            emptied.animateTo(1f, QueueCloseSpec)
-                            leavingRows = null
-                            sweep.snapTo(0f)
-                        }
-                    }
-                    .padding(8.dp),
+}
+
+@Composable
+fun FullscreenQueueDrawer(player: PlayerState, onDismiss: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.72f))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onDismiss,
+            )
+            .windowInsetsPadding(WindowInsets.displayCutout)
+            .padding(horizontal = 24.dp, vertical = 16.dp),
+        contentAlignment = Alignment.CenterEnd,
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxHeight()
+                .width(420.dp)
+                .frostedSurface(
+                    shape = RoundedCornerShape(20.dp),
+                    dark = true,
+                    containerColor = Color(0xEB161616),
+                    borderColor = Color.White.copy(alpha = 0.14f),
+                    elevation = 16.dp,
+                )
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {},
+                ),
+        ) {
+            QueuePanelContent(
+                player = player,
+                darkChrome = true,
+                onDismiss = onDismiss,
+                modifier = Modifier.fillMaxSize().padding(top = 14.dp),
             )
         }
-        Layout(
-            content = {
-                LazyColumn(Modifier.fillMaxHeight(0.7f), state = listState) {
-                    itemsIndexed(rows, key = { i, v -> "$i-${v.id}" }) { index, video ->
-                        // Top to bottom, one after another, counted from the first row on screen.
-                        val order = (index - listState.firstVisibleItemIndex).coerceAtLeast(0)
-                        SlideAway(slide = { Motion.Exit.transform(((sweep.value - SlideAwayStaggerMs * order) / SlideAwayMs).coerceIn(0f, 1f)) }) {
-                            Box(Modifier.padding(horizontal = PageGutter)) {
-                                VideoRow(video, onClick = { player.playFromQueue(index); onDismiss() }) {
-                                    Box(Modifier.size(40.dp).pressable { player.removeFromQueue(index) }, contentAlignment = Alignment.Center) {
-                                        Icon(SfIcons.Close, "Remove from queue", tint = c.onSurfaceVariant)
+    }
+}
+
+@Composable
+private fun QueuePanelContent(
+    player: PlayerState,
+    darkChrome: Boolean,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val c = MaterialTheme.colorScheme
+    val items = player.queueItems
+    val curIdx = player.queueIndex
+    val upcomingCount = if (curIdx >= 0) (items.size - (curIdx + 1)).coerceAtLeast(0) else 0
+    val titleColor = if (darkChrome) Color.White else c.onSurface
+    val subColor = if (darkChrome) Color.White.copy(alpha = 0.7f) else c.onSurfaceVariant
+    val dividerColor = if (darkChrome) Color.White.copy(alpha = 0.09f) else c.outlineVariant.copy(alpha = 0.5f)
+    val listState = rememberLazyListState()
+
+    Column(modifier) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = PageGutter).padding(bottom = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("Queue", fontFamily = RoundedHeavy, fontWeight = FontWeight.ExtraBold, fontSize = 20.sp, color = titleColor)
+                if (items.isNotEmpty()) {
+                    val posText = if (curIdx in items.indices) "${curIdx + 1} / ${items.size}" else "${items.size} queued"
+                    val subText = if (upcomingCount > 0) "$posText · $upcomingCount up next" else posText
+                    Text(subText, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = subColor)
+                }
+            }
+            if (items.isNotEmpty()) {
+                Text(
+                    stringResource(R.string.ui_clear),
+                    color = if (darkChrome) Color(0xFFFF4E6E) else c.primary,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.5.sp,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .pressable { player.clearQueue() }
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                )
+                Spacer(Modifier.width(4.dp))
+            }
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .background(if (darkChrome) Color.White.copy(alpha = 0.12f) else c.surfaceContainerHigh)
+                    .pressable(onClick = onDismiss),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(Icons.Rounded.Close, contentDescription = "Close queue", tint = titleColor, modifier = Modifier.size(18.dp))
+            }
+        }
+        HorizontalDivider(thickness = 1.dp, color = dividerColor)
+        if (items.isEmpty()) {
+            Box(
+                modifier = Modifier.fillMaxWidth().weight(1f, fill = false).padding(horizontal = PageGutter, vertical = 32.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    "Your queue is empty — tap ⋮ on any video to Play next or Add to queue",
+                    color = subColor,
+                    fontSize = 13.5.sp,
+                    lineHeight = 19.sp,
+                    textAlign = TextAlign.Center,
+                )
+            }
+        } else {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxWidth().weight(1f),
+                contentPadding = PaddingValues(vertical = 8.dp),
+            ) {
+                itemsIndexed(items, key = { _, item -> item.uid }, contentType = { _, _ -> "queue_row" }) { index, entry ->
+                    val isCurrent = index == curIdx
+                    val rowBg = when {
+                        isCurrent && darkChrome -> Color(0x28FF0033)
+                        isCurrent -> c.primary.copy(alpha = 0.12f)
+                        else -> Color.Transparent
+                    }
+                    Column(Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 3.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(rowBg)
+                                .pressable(pressedScale = 0.99f) { player.playQueueAt(index) }
+                                .padding(horizontal = 8.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .width(96.dp)
+                                    .aspectRatio(16f / 9f)
+                                    .clip(RoundedCornerShape(10.dp)),
+                            ) {
+                                Thumbnail(
+                                    url = entry.thumbnailUrl,
+                                    videoId = entry.videoId,
+                                    radius = 10,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                                if (isCurrent) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopStart)
+                                            .padding(4.dp)
+                                            .clip(CircleShape)
+                                            .background(Color(0xE6FF0033))
+                                            .padding(horizontal = 5.dp, vertical = 2.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(Icons.Rounded.PlayArrow, contentDescription = "Now playing", tint = Color.White, modifier = Modifier.size(12.dp))
                                     }
+                                }
+                                entry.durationText?.takeIf { it.isNotBlank() }?.let { dur ->
+                                    Text(
+                                        dur,
+                                        color = Color.White,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier
+                                            .align(Alignment.BottomEnd)
+                                            .padding(4.dp)
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(if (entry.live) Color(0xE6CC0000) else Color(0xCC000000))
+                                            .padding(horizontal = 4.dp, vertical = 1.dp),
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.width(10.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    entry.title.ifBlank { entry.videoId },
+                                    color = titleColor,
+                                    fontWeight = if (isCurrent) FontWeight.ExtraBold else FontWeight.Bold,
+                                    fontSize = 13.5.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                if (entry.channelName.isNotBlank()) {
+                                    Spacer(Modifier.height(2.dp))
+                                    Text(
+                                        entry.channelName,
+                                        color = subColor,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(28.dp)
+                                        .clip(CircleShape)
+                                        .pressable(enabled = index > 0) { player.moveQueueItem(index, index - 1) },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.KeyboardArrowUp,
+                                        contentDescription = "Move up",
+                                        tint = if (index > 0) subColor else subColor.copy(alpha = 0.25f),
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .size(28.dp)
+                                        .clip(CircleShape)
+                                        .pressable(enabled = index < items.lastIndex) { player.moveQueueItem(index, index + 1) },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.KeyboardArrowDown,
+                                        contentDescription = "Move down",
+                                        tint = if (index < items.lastIndex) subColor else subColor.copy(alpha = 0.25f),
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .size(30.dp)
+                                        .clip(CircleShape)
+                                        .pressable { player.removeQueueAt(index) },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(Icons.Rounded.Close, contentDescription = "Remove from queue", tint = subColor, modifier = Modifier.size(16.dp))
                                 }
                             }
                         }
+                        if (index < items.lastIndex) {
+                            HorizontalDivider(
+                                thickness = 1.dp,
+                                color = dividerColor,
+                                modifier = Modifier.padding(horizontal = 18.dp),
+                            )
+                        }
                     }
                 }
-                Text(
-                    stringResource(R.string.ui_queue_empty),
-                    color = c.onSurfaceVariant, fontSize = 14.sp,
-                    modifier = Modifier.graphicsLayer { alpha = emptied.value }.padding(horizontal = PageGutter, vertical = 24.dp),
-                )
-            },
-        ) { measurables, constraints ->
-            val list = measurables[0].measure(constraints)
-            val empty = measurables[1].measure(constraints.copy(minHeight = 0))
-            val t = emptied.value
-            val height = (list.height + (empty.height - list.height) * t).roundToInt()
-            layout(constraints.maxWidth, height.coerceAtLeast(0)) {
-                if (t < 1f) list.placeRelative(0, 0)
-                empty.placeRelative(0, 0)
             }
         }
-        Spacer(Modifier.height(24.dp))
+        Spacer(Modifier.height(14.dp))
     }
 }
 

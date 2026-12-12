@@ -140,6 +140,7 @@ class PlaybackService : MediaSessionService() {
         val forwarder = AutoplayForwardingPlayer(player, preloader)
         sessionPlayer = forwarder
         AutoplayEnabled.onChanged = { forwarder.notifyCommandsChanged() }
+        QueueManager.onQueueChanged = { forwarder.notifyCommandsChanged() }
         session = MediaSession.Builder(this, forwarder)
             .setSessionActivity(openApp)
             .setCallback(SessionCallback())
@@ -176,6 +177,7 @@ class PlaybackService : MediaSessionService() {
         PlayerAudioEngine.setUltraBoostMb(0)
         SleepTimer.onChanged = null
         AutoplayEnabled.onChanged = null
+        QueueManager.onQueueChanged = null
         stableVolume?.release()
         sleepTimer?.release()
         queuePreloader?.release()
@@ -838,7 +840,14 @@ private class QueuePreloader(
             val pos = player.currentPosition
             val currentId = player.currentMediaItem?.mediaId?.ifBlank { null }
             if (dur > 0 && dur - pos in 1_000L..16_000L) {
-                if (player.hasNextMediaItem()) {
+                val nextQueuedId = QueueManager.peekNext()?.videoId?.ifBlank { null }
+                if (nextQueuedId != null) {
+                    if (nextQueuedId != lastPrefetchedId) {
+                        lastPrefetchedId = nextQueuedId
+                        StreamCache.prefetch(nextQueuedId)
+                        Net.prewarmMediaConnection()
+                    }
+                } else if (player.hasNextMediaItem()) {
                     val nextIndex = player.nextMediaItemIndex
                     if (nextIndex in 0 until player.mediaItemCount) {
                         val nextId = player.getMediaItemAt(nextIndex).mediaId
@@ -884,12 +893,62 @@ private class QueuePreloader(
     override fun onPlaybackStateChanged(playbackState: Int) {
         if (playbackState != Player.STATE_ENDED) return
         val currentId = player.currentMediaItem?.mediaId?.ifBlank { null } ?: return
+        if (AutoplayEngine.wasStoppedBySleepTimer(currentId)) return
+        // Queue takes strict priority over Autoplay (Foreground, Mini Player, and Background).
+        if (QueueManager.hasNext()) {
+            advanceQueueItem()
+            return
+        }
         if (player.hasNextMediaItem()) return
         if (!AutoplayEnabled.on || player.isCurrentMediaItemLive) return
-        if (AutoplayEngine.wasStoppedBySleepTimer(currentId)) return
         // Foreground Portrait/Fullscreen uses the interactive 5s "Up Next" countdown card instead.
         if (AutoplayEngine.isForegroundExpandedPlayer) return
         triggerAutoplayAdvance(onlyIfEnded = true)
+    }
+
+    fun advanceQueueItem(): Boolean {
+        val currentId = player.currentMediaItem?.mediaId?.ifBlank { null }
+        val next = QueueManager.advanceNext() ?: return false
+        currentId?.let(AutoplayEngine::recordPlayed)
+        AutoplayEngine.recordPlayed(next.videoId)
+        val item = MediaItem.Builder()
+            .setMediaId(next.videoId)
+            .setUri(YouTube.watchUrl(next.videoId))
+            .setMediaMetadata(
+                MediaMetadata.Builder()
+                    .setTitle(next.title)
+                    .setArtist(next.channelName)
+                    .setArtworkUri(next.thumbnailUrl?.toUri())
+                    .setDurationMs(next.durationSec.takeIf { it > 0 }?.times(1000))
+                    .setMediaType(MediaMetadata.MEDIA_TYPE_VIDEO)
+                    .build(),
+            )
+            .build()
+        player.setMediaItem(item, 0L)
+        player.prepare()
+        player.play()
+        return true
+    }
+
+    fun stepQueuePrevious(): Boolean {
+        val prev = QueueManager.stepPrevious() ?: return false
+        val item = MediaItem.Builder()
+            .setMediaId(prev.videoId)
+            .setUri(YouTube.watchUrl(prev.videoId))
+            .setMediaMetadata(
+                MediaMetadata.Builder()
+                    .setTitle(prev.title)
+                    .setArtist(prev.channelName)
+                    .setArtworkUri(prev.thumbnailUrl?.toUri())
+                    .setDurationMs(prev.durationSec.takeIf { it > 0 }?.times(1000))
+                    .setMediaType(MediaMetadata.MEDIA_TYPE_VIDEO)
+                    .build(),
+            )
+            .build()
+        player.setMediaItem(item, 0L)
+        player.prepare()
+        player.play()
+        return true
     }
 
     fun triggerAutoplayAdvance(onlyIfEnded: Boolean) {
@@ -966,8 +1025,8 @@ private class AutoplayForwardingPlayer(
 
     override fun getAvailableCommands(): Player.Commands {
         val base = super.getAvailableCommands()
-        val addNext = !super.hasNextMediaItem() && canAutoplayNext()
-        val addPrev = !super.hasPreviousMediaItem() && AutoplayEngine.hasPreviousItem
+        val addNext = QueueManager.hasNext() || (!super.hasNextMediaItem() && canAutoplayNext())
+        val addPrev = QueueManager.hasPrevious() || (!super.hasPreviousMediaItem() && AutoplayEngine.hasPreviousItem)
         if (!addNext && !addPrev) return base
         return base.buildUpon().apply {
             if (addNext) {
@@ -982,12 +1041,12 @@ private class AutoplayForwardingPlayer(
     }
 
     override fun isCommandAvailable(command: Int): Boolean {
-        if (!super.hasNextMediaItem() && canAutoplayNext() &&
+        if ((QueueManager.hasNext() || (!super.hasNextMediaItem() && canAutoplayNext())) &&
             (command == Player.COMMAND_SEEK_TO_NEXT || command == Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
         ) {
             return true
         }
-        if (!super.hasPreviousMediaItem() && AutoplayEngine.hasPreviousItem &&
+        if ((QueueManager.hasPrevious() || (!super.hasPreviousMediaItem() && AutoplayEngine.hasPreviousItem)) &&
             (command == Player.COMMAND_SEEK_TO_PREVIOUS || command == Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
         ) {
             return true
@@ -995,27 +1054,31 @@ private class AutoplayForwardingPlayer(
         return super.isCommandAvailable(command)
     }
 
-    override fun hasNextMediaItem(): Boolean = super.hasNextMediaItem() || canAutoplayNext()
+    override fun hasNextMediaItem(): Boolean = QueueManager.hasNext() || super.hasNextMediaItem() || canAutoplayNext()
 
-    override fun hasPreviousMediaItem(): Boolean = super.hasPreviousMediaItem() || AutoplayEngine.hasPreviousItem
+    override fun hasPreviousMediaItem(): Boolean = QueueManager.hasPrevious() || super.hasPreviousMediaItem() || AutoplayEngine.hasPreviousItem
 
     override fun seekToNext() {
-        if (super.hasNextMediaItem()) super.seekToNext()
+        if (QueueManager.hasNext()) preloader.advanceQueueItem()
+        else if (super.hasNextMediaItem()) super.seekToNext()
         else if (canAutoplayNext()) preloader.triggerAutoplayAdvance(onlyIfEnded = false)
     }
 
     override fun seekToNextMediaItem() {
-        if (super.hasNextMediaItem()) super.seekToNextMediaItem()
+        if (QueueManager.hasNext()) preloader.advanceQueueItem()
+        else if (super.hasNextMediaItem()) super.seekToNextMediaItem()
         else if (canAutoplayNext()) preloader.triggerAutoplayAdvance(onlyIfEnded = false)
     }
 
     override fun seekToPrevious() {
-        if (super.hasPreviousMediaItem()) super.seekToPrevious()
+        if (QueueManager.hasPrevious()) preloader.stepQueuePrevious()
+        else if (super.hasPreviousMediaItem()) super.seekToPrevious()
         else AutoplayEngine.skipPreviousCallback?.let { cb -> main.post(cb) }
     }
 
     override fun seekToPreviousMediaItem() {
-        if (super.hasPreviousMediaItem()) super.seekToPreviousMediaItem()
+        if (QueueManager.hasPrevious()) preloader.stepQueuePrevious()
+        else if (super.hasPreviousMediaItem()) super.seekToPreviousMediaItem()
         else AutoplayEngine.skipPreviousCallback?.let { cb -> main.post(cb) }
     }
 }

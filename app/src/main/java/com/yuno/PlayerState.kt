@@ -118,6 +118,18 @@ class PlayerState(private val scope: CoroutineScope) {
 
 
     init {
+        scope.launch {
+            QueueManager.queueItems.collect { items ->
+                queueItems = items
+                syncQueueUiState()
+            }
+        }
+        scope.launch {
+            QueueManager.currentIndex.collect { idx ->
+                queueIndex = idx
+                syncQueueUiState()
+            }
+        }
         // The service's stream recovery has no player event for its outcome: follow its state.
         scope.launch {
             snapshotFlow { StreamRecovery.recovering to StreamRecovery.failed }.collect { (_, failed) ->
@@ -239,11 +251,23 @@ class PlayerState(private val scope: CoroutineScope) {
     /** Videos after the current one, in play order. */
     var queue by mutableStateOf<List<VideoItem>>(emptyList())
         private set
+    var queueItems by mutableStateOf<List<QueueItem>>(QueueManager.queueItems.value)
+        private set
+    var queueIndex by mutableIntStateOf(QueueManager.currentIndex.value)
+        private set
     var hasPrevious by mutableStateOf(false)
         private set
-    val hasNext: Boolean get() = queue.isNotEmpty()
+    val hasNext: Boolean get() = QueueManager.hasNext() || queue.isNotEmpty()
 
-    fun open(item: VideoItem, expand: Boolean = true, startMs: Long? = null) {
+    fun open(item: VideoItem, expand: Boolean = true, startMs: Long? = null) =
+        openInternal(item, expand = expand, startMs = startMs, preserveQueue = false)
+
+    private fun openInternal(
+        item: VideoItem,
+        expand: Boolean = true,
+        startMs: Long? = null,
+        preserveQueue: Boolean = false,
+    ) {
         val same = current?.id == item.id && error == null
         if (expand) {
             // The video already in the bar just expands. A different one may grow from its thumbnail.
@@ -255,6 +279,7 @@ class PlayerState(private val scope: CoroutineScope) {
             if (startMs != null) seekTo(startMs)
             return
         }
+        if (!preserveQueue) QueueManager.clearQueue()
         known[item.id] = item
         pendingStartMs = startMs?.let { item.id to it }
         show(item, startPlayback = true)
@@ -292,7 +317,8 @@ class PlayerState(private val scope: CoroutineScope) {
             }
             val toAdd = upcoming.filter { it.id !in existingIds }
             if (toAdd.isNotEmpty()) {
-                toAdd.forEach { player.addMediaItem(mediaItemFor(it)) }
+                val curQueue = current?.toQueueItem()
+                toAdd.forEach { QueueManager.addToQueue(it.toQueueItem(), curQueue) }
                 rebuildQueue()
             }
         }
@@ -328,6 +354,7 @@ class PlayerState(private val scope: CoroutineScope) {
         openRequest++
         val player = controller
         if (player == null) {
+            QueueManager.seedList(order.map { it.toQueueItem() }, index)
             pendingList = order
             pendingIndex = index
             pendingStart = null
@@ -341,6 +368,7 @@ class PlayerState(private val scope: CoroutineScope) {
         SavedSession.resumeSaving()
         Net.prewarmMediaConnection()
         val item = order[index]
+        QueueManager.seedList(order.map { it.toQueueItem() }, index)
         if (current != null && current?.id != item.id) {
             blankUntilFrame = true
             player.pause()
@@ -348,7 +376,7 @@ class PlayerState(private val scope: CoroutineScope) {
         val position = ResumeStore.startPosition(item.id)
         swapping = true
         try {
-            player.setMediaItems(order.map { mediaItemFor(it) }, index, position)
+            player.setMediaItem(mediaItemFor(item), position)
         } finally {
             swapping = false
         }
@@ -468,6 +496,7 @@ class PlayerState(private val scope: CoroutineScope) {
                     if (!aspectFromFrames) d.aspect?.let { videoAspect = it }
                     if (d.live) liveChat.start(item.id)
                     known[item.id] = d.item
+                    QueueManager.updateCurrentMetadata(d.item)
                     // Refresh the history row with title/thumb/duration from details.
                     WatchHistory.record(d.item)
                     if (!d.live) {
@@ -550,50 +579,56 @@ class PlayerState(private val scope: CoroutineScope) {
         player.prepare()
     }
 
-    /** Plays right after the current video. Nothing playing: starts it in the mini-player. */
+    /** Plays right after the current video in the queue. Nothing playing: starts it in the mini-player. */
     fun playNext(item: VideoItem) {
-        val player = controller ?: return
         known[item.id] = item
-        if (current == null || player.mediaItemCount == 0) { open(item, expand = false); return }
-        player.addMediaItem(player.currentMediaItemIndex + 1, mediaItemFor(item))
-        actionMessage = "Playing next"
-        continueIfEnded(player)
-    }
-
-    /** Queued after the current video already finished: carry on into it, as YouTube does. */
-    private fun continueIfEnded(player: MediaController) {
-        if (player.playbackState == Player.STATE_ENDED && player.currentMediaItemIndex + 1 < player.mediaItemCount) {
-            player.seekTo(player.currentMediaItemIndex + 1, 0L)
-            player.play()
+        val outcome = QueueManager.playNext(item.toQueueItem(), current?.toQueueItem())
+        if (outcome == QueueManager.InsertOutcome.StartNow || current == null) {
+            openInternal(item, expand = false, preserveQueue = true)
+            return
+        }
+        actionMessage = "Playing next in queue"
+        if (controller?.playbackState == Player.STATE_ENDED) {
+            playNextUp()
         }
     }
 
     fun addToQueue(item: VideoItem) {
-        val player = controller ?: return
         known[item.id] = item
-        if (current == null || player.mediaItemCount == 0) { open(item, expand = false); return }
-        player.addMediaItem(mediaItemFor(item))
-        actionMessage = "Added to queue"
-        continueIfEnded(player)
-    }
-
-    /** The bar's Next: the queue's first video or the resolved Autoplay recommendation. */
-    fun playNextUp() {
-        if (queue.isNotEmpty()) playFromQueue(0)
-        else playAutoplayNow()
-    }
-
-    /** Steps back to the previously played video in the queue/history, keeping current as Next Up. */
-    fun playPrevious() {
-        val prev = previousItems.removeLastOrNull() ?: return
-        hasPrevious = previousItems.isNotEmpty()
-        AutoplayEngine.hasPreviousItem = hasPrevious
-        val player = controller
-        val cur = current
-        if (player != null && cur != null && player.mediaItemCount > 0) {
-            player.addMediaItem(player.currentMediaItemIndex + 1, mediaItemFor(cur))
-            rebuildQueue()
+        val outcome = QueueManager.addToQueue(item.toQueueItem(), current?.toQueueItem())
+        if (outcome == QueueManager.InsertOutcome.StartNow || current == null) {
+            openInternal(item, expand = false, preserveQueue = true)
+            return
         }
+        actionMessage = "Added to queue"
+        if (controller?.playbackState == Player.STATE_ENDED) {
+            playNextUp()
+        }
+    }
+
+    /** The bar's Next: advances QueueManager first, then falls back to Autoplay recommendation. */
+    fun playNextUp() {
+        val nextQueued = QueueManager.advanceNext()?.toVideoItem()
+        if (nextQueued != null) {
+            known[nextQueued.id] = nextQueued
+            cancelAutoplayCountdown(rememberDismissal = false)
+            openInternal(nextQueued, expand = false, startMs = 0L, preserveQueue = true)
+            return
+        }
+        playAutoplayNow()
+    }
+
+    /** Steps back in QueueManager first, then falls back to previously played items. */
+    fun playPrevious() {
+        val prevQueued = QueueManager.stepPrevious()?.toVideoItem()
+        if (prevQueued != null) {
+            known[prevQueued.id] = prevQueued
+            cancelAutoplayCountdown(rememberDismissal = false)
+            openInternal(prevQueued, expand = false, startMs = 0L, preserveQueue = true)
+            return
+        }
+        val prev = previousItems.removeLastOrNull() ?: return
+        syncQueueUiState()
         show(prev, startPlayback = true, recordPrevious = false)
     }
 
@@ -628,7 +663,7 @@ class PlayerState(private val scope: CoroutineScope) {
 
     /** 3-tier Autoplay resolver: active Queue -> InnerTube Autoplay -> relatedVideos / StreamInfo.relatedItems. */
     private fun nextAutoplayTarget(videoId: String): VideoItem? {
-        queue.firstOrNull()?.let { return it }
+        QueueManager.peekNext()?.toVideoItem()?.let { return it }
         AutoplayEngine.upNextFor(videoId)?.let { return it }
         val pool = unfilteredRelatedVideos.ifEmpty { relatedVideos.ifEmpty { details?.related.orEmpty() } }
         if (pool.isNotEmpty()) {
@@ -643,30 +678,42 @@ class PlayerState(private val scope: CoroutineScope) {
     fun chapterAt(ms: Long): String? =
         details?.chapters?.lastOrNull { it.startMs <= ms }?.title?.takeIf { it.isNotBlank() }
 
-    /** [index] into [queue]. */
+    /** Jumps directly to any item index in [queueItems]. */
+    fun playQueueAt(index: Int) {
+        val target = QueueManager.playAt(index)?.toVideoItem() ?: return
+        known[target.id] = target
+        cancelAutoplayCountdown(rememberDismissal = false)
+        openInternal(target, expand = false, startMs = 0L, preserveQueue = true)
+    }
+
+    /** [index] into upcoming [queue]. */
     fun playFromQueue(index: Int) {
-        val player = controller ?: return
-        player.seekTo(player.currentMediaItemIndex + 1 + index, 0L)
-        if (player.playbackState == Player.STATE_IDLE) player.prepare()
-        player.play()
+        val cur = QueueManager.currentIndex.value
+        if (cur >= 0) playQueueAt(cur + 1 + index)
     }
 
     fun removeFromQueue(index: Int) {
-        val player = controller ?: return
-        player.removeMediaItem(player.currentMediaItemIndex + 1 + index)
+        val cur = QueueManager.currentIndex.value
+        if (cur >= 0) QueueManager.removeAt(cur + 1 + index)
     }
 
-    fun clearQueue() {
-        val player = controller ?: return
-        val from = player.currentMediaItemIndex + 1
-        if (from < player.mediaItemCount) player.removeMediaItems(from, player.mediaItemCount)
+    fun removeQueueAt(index: Int) = QueueManager.removeAt(index)
+
+    fun moveQueueItem(fromIndex: Int, toIndex: Int) = QueueManager.moveItem(fromIndex, toIndex)
+
+    fun clearQueue() = QueueManager.clearQueue()
+
+    private fun syncQueueUiState() {
+        val upcoming = QueueManager.upcomingItems().map { q ->
+            known[q.videoId] ?: q.toVideoItem().also { known[q.videoId] = it }
+        }
+        queue = upcoming
+        hasPrevious = QueueManager.hasPrevious() || previousItems.isNotEmpty()
+        AutoplayEngine.hasPreviousItem = hasPrevious
     }
 
     private fun rebuildQueue() {
-        val player = controller ?: return
-        val from = player.currentMediaItemIndex + 1
-        queue = (from until player.mediaItemCount).map { i -> itemFor(player.getMediaItemAt(i)) }
-        AutoplayEngine.hasPreviousItem = hasPrevious
+        syncQueueUiState()
     }
 
     private fun itemFor(media: MediaItem): VideoItem = known[media.mediaId] ?: VideoItem(
@@ -1170,6 +1217,7 @@ class PlayerState(private val scope: CoroutineScope) {
         ended = false
         pendingStartMs = null
         previousItems.clear()
+        QueueManager.clearQueue()
         hasPrevious = false
         AutoplayEngine.hasPreviousItem = false
         AutoplayEngine.onVideoStarted(null)
@@ -1258,7 +1306,10 @@ class PlayerState(private val scope: CoroutineScope) {
             ).also { item -> known[item.id] = item }
         }
         Log.i(TAG, "restoring ${items.first().id} + ${items.size - 1} queued")
-        player.setMediaItems(items.map(::mediaItemFor), 0, ResumeStore.startPosition(items.first().id))
+        if (items.size > 1) {
+            QueueManager.seedList(items.map { it.toQueueItem() }, 0)
+        }
+        player.setMediaItem(mediaItemFor(items.first()), ResumeStore.startPosition(items.first().id))
         show(items.first(), startPlayback = false)
     }
 
@@ -1323,12 +1374,12 @@ class PlayerState(private val scope: CoroutineScope) {
         AutoplayEngine.recordPlayed(id)
         AutoplayEngine.recordPlayed(next.id)
         sessionPlayedVideoIds = AutoplayEngine.sessionPlayedSnapshot
-        open(next, expand = false)
+        openInternal(next, expand = false, preserveQueue = true)
     }
 
     fun maybeStartAutoplayCountdown() {
         val id = current?.id ?: return
-        if (!AutoplayEnabled.on || queue.isNotEmpty() || live) return
+        if (!AutoplayEnabled.on || QueueManager.hasNext() || queue.isNotEmpty() || live) return
         if (!AutoplayEngine.isForegroundExpandedPlayer) return
         if (autoplayCancelledForId == id || AutoplayEngine.wasStoppedBySleepTimer(id)) return
         if (autoplayCountdownJob?.isActive == true) return

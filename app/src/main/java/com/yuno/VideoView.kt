@@ -220,8 +220,8 @@ fun VideoContent(
             controlsVisible = true
         }
     }
-    LaunchedEffect(fullscreen, state.screenLocked, state.moreVideosOpen) {
-        if (fullscreen && (state.screenLocked || state.moreVideosOpen)) {
+    LaunchedEffect(fullscreen, state.screenLocked, state.moreVideosOpen, state.sheet) {
+        if (fullscreen && (state.screenLocked || state.moreVideosOpen || state.sheet == PlayerSheet.Queue)) {
             controlsVisible = false
             drop = null
             state.endHoldSpeed()
@@ -650,7 +650,7 @@ fun VideoContent(
                 }
             }
         }
-        val chromeAlpha = if (scrubbing || (fullscreen && (state.screenLocked || state.moreVideosOpen))) 0f else visibleAlpha * controlsAlpha()
+        val chromeAlpha = if (scrubbing || (fullscreen && (state.screenLocked || state.moreVideosOpen || state.sheet == PlayerSheet.Queue))) 0f else visibleAlpha * controlsAlpha()
         VideoControlsOverlay.dimAlpha = chromeAlpha
         DisposableEffect(Unit) { onDispose { VideoControlsOverlay.dimAlpha = 0f } }
         Box(Modifier.fillMaxSize().graphicsLayer { alpha = chromeAlpha }) {
@@ -817,7 +817,7 @@ fun VideoContent(
                         state.askSegment?.let { segment ->
                             SkipSegmentPill(segment, enabled = true) { touched(); state.skipSegment(segment) }
                         }
-                        if (state.queue.isNotEmpty() || (!state.live && state.upNextVideo != null)) {
+                        if (state.hasNext || (!state.live && state.upNextVideo != null)) {
                             OverlayTile(stringResource(R.string.video_next), enabled, 34.dp, onClick = { touched(); state.playNextUp() }) { ink ->
                                 Icon(Icons.Rounded.SkipNext, null, tint = ink, modifier = Modifier.size(20.dp))
                             }
@@ -867,7 +867,7 @@ fun VideoContent(
             }
         }
         // Portrait keeps the thin edge bar when controls are hidden; fullscreen hides the scrubber until controls (or a drag) show.
-        if (state.error == null && !(fullscreen && (state.screenLocked || state.moreVideosOpen)) && (!fullscreenControlsScrub || controlsVisible || scrubbing)) {
+        if (state.error == null && !(fullscreen && (state.screenLocked || state.moreVideosOpen || state.sheet == PlayerSheet.Queue)) && (!fullscreenControlsScrub || controlsVisible || scrubbing)) {
             val scrubActive = controlsVisible && interactive
             val morphFade = controlsAlpha()
             val scrubFade = if (scrubbing) 1f else morphFade
@@ -1041,8 +1041,10 @@ fun FullscreenPlayer(state: PlayerState, onExit: () -> Unit) {
             state.moreVideosOpen = false
         }
     }
-    BackHandler(enabled = state.screenLocked || state.moreVideosOpen) {
-        if (state.moreVideosOpen) {
+    BackHandler(enabled = state.screenLocked || state.moreVideosOpen || state.sheet == PlayerSheet.Queue) {
+        if (state.sheet == PlayerSheet.Queue) {
+            state.sheet = null
+        } else if (state.moreVideosOpen) {
             state.moreVideosOpen = false
         } else if (state.screenLocked) {
             val now = android.os.SystemClock.elapsedRealtime()
@@ -1082,16 +1084,16 @@ fun FullscreenPlayer(state: PlayerState, onExit: () -> Unit) {
                 .fillMaxSize()
                 .fullscreenGestures(
                     sliders = sliders,
-                    isLocked = { state.screenLocked || state.moreVideosOpen },
+                    isLocked = { state.screenLocked || state.moreVideosOpen || state.sheet == PlayerSheet.Queue },
                     isZoomed = { zoomState.isZoomedForPan },
                     isPinching = { zoomState.pinching },
                     onPan = { zoomState.panBy(it) },
                     onSwipeUpBottom = {
-                        if (!state.screenLocked) state.moreVideosOpen = true
+                        if (!state.screenLocked && state.sheet != PlayerSheet.Queue) state.moreVideosOpen = true
                     },
                     onPull = { drag = it },
                     onSwipeDown = {
-                        if (!state.screenLocked && !state.moreVideosOpen) onExit()
+                        if (!state.screenLocked && !state.moreVideosOpen && state.sheet != PlayerSheet.Queue) onExit()
                     },
                 )
                 .then(
@@ -1101,7 +1103,7 @@ fun FullscreenPlayer(state: PlayerState, onExit: () -> Unit) {
                     else Modifier.graphicsLayer { translationY = drag * 0.35f },
                 ),
         )
-        if (!state.screenLocked && !state.moreVideosOpen) {
+        if (!state.screenLocked && !state.moreVideosOpen && state.sheet != PlayerSheet.Queue) {
             ZoomHudPill(zoomState, reduced, Modifier.align(Alignment.TopCenter))
             SliderLevel(sliders)
         }
@@ -1127,6 +1129,12 @@ fun FullscreenPlayer(state: PlayerState, onExit: () -> Unit) {
                     state.open(picked, expand = false)
                 },
                 onVideoMenu = videoMenu,
+            )
+        }
+        if (state.sheet == PlayerSheet.Queue && !state.screenLocked) {
+            FullscreenQueueDrawer(
+                player = state,
+                onDismiss = { state.sheet = null },
             )
         }
     }
@@ -2745,42 +2753,80 @@ private fun FullscreenBottomBar(
             ) { onTouched(); onLock() }
         }
         Spacer(Modifier.width(10.dp))
+        val upcomingQueueCount = (state.queueItems.size - (state.queueIndex + 1)).coerceAtLeast(0)
         Row(
-            modifier = Modifier
-                .height(36.dp)
-                .frostedSurface(
-                    shape = RoundedCornerShape(24.dp),
-                    dark = true,
-                    containerColor = Color(0xD91A1A1A),
-                    borderColor = Color.White.copy(alpha = 0.14f),
-                    elevation = 4.dp,
-                )
-                .pressable(enabled = enabled, onClick = onOpenMoreVideos)
-                .padding(start = 6.dp, end = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (previewItem != null) {
-                Thumbnail(
-                    url = previewItem.thumbnail,
-                    videoId = previewItem.id,
-                    radius = 6,
-                    modifier = Modifier.width(42.dp).height(24.dp),
+            Row(
+                modifier = Modifier
+                    .height(36.dp)
+                    .frostedSurface(
+                        shape = RoundedCornerShape(24.dp),
+                        dark = true,
+                        containerColor = if (upcomingQueueCount > 0) Color(0xEB2A141A) else Color(0xD91A1A1A),
+                        borderColor = Color.White.copy(alpha = if (upcomingQueueCount > 0) 0.28f else 0.14f),
+                        elevation = 4.dp,
+                    )
+                    .pressable(enabled = enabled) {
+                        onTouched()
+                        state.sheet = PlayerSheet.Queue
+                    }
+                    .padding(horizontal = 11.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Icon(
+                    SfIcons.PlaylistPlay,
+                    contentDescription = "Queue",
+                    tint = Color.White,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    if (upcomingQueueCount > 0) "Queue · $upcomingQueueCount" else "Queue",
+                    color = Color.White,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
                 )
             }
-            Text(
-                "More videos",
-                color = Color.White,
-                fontSize = 12.5.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-            )
-            Icon(
-                Icons.Rounded.ExpandLess,
-                contentDescription = null,
-                tint = Color.White.copy(alpha = 0.85f),
-                modifier = Modifier.size(16.dp),
-            )
+            Row(
+                modifier = Modifier
+                    .height(36.dp)
+                    .frostedSurface(
+                        shape = RoundedCornerShape(24.dp),
+                        dark = true,
+                        containerColor = Color(0xD91A1A1A),
+                        borderColor = Color.White.copy(alpha = 0.14f),
+                        elevation = 4.dp,
+                    )
+                    .pressable(enabled = enabled, onClick = onOpenMoreVideos)
+                    .padding(start = 6.dp, end = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (previewItem != null) {
+                    Thumbnail(
+                        url = previewItem.thumbnail,
+                        videoId = previewItem.id,
+                        radius = 6,
+                        modifier = Modifier.width(42.dp).height(24.dp),
+                    )
+                }
+                Text(
+                    "More videos",
+                    color = Color.White,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                )
+                Icon(
+                    Icons.Rounded.ExpandLess,
+                    contentDescription = null,
+                    tint = Color.White.copy(alpha = 0.85f),
+                    modifier = Modifier.size(16.dp),
+                )
+            }
         }
     }
 }

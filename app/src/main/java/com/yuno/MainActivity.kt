@@ -923,7 +923,7 @@ fun YunoApp() {
             PlayerSheet.Chapters -> ChaptersSheet(player, onDismiss = { player.sheet = null })
             PlayerSheet.Comments, PlayerSheet.LiveChat, PlayerSheet.Transcript -> Unit // a panel inside the player (PlayerScreen)
             PlayerSheet.Captions -> CaptionsSheet(player, onDismiss = { player.sheet = null }, onTranscript = { player.sheet = PlayerSheet.Transcript })
-            PlayerSheet.Queue -> QueueSheet(player, onDismiss = { player.sheet = null })
+            PlayerSheet.Queue -> if (!showFullscreen) QueueSheet(player, onDismiss = { player.sheet = null })
             PlayerSheet.Settings -> PlayerSettingsSheet(player, onDismiss = { player.sheet = null })
             PlayerSheet.AudioTrack -> AudioTrackSheet(player, onDismiss = { player.sheet = null })
             PlayerSheet.SleepTimer -> SleepTimerSheet(onDismiss = { player.sheet = null })
@@ -956,8 +956,16 @@ fun YunoApp() {
             onChange = search::updateFilter,
             onDismiss = { search.filtersOpen = false },
         )
+        val outerMenuVideo = optionsFor.takeIf { !showNowPlaying }
+        if (outerMenuVideo != null && optionsHeld == null) {
+            VideoOptionsSheet(
+                video = outerMenuVideo,
+                player = player,
+                onDismiss = { optionsFor = null },
+            )
+        }
         VideoHeldMenu(
-            video = optionsFor.takeIf { !showNowPlaying },
+            video = outerMenuVideo,
             held = optionsHeld,
             player = player,
             onOpen = player::open,

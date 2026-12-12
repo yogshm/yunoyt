@@ -480,7 +480,24 @@ fun VideoRow(video: VideoItem, onClick: () -> Unit, trailing: (@Composable () ->
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        trailing?.invoke()
+        if (trailing != null) {
+            trailing()
+        } else {
+            Box(
+                Modifier
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .pressable(onClick = { menu(video) }),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    Icons.Rounded.MoreVert,
+                    contentDescription = "More options",
+                    tint = c.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
     }
 }
 

@@ -834,6 +834,15 @@ private fun PlayerActions(state: PlayerState) {
         AccountActions(state)
         val context = LocalContext.current
         val item = state.current
+        val upcomingCount = (state.queueItems.size - (state.queueIndex + 1)).coerceAtLeast(0)
+        ActionPill(
+            icon = SfIcons.PlaylistPlay,
+            label = if (upcomingCount > 0) "Queue · $upcomingCount" else "Queue",
+            active = upcomingCount > 0,
+            flourish = null,
+            shape = RoundedCornerShape(22.dp),
+            description = "Queue",
+        ) { state.sheet = PlayerSheet.Queue }
         ActionPill(
             icon = SfIcons.Share,
             label = "Share",

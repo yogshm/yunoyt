@@ -25,6 +25,8 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -273,11 +275,15 @@ fun VideoHeldMenu(
                     .border(0.5.dp, hairline, menuShape)
                     .padding(vertical = 8.dp),
             ) {
-                MenuRow(SfIcons.PlaylistPlay, "Play next", open) { player.playNext(menuVideo); onDismiss() }
+                MenuRow(SfIcons.PlaylistPlay, "Play next in queue", open) { player.playNext(menuVideo); onDismiss() }
                 MenuRow(SfIcons.PlaylistAdd, "Add to queue", open) { player.addToQueue(menuVideo); onDismiss() }
                 MenuSeparator(hairline)
                 MenuRow(SfIcons.Clock, "Save to Watch later", open) { player.saveToWatchLater(menuVideo); onDismiss() }
                 MenuRow(SfIcons.LibraryAdd, "Save to playlist", open) { onDismiss(); player.openPlaylists(menuVideo) }
+                menuVideo.channelUrl?.let { channelUrl ->
+                    val openChannel = LocalChannelOpener.current
+                    MenuRow(Icons.Rounded.Person, "Go to channel", open) { onDismiss(); openChannel(channelUrl) }
+                }
                 MenuSeparator(hairline)
                 MenuRow(SfIcons.Share, "Share", open) {
                     shareLink(context, "https://youtu.be/${menuVideo.id}", menuVideo.title)

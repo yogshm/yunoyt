@@ -39,6 +39,7 @@ import androidx.compose.material.icons.outlined.VideoLibrary
 import com.yuno.icons.SfIcons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -530,7 +531,7 @@ internal fun ChannelFeedVideo(video: VideoItem, palette: ArtworkPalette, onClick
             DurationPill(video.durationSec, Modifier.align(Alignment.BottomEnd).padding(5.dp), live = video.live)
             ResumeBar(video.id, Modifier.align(Alignment.BottomStart))
         }
-        Row(Modifier.padding(horizontal = PageGutter, vertical = 12.dp)) {
+        Row(Modifier.padding(start = PageGutter, end = 6.dp, top = 12.dp, bottom = 12.dp), verticalAlignment = Alignment.Top) {
             ChannelAvatar(video.feedAvatar(), video.channel)
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
@@ -548,6 +549,12 @@ internal fun ChannelFeedVideo(video: VideoItem, palette: ArtworkPalette, onClick
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+            Box(
+                Modifier.size(34.dp).clip(CircleShape).pressable(onClick = { menu(video) }),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(Icons.Rounded.MoreVert, "More options", tint = palette.onBackgroundVariant, modifier = Modifier.size(18.dp))
+            }
         }
     }
 }
@@ -558,7 +565,7 @@ internal fun ChannelVideoRow(video: VideoItem, palette: ArtworkPalette, onClick:
     val menu = LocalVideoMenu.current
     val anchor = rememberVideoAnchor(12.dp)
     Row(
-        Modifier.fillMaxWidth().padding(start = PageGutter, end = PageGutter, bottom = PageGutter).prefetchOnPress(video.id)
+        Modifier.fillMaxWidth().padding(start = PageGutter, end = 8.dp, bottom = PageGutter).prefetchOnPress(video.id)
             .pressable(pressedScale = 0.97f, onLongClick = { menu(video) }, onClick = { anchor.play(onClick) }),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -575,6 +582,12 @@ internal fun ChannelVideoRow(video: VideoItem, palette: ArtworkPalette, onClick:
                 Spacer(Modifier.height(6.dp))
                 Text(meta, style = MaterialTheme.typography.bodySmall, color = palette.onBackgroundVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
+        }
+        Box(
+            Modifier.size(34.dp).clip(CircleShape).pressable(onClick = { menu(video) }),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(Icons.Rounded.MoreVert, "More options", tint = palette.onBackgroundVariant, modifier = Modifier.size(18.dp))
         }
     }
 }

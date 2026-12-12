@@ -127,6 +127,13 @@ fun NowPlayingSheet(
         }
         }
         }
+        if (heldVideo != null && heldOrigin == null) {
+            VideoOptionsSheet(
+                video = heldVideo,
+                player = player,
+                onDismiss = onDismissHeld,
+            )
+        }
         VideoHeldMenu(
             video = heldVideo,
             held = heldOrigin,
