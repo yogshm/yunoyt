@@ -84,6 +84,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.yuno.LikeStatus
+import com.yuno.MusicAudioSettings
 import com.yuno.PlaybackMode
 import com.yuno.PlayerSheet
 import com.yuno.PlayerState
@@ -259,6 +260,28 @@ fun MusicPlayerScreen(
                             onClick = {
                                 menuOpen = false
                                 state.sheet = PlayerSheet.SleepTimer
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                val cf = MusicAudioSettings.crossfadeSeconds
+                                Text(if (cf == 0) "Crossfade (Off · Gapless)" else "Crossfade (${cf}s)")
+                            },
+                            leadingIcon = { Icon(Icons.Rounded.Equalizer, null) },
+                            onClick = {
+                                menuOpen = false
+                                val presets = MusicAudioSettings.CROSSFADE_PRESETS
+                                val curIdx = presets.indexOf(MusicAudioSettings.crossfadeSeconds)
+                                val next = presets.getOrElse((curIdx + 1) % presets.size) { 4 }
+                                MusicAudioSettings.setCrossfade(next)
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(if (MusicAudioSettings.skipSilence) "Skip silence (On)" else "Skip silence (Off)") },
+                            leadingIcon = { Icon(Icons.Rounded.SkipNext, null) },
+                            onClick = {
+                                menuOpen = false
+                                MusicAudioSettings.setSkipSilence(!MusicAudioSettings.skipSilence)
                             },
                         )
                         DropdownMenuItem(

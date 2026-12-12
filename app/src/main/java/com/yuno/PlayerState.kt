@@ -336,7 +336,7 @@ class PlayerState(private val scope: CoroutineScope) {
         val idx = if (shuffle) 0 else startIndex.coerceIn(0, order.lastIndex)
         playbackMode = PlaybackMode.MUSIC_AUDIO_ONLY
         openedFromMusicTab = true
-        PlayerAudioEngine.isMusicMode = true
+        PlayerAudioEngine.setMusicMode(true)
         applyVideoTrack()
         val videoItems = order.map { it.toVideoItem() }
         videoItems.forEach { known[it.id] = it }
@@ -365,7 +365,7 @@ class PlayerState(private val scope: CoroutineScope) {
             return
         }
         playbackMode = target
-        PlayerAudioEngine.isMusicMode = target == PlaybackMode.MUSIC_AUDIO_ONLY
+        PlayerAudioEngine.setMusicMode(target == PlaybackMode.MUSIC_AUDIO_ONLY)
         if (target == PlaybackMode.VIDEO) {
             openedFromMusicTab = false
         }
@@ -394,7 +394,7 @@ class PlayerState(private val scope: CoroutineScope) {
         val modeChanged = playbackMode != targetMode
         playbackMode = targetMode
         openedFromMusicTab = musicMode
-        PlayerAudioEngine.isMusicMode = musicMode
+        PlayerAudioEngine.setMusicMode(musicMode)
         if (modeChanged) applyVideoTrack()
         val same = current?.id == item.id && error == null
         if (expand) {
@@ -474,7 +474,7 @@ class PlayerState(private val scope: CoroutineScope) {
         val index = if (shuffle) 0 else start.coerceIn(0, order.lastIndex)
         playbackMode = if (musicMode) PlaybackMode.MUSIC_AUDIO_ONLY else PlaybackMode.VIDEO
         openedFromMusicTab = musicMode
-        PlayerAudioEngine.isMusicMode = musicMode
+        PlayerAudioEngine.setMusicMode(musicMode)
         applyVideoTrack()
         if (!shuffle && current?.id == order[index].id && error == null) {
             expanded = true
@@ -741,6 +741,15 @@ class PlayerState(private val scope: CoroutineScope) {
 
     /** The bar's Next: advances QueueManager first, then falls back to Autoplay recommendation. */
     fun playNextUp() {
+        if (playbackMode == PlaybackMode.MUSIC_AUDIO_ONLY && MusicAudioSettings.crossfadeSeconds > 0) {
+            val player = controller
+            val nextQueued = QueueManager.peekNext()
+            if (player != null && player.isPlaying && nextQueued != null && StreamCache.get(nextQueued.videoId) != null) {
+                cancelAutoplayCountdown(rememberDismissal = false)
+                player.seekToNext()
+                return
+            }
+        }
         val nextQueued = QueueManager.advanceNext()?.toVideoItem()
         if (nextQueued != null) {
             known[nextQueued.id] = nextQueued
@@ -1361,7 +1370,7 @@ class PlayerState(private val scope: CoroutineScope) {
         }
         playbackMode = PlaybackMode.VIDEO
         openedFromMusicTab = false
-        PlayerAudioEngine.isMusicMode = false
+        PlayerAudioEngine.setMusicMode(false)
         muted = false
         captionsBeforeMute = null
         queue = emptyList()

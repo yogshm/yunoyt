@@ -144,6 +144,48 @@ object QueueManager {
         }
     }
 
+    /** Returns up to [count] upcoming items in play order (wrapping on RepeatMode.ALL). */
+    fun peekUpcoming(count: Int): List<QueueItem> = synchronized(lock) {
+        val list = _queueItems.value
+        val idx = _currentIndex.value
+        if (idx < 0 || list.isEmpty() || count <= 0) return emptyList()
+        val out = ArrayList<QueueItem>(count)
+        for (offset in 1..count) {
+            val nextIdx = idx + offset
+            if (nextIdx < list.size) {
+                out += list[nextIdx]
+            } else if (_repeatMode.value == RepeatMode.ALL && list.size > 1) {
+                val wrapped = (nextIdx % list.size)
+                if (wrapped != idx) out += list[wrapped]
+            } else {
+                break
+            }
+        }
+        out
+    }
+
+    /** Advances [currentIndex] cleanly when ExoPlayer natively moves to the next gapless track. */
+    fun syncToNextIfMatches(videoId: String): Boolean {
+        val matched = synchronized(lock) {
+            val list = _queueItems.value
+            val idx = _currentIndex.value
+            when {
+                idx < 0 || list.isEmpty() -> false
+                idx + 1 < list.size && list[idx + 1].videoId == videoId -> {
+                    _currentIndex.value = idx + 1
+                    true
+                }
+                _repeatMode.value == RepeatMode.ALL && list.size > 1 && list.firstOrNull()?.videoId == videoId -> {
+                    _currentIndex.value = 0
+                    true
+                }
+                else -> false
+            }
+        }
+        if (matched) onQueueChanged?.invoke()
+        return matched
+    }
+
     fun peekPrevious(): QueueItem? = synchronized(lock) {
         val list = _queueItems.value
         val idx = _currentIndex.value

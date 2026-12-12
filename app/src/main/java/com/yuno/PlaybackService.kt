@@ -117,15 +117,15 @@ class PlaybackService : MediaSessionService() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         player.setVideoFrameMetadataListener { _, releaseTimeNs, _, _ -> AvSync.onFrameReleased(releaseTimeNs) }
-        player.addListener(SponsorSkipper(player))
-        player.addListener(SpeedKeeper(player))
-        // Before the session's own listener: the UI must see the recovery when the error reaches it.
-        player.addListener(StreamRecoverer(player, sources, resolver))
-        resumeSaver = ResumeSaver(player).also(player::addListener)
-        player.addListener(SessionSaver())
-        watchTime = WatchTimeReporter(player).also(player::addListener)
-        stableVolume = StableVolumeController(player).also {
-            player.addListener(it)
+        val activeDeckProvider: () -> ExoPlayer = { crossfadeController?.activeDeck ?: player }
+        val sponsorSkipper = SponsorSkipper(activeDeckProvider)
+        val speedKeeper = SpeedKeeper(activeDeckProvider)
+        val streamRecoverer = StreamRecoverer(activeDeckProvider, sources, resolver)
+        val localResumeSaver = ResumeSaver(player).also { resumeSaver = it }
+        val sessionSaver = SessionSaver()
+        val localWatchTime = WatchTimeReporter(activeDeckProvider).also { watchTime = it }
+        val localStableVolume = StableVolumeController(activeDeckProvider).also {
+            stableVolume = it
             StableVolume.onChanged = { _ -> it.sync() }
             PlayerAudioEngine.onBoostChanged = { it.sync() }
         }
@@ -134,40 +134,107 @@ class PlaybackService : MediaSessionService() {
                 com.yuno.music.AudioEffectsManager.sync(audioSessionId)
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
+                val deck = activeDeckProvider()
                 if (isPlaying && com.yuno.music.AudioEffectsManager.enabled) {
-                    com.yuno.music.AudioEffectsManager.sync(player.audioSessionId)
+                    com.yuno.music.AudioEffectsManager.sync(deck.audioSessionId)
                 }
             }
         }
         audioEffectsListener = eqListener
-        player.addListener(eqListener)
+        val localSleepTimer = SleepTimerController(activeDeckProvider).also {
+            sleepTimer = it
+            SleepTimer.onChanged = { it.sync() }
+        }
+        val preloader = QueuePreloader(activeDeckProvider, resolver).also {
+            queuePreloader = it
+        }
+        lateinit var crossfade: com.yuno.music.MusicCrossfadeController
+        val musicDeckListener = object : Player.Listener {
+            override fun onIsPlayingChanged(isPlaying: Boolean) = crossfade.onActiveDeckPlayingChanged(isPlaying)
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) =
+                crossfade.onActiveDeckMediaTransition(mediaItem, reason)
+        }
+        fun attachListeners(deck: ExoPlayer) {
+            deck.addListener(sponsorSkipper)
+            deck.addListener(speedKeeper)
+            deck.addListener(streamRecoverer)
+            if (deck === player) deck.addListener(localResumeSaver)
+            deck.addListener(sessionSaver)
+            deck.addListener(localWatchTime)
+            deck.addListener(localStableVolume)
+            deck.addListener(eqListener)
+            deck.addListener(localSleepTimer)
+            deck.addListener(preloader)
+            deck.addListener(musicDeckListener)
+        }
+        fun detachListeners(deck: ExoPlayer) {
+            deck.removeListener(sponsorSkipper)
+            deck.removeListener(speedKeeper)
+            deck.removeListener(streamRecoverer)
+            if (deck === player) deck.removeListener(localResumeSaver)
+            deck.removeListener(sessionSaver)
+            deck.removeListener(localWatchTime)
+            deck.removeListener(localStableVolume)
+            deck.removeListener(eqListener)
+            deck.removeListener(localSleepTimer)
+            deck.removeListener(preloader)
+            deck.removeListener(musicDeckListener)
+        }
+        val mainHandler = Handler(Looper.getMainLooper())
+        crossfade = com.yuno.music.MusicCrossfadeController(
+            context = this,
+            videoDeck = player,
+            mediaSourceFactory = sources,
+            attachPrimaryListeners = ::attachListeners,
+            detachPrimaryListeners = ::detachListeners,
+            onActiveDeckSwapped = { newDeck ->
+                localStableVolume.sync()
+                com.yuno.music.AudioEffectsManager.sync(newDeck.audioSessionId)
+                localSleepTimer.sync()
+                val nextForwarder = AutoplayForwardingPlayer(newDeck, preloader, crossfade)
+                sessionPlayer = nextForwarder
+                session?.setPlayer(nextForwarder)
+            },
+            onSwitchToVideoReload = { item, pos, playWhenReady ->
+                player.setMediaItem(item, pos)
+                player.prepare()
+                player.playWhenReady = playWhenReady
+            },
+        )
+        crossfadeController = crossfade
+        attachListeners(player)
         player.repeatMode = if (QueueManager.repeatMode.value == QueueManager.RepeatMode.ONE) {
             Player.REPEAT_MODE_ONE
         } else {
             Player.REPEAT_MODE_OFF
         }
-        val mainHandler = Handler(Looper.getMainLooper())
         QueueManager.onRepeatModeChanged = { mode ->
             mainHandler.post {
-                player.repeatMode = if (mode == QueueManager.RepeatMode.ONE) {
+                val deck = activeDeckProvider()
+                deck.repeatMode = if (mode == QueueManager.RepeatMode.ONE) {
                     Player.REPEAT_MODE_ONE
                 } else {
                     Player.REPEAT_MODE_OFF
                 }
+                crossfade.syncConfig()
             }
         }
-        sleepTimer = SleepTimerController(player).also {
-            player.addListener(it)
-            SleepTimer.onChanged = { it.sync() }
+        com.yuno.music.MusicSeamlessEngine.onLookaheadReady = { _ ->
+            mainHandler.post { crossfade.syncGaplessTimeline() }
         }
-        val preloader = QueuePreloader(player, resolver).also {
-            queuePreloader = it
-            player.addListener(it)
+        PlayerAudioEngine.onMusicAudioConfigChanged = {
+            mainHandler.post { crossfade.syncConfig() }
         }
-        val forwarder = AutoplayForwardingPlayer(player, preloader)
+        PlayerAudioEngine.onMusicModeChanged = { isMusic ->
+            mainHandler.post { crossfade.onMusicModeChanged(isMusic) }
+        }
+        val forwarder = AutoplayForwardingPlayer(player, preloader, crossfade)
         sessionPlayer = forwarder
-        AutoplayEnabled.onChanged = { forwarder.notifyCommandsChanged() }
-        QueueManager.onQueueChanged = { forwarder.notifyCommandsChanged() }
+        AutoplayEnabled.onChanged = { sessionPlayer?.notifyCommandsChanged() }
+        QueueManager.onQueueChanged = {
+            sessionPlayer?.notifyCommandsChanged()
+            mainHandler.post { crossfade.syncGaplessTimeline() }
+        }
         session = MediaSession.Builder(this, forwarder)
             .setSessionActivity(openApp)
             .setCallback(SessionCallback())
@@ -198,16 +265,22 @@ class PlaybackService : MediaSessionService() {
     private var sleepTimer: SleepTimerController? = null
     private var queuePreloader: QueuePreloader? = null
     private var sessionPlayer: AutoplayForwardingPlayer? = null
+    private var crossfadeController: com.yuno.music.MusicCrossfadeController? = null
 
     override fun onDestroy() {
         StableVolume.onChanged = null
         PlayerAudioEngine.onBoostChanged = null
+        PlayerAudioEngine.onMusicAudioConfigChanged = null
+        PlayerAudioEngine.onMusicModeChanged = null
         PlayerAudioEngine.setUltraBoostMb(0)
+        com.yuno.music.MusicSeamlessEngine.onLookaheadReady = null
         SleepTimer.onChanged = null
         AutoplayEnabled.onChanged = null
         QueueManager.onQueueChanged = null
         QueueManager.onRepeatModeChanged = null
         audioEffectsListener = null
+        crossfadeController?.release()
+        crossfadeController = null
         com.yuno.music.AudioEffectsManager.release()
         stableVolume?.release()
         sleepTimer?.release()
@@ -278,10 +351,11 @@ object StreamRecovery {
  */
 @OptIn(UnstableApi::class)
 private class StreamRecoverer(
-    private val player: ExoPlayer,
+    private val getPlayer: () -> ExoPlayer,
     private val sources: MediaSource.Factory,
     private val resolver: java.util.concurrent.Executor,
 ) : Player.Listener {
+    private val player: ExoPlayer get() = getPlayer()
     private val main = Handler(Looper.getMainLooper())
     private var lastId: String? = null
     private var lastPositionMs = 0L
@@ -356,7 +430,8 @@ private class StreamRecoverer(
  * suggestions were worse than the app's). In the service, so background audio counts too.
  */
 @OptIn(UnstableApi::class)
-private class WatchTimeReporter(private val player: ExoPlayer) : Player.Listener {
+private class WatchTimeReporter(private val getPlayer: () -> ExoPlayer) : Player.Listener {
+    private val player: ExoPlayer get() = getPlayer()
     private val main = Handler(Looper.getMainLooper())
     private val io = Executors.newSingleThreadExecutor()
     private var videoId: String? = null
@@ -526,7 +601,8 @@ private class MemoryBudgetLoadControl(
  * resets it: fresh links (StreamRecoverer) or a quality switch reload the same video and keep
  * the speed it was playing at.
  */
-private class SpeedKeeper(private val player: ExoPlayer) : Player.Listener {
+private class SpeedKeeper(private val getPlayer: () -> ExoPlayer) : Player.Listener {
+    private val player: ExoPlayer get() = getPlayer()
     private var videoId: String? = null
 
     override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
@@ -551,7 +627,8 @@ private class SpeedKeeper(private val player: ExoPlayer) : Player.Listener {
  * (300 ms), the player jumps to the segment end, and fades back in (450 ms): never a hard cut.
  */
 @OptIn(UnstableApi::class)
-private class SponsorSkipper(private val player: ExoPlayer) : Player.Listener {
+private class SponsorSkipper(private val getPlayer: () -> ExoPlayer) : Player.Listener {
+    private val player: ExoPlayer get() = getPlayer()
     private val main = Handler(Looper.getMainLooper())
     private val io = Executors.newSingleThreadExecutor()
 
@@ -608,8 +685,9 @@ private class SponsorSkipper(private val player: ExoPlayer) : Player.Listener {
  */
 @OptIn(UnstableApi::class)
 internal class YouTubeMediaSourceFactory(context: Context) : MediaSource.Factory {
+    private val appContext = context.applicationContext
     private val dataSourceFactory: DataSource.Factory = DefaultDataSource.Factory(
-        context,
+        appContext,
         OkHttpDataSource.Factory(Net.client).setUserAgent(Net.USER_AGENT),
     )
     private val fallback = DefaultMediaSourceFactory(dataSourceFactory)
@@ -628,6 +706,10 @@ internal class YouTubeMediaSourceFactory(context: Context) : MediaSource.Factory
             is LiveSource.Dash -> return liveDash(live.url, mediaItem)
             is LiveSource.Hls -> return liveHls(live.url, mediaItem)
             null -> Unit
+        }
+        // Strictly scoped to Music Mode (`MUSIC_AUDIO_ONLY`): use the dedicated 100 MB audio cache + Wi-Fi/Mobile quality tier.
+        if (PlayerAudioEngine.isMusicMode) {
+            com.yuno.music.MusicAudioCache.createAudioMediaSource(appContext, info, mediaItem)?.let { return it }
         }
         val picked = StreamSelection.pick(info)
         // Auto: every quality as one adaptive set. A chosen quality stays pinned below.
@@ -718,7 +800,8 @@ internal class YouTubeMediaSourceFactory(context: Context) : MediaSource.Factory
  * is enabled, evening out quiet dialogue and loud peaks cleanly.
  */
 @OptIn(UnstableApi::class)
-private class StableVolumeController(private val player: ExoPlayer) : Player.Listener {
+private class StableVolumeController(private val getPlayer: () -> ExoPlayer) : Player.Listener {
+    private val player: ExoPlayer get() = getPlayer()
     private var enhancer: android.media.audiofx.LoudnessEnhancer? = null
     private var attachedSessionId: Int = C.AUDIO_SESSION_ID_UNSET
 
@@ -773,7 +856,8 @@ private class StableVolumeController(private val player: ExoPlayer) : Player.Lis
  * Background-safe sleep timer: counts down even while the phone is locked and fades volume out
  * over 2 seconds before pausing playback (or pauses at the end of the current video).
  */
-private class SleepTimerController(private val player: ExoPlayer) : Player.Listener {
+private class SleepTimerController(private val getPlayer: () -> ExoPlayer) : Player.Listener {
+    private val player: ExoPlayer get() = getPlayer()
     private val main = Handler(Looper.getMainLooper())
     private var fading = false
     private val tick = object : Runnable {
@@ -856,9 +940,10 @@ private class SleepTimerController(private val player: ExoPlayer) : Player.Liste
  */
 @OptIn(UnstableApi::class)
 private class QueuePreloader(
-    private val player: ExoPlayer,
+    private val getPlayer: () -> ExoPlayer,
     private val io: java.util.concurrent.Executor,
 ) : Player.Listener {
+    private val player: ExoPlayer get() = getPlayer()
     private val main = Handler(Looper.getMainLooper())
     private var lastPrefetchedId: String? = null
     private var lastAutoplayResolvedForId: String? = null
@@ -1044,6 +1129,7 @@ private class QueuePreloader(
 private class AutoplayForwardingPlayer(
     private val delegate: ExoPlayer,
     private val preloader: QueuePreloader,
+    private val crossfade: com.yuno.music.MusicCrossfadeController?,
 ) : ForwardingPlayer(delegate) {
     private val main = Handler(Looper.getMainLooper())
     private val listeners = java.util.concurrent.CopyOnWriteArrayList<Player.Listener>()
@@ -1104,12 +1190,14 @@ private class AutoplayForwardingPlayer(
     override fun hasPreviousMediaItem(): Boolean = QueueManager.hasPrevious() || super.hasPreviousMediaItem() || AutoplayEngine.hasPreviousItem
 
     override fun seekToNext() {
+        if (crossfade?.tryManualSkipCrossfade() == true) return
         if (QueueManager.hasNext()) preloader.advanceQueueItem()
         else if (super.hasNextMediaItem()) super.seekToNext()
         else if (canAutoplayNext()) preloader.triggerAutoplayAdvance(onlyIfEnded = false)
     }
 
     override fun seekToNextMediaItem() {
+        if (crossfade?.tryManualSkipCrossfade() == true) return
         if (QueueManager.hasNext()) preloader.advanceQueueItem()
         else if (super.hasNextMediaItem()) super.seekToNextMediaItem()
         else if (canAutoplayNext()) preloader.triggerAutoplayAdvance(onlyIfEnded = false)

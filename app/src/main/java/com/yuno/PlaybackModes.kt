@@ -301,8 +301,17 @@ object PlayerAudioEngine {
     private var _ultraBoostMb by mutableIntStateOf(0)
     val ultraBoostMb: Int get() = _ultraBoostMb
 
-    var isMusicMode by mutableStateOf(false)
+    private var _isMusicMode by mutableStateOf(false)
+    val isMusicMode: Boolean get() = _isMusicMode
     var onBoostChanged: (() -> Unit)? = null
+    var onMusicAudioConfigChanged: (() -> Unit)? = null
+    var onMusicModeChanged: ((Boolean) -> Unit)? = null
+
+    fun setMusicMode(music: Boolean) {
+        if (_isMusicMode == music) return
+        _isMusicMode = music
+        onMusicModeChanged?.invoke(music)
+    }
 
     fun setUltraBoostMb(mb: Int) {
         val clamped = mb.coerceIn(0, 1200)
@@ -310,6 +319,84 @@ object PlayerAudioEngine {
         _ultraBoostMb = clamped
         onBoostChanged?.invoke()
     }
+}
+
+enum class MusicQualityTier(val label: String, val maxBitrateKbps: Int) {
+    HIGH("High / Auto", Int.MAX_VALUE),
+    MEDIUM("Medium (~128k)", 145),
+    DATA_SAVER("Data Saver (~64k)", 72),
+}
+
+/**
+ * Music-Mode-only audio preferences stored in `"playback"` SharedPreferences:
+ * Crossfade duration (`0..12s`, default `4s`), Skip Silence, and separate Wi-Fi / Mobile audio quality tiers.
+ */
+object MusicAudioSettings {
+    private const val KEY_CROSSFADE = "music_crossfade_sec"
+    private const val KEY_SKIP_SILENCE = "music_skip_silence"
+    private const val KEY_WIFI_QUALITY = "music_wifi_quality"
+    private const val KEY_MOBILE_QUALITY = "music_mobile_quality"
+
+    val CROSSFADE_PRESETS = listOf(0, 2, 4, 6, 8, 12)
+
+    private var prefs: SharedPreferences? = null
+
+    private var _crossfadeSeconds by mutableIntStateOf(4)
+    val crossfadeSeconds: Int get() = _crossfadeSeconds
+
+    private var _skipSilence by mutableStateOf(false)
+    val skipSilence: Boolean get() = _skipSilence
+
+    private var _wifiQuality by mutableStateOf(MusicQualityTier.HIGH)
+    val wifiQuality: MusicQualityTier get() = _wifiQuality
+
+    private var _mobileQuality by mutableStateOf(MusicQualityTier.MEDIUM)
+    val mobileQuality: MusicQualityTier get() = _mobileQuality
+
+    fun init(context: Context) {
+        val sp = context.getSharedPreferences("playback", Context.MODE_PRIVATE)
+        prefs = sp
+        _crossfadeSeconds = sp.getInt(KEY_CROSSFADE, 4).coerceIn(0, 12)
+        _skipSilence = sp.getBoolean(KEY_SKIP_SILENCE, false)
+        _wifiQuality = parseTier(sp.getString(KEY_WIFI_QUALITY, null), MusicQualityTier.HIGH)
+        _mobileQuality = parseTier(sp.getString(KEY_MOBILE_QUALITY, null), MusicQualityTier.MEDIUM)
+    }
+
+    fun setCrossfade(seconds: Int) {
+        val clamped = seconds.coerceIn(0, 12)
+        _crossfadeSeconds = clamped
+        prefs?.edit()?.putInt(KEY_CROSSFADE, clamped)?.apply()
+        PlayerAudioEngine.onMusicAudioConfigChanged?.invoke()
+    }
+
+    fun setSkipSilence(enabled: Boolean) {
+        _skipSilence = enabled
+        prefs?.edit()?.putBoolean(KEY_SKIP_SILENCE, enabled)?.apply()
+        PlayerAudioEngine.onMusicAudioConfigChanged?.invoke()
+    }
+
+    fun setWifiQuality(tier: MusicQualityTier) {
+        _wifiQuality = tier
+        prefs?.edit()?.putString(KEY_WIFI_QUALITY, tier.name)?.apply()
+        PlayerAudioEngine.onMusicAudioConfigChanged?.invoke()
+    }
+
+    fun setMobileQuality(tier: MusicQualityTier) {
+        _mobileQuality = tier
+        prefs?.edit()?.putString(KEY_MOBILE_QUALITY, tier.name)?.apply()
+        PlayerAudioEngine.onMusicAudioConfigChanged?.invoke()
+    }
+
+    fun activeTier(context: Context): MusicQualityTier {
+        val cm = context.getSystemService(android.net.ConnectivityManager::class.java)
+        val caps = cm?.getNetworkCapabilities(cm.activeNetwork)
+        val onWifiOrEthernet = caps?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) == true ||
+            caps?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET) == true
+        return if (onWifiOrEthernet) _wifiQuality else _mobileQuality
+    }
+
+    private fun parseTier(raw: String?, fallback: MusicQualityTier): MusicQualityTier =
+        MusicQualityTier.entries.firstOrNull { it.name == raw } ?: fallback
 }
 
 /**

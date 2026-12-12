@@ -49,7 +49,13 @@ import androidx.compose.material.icons.rounded.ZoomOutMap
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -321,6 +327,91 @@ private fun PlaybackBody(player: PlayerState, search: SettingsSearch) {
             }
         }
         DefaultLinksRow(player, search)
+        MusicAudioSettingsGroup(search)
+    }
+}
+
+@Composable
+private fun MusicAudioSettingsGroup(search: SettingsSearch) {
+    val c = MaterialTheme.colorScheme
+    SearchableSettingsGroup(search, header = "YouTube Music Audio") {
+        val cfSec = MusicAudioSettings.crossfadeSeconds
+        val cfTitle = "Crossfade"
+        val cfLine = if (cfSec == 0) {
+            "Off · Uses native 0ms gapless playback"
+        } else {
+            "${cfSec}s equal-power crossfade between tracks (Music mode)"
+        }
+        row(cfTitle, cfLine, "crossfade", "gapless", "music", "fade") {
+            SettingsRow(
+                icon = Icons.Rounded.MusicNote,
+                title = cfTitle,
+                subtitle = cfLine,
+            )
+            Column(Modifier.padding(start = ROW_INSET, end = ROW_INSET, bottom = 14.dp)) {
+                Slider(
+                    value = cfSec.toFloat(),
+                    onValueChange = { MusicAudioSettings.setCrossfade(it.roundToInt()) },
+                    valueRange = 0f..12f,
+                    steps = 11,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    MusicAudioSettings.CROSSFADE_PRESETS.forEach { preset ->
+                        val selected = cfSec == preset
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (selected) c.primary.copy(alpha = 0.22f) else c.surfaceContainerHighest)
+                                .clickable { MusicAudioSettings.setCrossfade(preset) }
+                                .padding(vertical = 6.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = if (preset == 0) "Off" else "${preset}s",
+                                fontSize = 12.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (selected) c.primary else c.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        val skipTitle = "Skip silence"
+        val skipLine = "Automatically trim quiet intros and outros in Music mode"
+        row(skipTitle, skipLine, "silence", "trim", "music") {
+            ToggleRow(Icons.Rounded.SkipNext, skipTitle, skipLine, MusicAudioSettings.skipSilence) {
+                MusicAudioSettings.setSkipSilence(it)
+            }
+        }
+        val tiers = MusicQualityTier.entries
+        val tierLabels = tiers.map { it.label }
+        val wifiTitle = "Audio quality (Wi-Fi)"
+        val wifiLine = "Stream bitrate preference on Wi-Fi (${MusicAudioSettings.wifiQuality.label})"
+        row(wifiTitle, wifiLine, "wifi", "quality", "opus", "music") {
+            ChoiceRow(
+                icon = Icons.Rounded.GraphicEq,
+                title = wifiTitle,
+                subtitle = wifiLine,
+                options = tierLabels,
+                selectedIndex = tiers.indexOf(MusicAudioSettings.wifiQuality).coerceAtLeast(0),
+            ) { MusicAudioSettings.setWifiQuality(tiers[it]) }
+        }
+        val mobileTitle = "Audio quality (Mobile data)"
+        val mobileLine = "Fast-start bitrate preference on 4G/5G (${MusicAudioSettings.mobileQuality.label})"
+        row(mobileTitle, mobileLine, "mobile", "cellular", "4g", "5g", "data saver", "music") {
+            ChoiceRow(
+                icon = Icons.Rounded.GraphicEq,
+                title = mobileTitle,
+                subtitle = mobileLine,
+                options = tierLabels,
+                selectedIndex = tiers.indexOf(MusicAudioSettings.mobileQuality).coerceAtLeast(0),
+            ) { MusicAudioSettings.setMobileQuality(tiers[it]) }
+        }
     }
 }
 
