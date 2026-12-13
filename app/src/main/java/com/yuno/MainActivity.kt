@@ -654,6 +654,11 @@ fun YunoApp() {
                         Tab.Music -> com.yuno.music.MusicHomeScreen(
                             player = player,
                             contentPadding = contentPadding,
+                            isMusicMiniVisible = player.current != null &&
+                                !showNowPlaying &&
+                                !showFullscreen &&
+                                !pip.active &&
+                                (player.playbackMode == PlaybackMode.MUSIC_AUDIO_ONLY || player.openedFromMusicTab),
                             onAccount = openSettingsPage,
                             onOpenAsVideo = { player.open(it) },
                         )
@@ -898,26 +903,37 @@ fun YunoApp() {
         }
 
         if (showMini && !pip.active) {
-            val containerIntSize = IntSize(constraints.maxWidth, constraints.maxHeight)
-            val marginPx = with(density) { 12.dp.toPx() }
-            val leftSafePx = with(density) { pagesStart.toPx() } + marginPx
-            val topSafePx = with(density) { statusTop.toPx() } + marginPx
+            val isMusicMini = player.playbackMode == PlaybackMode.MUSIC_AUDIO_ONLY || player.openedFromMusicTab
             val bottomNavClearance = if (wide) stackBottom else navBottom + NavHeight
-            val bottomSafePx = with(density) { bottomNavClearance.toPx() } + marginPx
-            FloatingMiniPlayer(
-                state = player,
-                miniState = floatingMiniState,
-                containerSize = containerIntSize,
-                leftSafePx = leftSafePx,
-                topSafePx = topSafePx,
-                rightMarginPx = marginPx,
-                bottomSafePx = bottomSafePx,
-                onExpand = { player.expanded = true },
-                onDismiss = player::close,
-                showVideo = !showNowPlaying && !showFullscreen && !playerDock.coversMiniArt &&
-                    player.playbackMode != PlaybackMode.MUSIC_AUDIO_ONLY,
-                dock = activeDock,
-            )
+            if (isMusicMini) {
+                com.yuno.music.MusicMiniPlayer(
+                    state = player,
+                    onExpand = { player.expanded = true },
+                    onDismiss = player::close,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = bottomNavClearance + 6.dp),
+                )
+            } else {
+                val containerIntSize = IntSize(constraints.maxWidth, constraints.maxHeight)
+                val marginPx = with(density) { 12.dp.toPx() }
+                val leftSafePx = with(density) { pagesStart.toPx() } + marginPx
+                val topSafePx = with(density) { statusTop.toPx() } + marginPx
+                val bottomSafePx = with(density) { bottomNavClearance.toPx() } + marginPx
+                FloatingMiniPlayer(
+                    state = player,
+                    miniState = floatingMiniState,
+                    containerSize = containerIntSize,
+                    leftSafePx = leftSafePx,
+                    topSafePx = topSafePx,
+                    rightMarginPx = marginPx,
+                    bottomSafePx = bottomSafePx,
+                    onExpand = { player.expanded = true },
+                    onDismiss = player::close,
+                    showVideo = !showNowPlaying && !showFullscreen && !playerDock.coversMiniArt,
+                    dock = activeDock,
+                )
+            }
         }
 
         if (signingIn) {

@@ -46,10 +46,13 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.unit.Dp
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -75,15 +78,19 @@ import com.yuno.PlayerState
 import com.yuno.VideoItem
 import kotlinx.coroutines.launch
 
-private data class MusicDetailRequest(val browseId: String, val params: String? = null)
+private sealed interface MusicNavRoute {
+    data class Collection(val item: MusicCollectionItem) : MusicNavRoute
+    data class Artist(val item: MusicArtistItem) : MusicNavRoute
+}
 
 /**
- * YouTube Music home, mood/genre browse, search, and album/artist detail screen inside Yuno's Music tab.
+ * YouTube Music home, mood/genre browse, search, collection/mix, and artist screens inside Yuno's Music tab.
  */
 @Composable
 fun MusicHomeScreen(
     player: PlayerState,
     contentPadding: PaddingValues,
+    isMusicMiniVisible: Boolean,
     onAccount: () -> Unit,
     onOpenAsVideo: (VideoItem) -> Unit,
     modifier: Modifier = Modifier,
@@ -92,6 +99,7 @@ fun MusicHomeScreen(
     val scope = rememberCoroutineScope()
 
     var homePage by remember { mutableStateOf<MusicHomePage?>(null) }
+    var baseChips by remember { mutableStateOf<List<MusicMoodChip>>(emptyList()) }
     var loadingHome by remember { mutableStateOf(true) }
     var homeError by remember { mutableStateOf<String?>(null) }
     var selectedChip by remember { mutableStateOf<MusicMoodChip?>(null) }
@@ -102,11 +110,11 @@ fun MusicHomeScreen(
     var searchResult by remember { mutableStateOf<MusicSearchResult?>(null) }
     var loadingSearch by remember { mutableStateOf(false) }
 
-    var detailStack by remember { mutableStateOf<List<MusicDetailRequest>>(emptyList()) }
-    var detailPage by remember { mutableStateOf<MusicDetailPage?>(null) }
-    var loadingDetail by remember { mutableStateOf(false) }
-
+    var navStack by remember { mutableStateOf<List<MusicNavRoute>>(emptyList()) }
     var menuTrack by remember { mutableStateOf<MusicTrack?>(null) }
+
+    val extraMiniBottom = if (isMusicMiniVisible) 76.dp else 0.dp
+    val listBottomPad = contentPadding.calculateBottomPadding() + extraMiniBottom
 
     fun loadHome(chip: MusicMoodChip? = selectedChip) {
         scope.launch {
@@ -119,6 +127,9 @@ fun MusicHomeScreen(
                 )
             }.onSuccess { page ->
                 homePage = page
+                if (chip == null && page.chips.isNotEmpty()) {
+                    baseChips = page.chips
+                }
                 loadingHome = false
             }.onFailure { err ->
                 homeError = err.message ?: "Couldn't load YouTube Music"
@@ -143,29 +154,29 @@ fun MusicHomeScreen(
         }
     }
 
-    fun openDetail(browseId: String, params: String? = null) {
-        detailStack = detailStack + MusicDetailRequest(browseId, params)
+    fun openCollection(item: MusicCollectionItem) {
+        navStack = navStack + MusicNavRoute.Collection(item)
     }
 
-    val currentDetailReq = detailStack.lastOrNull()
-    LaunchedEffect(currentDetailReq) {
-        if (currentDetailReq == null) {
-            detailPage = null
-            return@LaunchedEffect
-        }
-        loadingDetail = true
-        runCatching { YouTubeMusicApi.browseDetail(currentDetailReq.browseId, currentDetailReq.params) }
-            .onSuccess { detailPage = it; loadingDetail = false }
-            .onFailure { loadingDetail = false }
+    fun openArtist(item: MusicArtistItem) {
+        navStack = navStack + MusicNavRoute.Artist(item)
     }
+
+    fun openShelfItem(item: MusicShelfItem) {
+        item.toArtistItem()?.let { openArtist(it); return }
+        item.toCollectionItem()?.let { openCollection(it); return }
+        item.toTrack()?.let { player.playMusicTrack(it) }
+    }
+
+    val currentNav = navStack.lastOrNull()
 
     LaunchedEffect(Unit) {
         if (homePage == null) loadHome(null)
     }
 
-    BackHandler(enabled = currentDetailReq != null || searchMode || selectedChip != null) {
+    BackHandler(enabled = currentNav != null || searchMode || selectedChip != null) {
         when {
-            currentDetailReq != null -> detailStack = detailStack.dropLast(1)
+            currentNav != null -> navStack = navStack.dropLast(1)
             searchMode -> searchMode = false
             selectedChip != null -> {
                 selectedChip = null
@@ -174,91 +185,86 @@ fun MusicHomeScreen(
         }
     }
 
-    Column(
-        modifier = modifier
-            .fillMaxSize()
-            .background(c.background),
-    ) {
-        // Music Top Bar (never overlapped)
-        MusicTopHeader(
-            searchMode = searchMode,
-            searchQuery = searchQuery,
-            onQueryChange = { searchQuery = it },
-            onSearchSubmit = { runSearch(searchQuery, searchFilter) },
-            onBack = when {
-                currentDetailReq != null -> { { detailStack = detailStack.dropLast(1) } }
-                searchMode -> { { searchMode = false } }
-                else -> null
-            },
-            onOpenSearch = { searchMode = true },
-            onAccount = onAccount,
-        )
-
-        when {
-            currentDetailReq != null -> {
-                MusicDetailContent(
-                    page = detailPage,
-                    loading = loadingDetail,
-                    bottomPad = contentPadding.calculateBottomPadding(),
-                    onPlayTrack = { track, allTracks, idx ->
-                        if (allTracks.size > 1) player.playMusicQueue(allTracks, startIndex = idx)
-                        else player.playMusicTrack(track)
-                    },
-                    onPlayAll = { tracks -> player.playMusicQueue(tracks, startIndex = 0, shuffle = false) },
-                    onShuffleAll = { tracks -> player.playMusicQueue(tracks, startIndex = 0, shuffle = true) },
-                    onStartRadio = { vid, pid ->
-                        scope.launch {
-                            val radio = YouTubeMusicApi.startRadio(vid ?: "", playlistId = pid)
-                            if (radio.isNotEmpty()) player.playMusicQueue(radio, startIndex = 0)
-                        }
-                    },
-                    onOpenDetail = ::openDetail,
-                    onMenuTrack = { menuTrack = it },
+    when (currentNav) {
+        is MusicNavRoute.Collection -> {
+            MusicCollectionScreen(
+                request = currentNav.item,
+                player = player,
+                bottomPadding = listBottomPad,
+                onBack = { navStack = navStack.dropLast(1) },
+                onOpenCollection = ::openCollection,
+                onOpenArtist = ::openArtist,
+                onMenuTrack = { menuTrack = it },
+                modifier = modifier,
+            )
+        }
+        is MusicNavRoute.Artist -> {
+            MusicArtistScreen(
+                artist = currentNav.item,
+                player = player,
+                bottomPadding = listBottomPad,
+                onBack = { navStack = navStack.dropLast(1) },
+                onOpenCollection = ::openCollection,
+                onOpenArtist = ::openArtist,
+                onMenuTrack = { menuTrack = it },
+                modifier = modifier,
+            )
+        }
+        null -> {
+            Column(
+                modifier = modifier
+                    .fillMaxSize()
+                    .background(c.background),
+            ) {
+                MusicTopHeader(
+                    searchMode = searchMode,
+                    searchQuery = searchQuery,
+                    onQueryChange = { searchQuery = it },
+                    onSearchSubmit = { runSearch(searchQuery, searchFilter) },
+                    onBack = if (searchMode) { { searchMode = false } } else null,
+                    onOpenSearch = { searchMode = true },
+                    onAccount = onAccount,
                 )
-            }
 
-            searchMode -> {
-                MusicSearchContent(
-                    filter = searchFilter,
-                    result = searchResult,
-                    loading = loadingSearch,
-                    bottomPad = contentPadding.calculateBottomPadding(),
-                    onSelectFilter = { f ->
-                        searchFilter = f
-                        if (searchQuery.isNotBlank()) runSearch(searchQuery, f)
-                    },
-                    onPlayTrack = { player.playMusicTrack(it) },
-                    onOpenDetail = ::openDetail,
-                    onMenuTrack = { menuTrack = it },
-                )
-            }
-
-            else -> {
-                MusicHomeFeedContent(
-                    homePage = homePage,
-                    loading = loadingHome,
-                    error = homeError,
-                    selectedChip = selectedChip,
-                    bottomPad = contentPadding.calculateBottomPadding(),
-                    onRetry = { loadHome(selectedChip) },
-                    onSelectChip = { chip ->
-                        val next = if (selectedChip == chip) null else chip
-                        selectedChip = next
-                        loadHome(next)
-                    },
-                    onPlayTrack = { track, shelfTracks, idx ->
-                        if (shelfTracks.size > 1) player.playMusicQueue(shelfTracks, startIndex = idx)
-                        else player.playMusicTrack(track)
-                    },
-                    onOpenItem = { item ->
-                        when {
-                            item.browseId != null -> openDetail(item.browseId, item.params)
-                            item.playlistId != null -> openDetail("VL${item.playlistId}")
-                            item.videoId != null -> item.toTrack()?.let { player.playMusicTrack(it) }
-                        }
-                    },
-                    onMenuTrack = { menuTrack = it },
-                )
+                if (searchMode) {
+                    MusicSearchContent(
+                        filter = searchFilter,
+                        result = searchResult,
+                        loading = loadingSearch,
+                        bottomPad = listBottomPad,
+                        onSelectFilter = { f ->
+                            searchFilter = f
+                            if (searchQuery.isNotBlank()) runSearch(searchQuery, f)
+                        },
+                        onPlayTrack = { player.playMusicTrack(it) },
+                        onOpenItem = ::openShelfItem,
+                        onMenuTrack = { menuTrack = it },
+                    )
+                } else {
+                    MusicHomeFeedContent(
+                        homePage = homePage,
+                        baseChips = baseChips,
+                        loading = loadingHome,
+                        error = homeError,
+                        selectedChip = selectedChip,
+                        bottomPad = listBottomPad,
+                        onRetry = { loadHome(selectedChip) },
+                        onSelectChip = { chip ->
+                            val isSame = selectedChip?.title == chip.title &&
+                                selectedChip?.browseId == chip.browseId &&
+                                selectedChip?.params == chip.params
+                            val next = if (isSame) null else chip
+                            selectedChip = next
+                            loadHome(next)
+                        },
+                        onPlayTrack = { track, shelfTracks, idx ->
+                            if (shelfTracks.size > 1) player.playMusicQueue(shelfTracks, startIndex = idx)
+                            else player.playMusicTrack(track)
+                        },
+                        onOpenItem = ::openShelfItem,
+                        onMenuTrack = { menuTrack = it },
+                    )
+                }
             }
         }
     }
@@ -390,10 +396,11 @@ private fun MusicTopHeader(
 @Composable
 private fun MusicHomeFeedContent(
     homePage: MusicHomePage?,
+    baseChips: List<MusicMoodChip>,
     loading: Boolean,
     error: String?,
     selectedChip: MusicMoodChip?,
-    bottomPad: androidx.compose.ui.unit.Dp,
+    bottomPad: Dp,
     onRetry: () -> Unit,
     onSelectChip: (MusicMoodChip) -> Unit,
     onPlayTrack: (MusicTrack, List<MusicTrack>, Int) -> Unit,
@@ -428,34 +435,50 @@ private fun MusicHomeFeedContent(
             }
         }
         else -> {
-            val chips = homePage?.chips?.takeIf { it.isNotEmpty() } ?: fallbackMoods
+            val chips = baseChips.ifEmpty { homePage?.chips.orEmpty() }.ifEmpty { fallbackMoods }
             val shelves = homePage?.shelves.orEmpty()
             LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(top = 6.dp, bottom = bottomPad + 96.dp),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .alpha(if (loading) 0.65f else 1f),
+                contentPadding = PaddingValues(top = 6.dp, bottom = bottomPad + 28.dp),
                 verticalArrangement = Arrangement.spacedBy(20.dp),
             ) {
                 item(key = "music_mood_chips") {
-                    LazyRow(
-                        contentPadding = PaddingValues(horizontal = 14.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        items(chips, key = { "${it.title}_${it.browseId}_${it.params}" }) { chip ->
-                            val selected = selectedChip == chip
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(if (selected) c.onSurface else c.surfaceContainerHigh)
-                                    .clickable { onSelectChip(chip) }
-                                    .padding(horizontal = 13.dp, vertical = 7.dp),
-                            ) {
-                                Text(
-                                    text = chip.title,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = if (selected) c.background else c.onSurface,
-                                )
+                    Column(Modifier.fillMaxWidth()) {
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 14.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            items(chips, key = { "${it.title}_${it.browseId}_${it.params}" }) { chip ->
+                                val selected = selectedChip?.title == chip.title &&
+                                    selectedChip.browseId == chip.browseId &&
+                                    selectedChip.params == chip.params
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(if (selected) Color.White else c.surfaceContainerHigh)
+                                        .clickable { onSelectChip(chip) }
+                                        .padding(horizontal = 13.dp, vertical = 7.dp),
+                                ) {
+                                    Text(
+                                        text = chip.title,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (selected) Color.Black else c.onSurface,
+                                    )
+                                }
                             }
+                        }
+                        if (loading) {
+                            Spacer(Modifier.height(6.dp))
+                            LinearProgressIndicator(
+                                color = Color(0xFFFF0033),
+                                trackColor = Color.Transparent,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(2.dp),
+                            )
                         }
                     }
                 }
@@ -648,10 +671,10 @@ private fun MusicSearchContent(
     filter: MusicSearchFilter,
     result: MusicSearchResult?,
     loading: Boolean,
-    bottomPad: androidx.compose.ui.unit.Dp,
+    bottomPad: Dp,
     onSelectFilter: (MusicSearchFilter) -> Unit,
     onPlayTrack: (MusicTrack) -> Unit,
-    onOpenDetail: (String, String?) -> Unit,
+    onOpenItem: (MusicShelfItem) -> Unit,
     onMenuTrack: (MusicTrack) -> Unit,
 ) {
     val c = MaterialTheme.colorScheme
@@ -688,23 +711,26 @@ private fun MusicSearchContent(
             val tracksById = remember(result) { result?.tracks?.associateBy { it.videoId }.orEmpty() }
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = bottomPad + 96.dp),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = bottomPad + 28.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 itemsIndexed(items, key = { idx, it -> "${idx}_${it.id}" }) { _, item ->
-                    val track = item.videoId?.let { tracksById[it] ?: item.toTrack() }
+                    val isCollectionOrArtist = item.isArtist || item.isAlbum || item.isPlaylist || item.collectionType != null
+                    val track = if (!isCollectionOrArtist) {
+                        item.videoId?.let { tracksById[it] ?: item.toTrack() }
+                    } else null
                     if (track != null) {
                         MusicTrackRow(
                             track = track,
                             onClick = { onPlayTrack(track) },
                             onMenu = { onMenuTrack(track) },
                         )
-                    } else if (item.browseId != null) {
+                    } else if (item.browseId != null || item.playlistId != null) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(10.dp))
-                                .clickable { onOpenDetail(item.browseId, item.params) }
+                                .clickable { onOpenItem(item) }
                                 .padding(vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -727,123 +753,6 @@ private fun MusicSearchContent(
                         }
                     }
                 }
-            }
-        }
-    }
-}
-
-@Composable
-private fun MusicDetailContent(
-    page: MusicDetailPage?,
-    loading: Boolean,
-    bottomPad: androidx.compose.ui.unit.Dp,
-    onPlayTrack: (MusicTrack, List<MusicTrack>, Int) -> Unit,
-    onPlayAll: (List<MusicTrack>) -> Unit,
-    onShuffleAll: (List<MusicTrack>) -> Unit,
-    onStartRadio: (String?, String?) -> Unit,
-    onOpenDetail: (String, String?) -> Unit,
-    onMenuTrack: (MusicTrack) -> Unit,
-) {
-    val c = MaterialTheme.colorScheme
-    if (loading && page == null) {
-        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            CircularProgressIndicator(color = Color(0xFFFF0033))
-        }
-        return
-    }
-    val data = page ?: return
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(top = 12.dp, bottom = bottomPad + 96.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        item(key = "detail_header") {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                AsyncImage(
-                    model = data.thumbnailUrl,
-                    contentDescription = data.title,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier
-                        .size(196.dp)
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(c.surfaceContainerHigh),
-                )
-                Spacer(Modifier.height(14.dp))
-                Text(
-                    text = data.title,
-                    fontSize = 22.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = c.onSurface,
-                )
-                if (data.subtitle.isNotBlank()) {
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = data.subtitle,
-                        fontSize = 13.sp,
-                        color = c.onSurfaceVariant,
-                    )
-                }
-                Spacer(Modifier.height(14.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    if (data.tracks.isNotEmpty()) {
-                        Button(
-                            onClick = { onPlayAll(data.tracks) },
-                            colors = ButtonDefaults.buttonColors(containerColor = c.onSurface, contentColor = c.background),
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Icon(Icons.Rounded.PlayArrow, null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Play", fontWeight = FontWeight.SemiBold)
-                        }
-                        OutlinedButton(
-                            onClick = { onShuffleAll(data.tracks) },
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Icon(Icons.Rounded.Shuffle, null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Shuffle", fontWeight = FontWeight.SemiBold)
-                        }
-                    } else if (data.radioPlaylistId != null || data.radioVideoId != null) {
-                        Button(
-                            onClick = { onStartRadio(data.radioVideoId, data.radioPlaylistId) },
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Icon(Icons.Rounded.Radio, null)
-                            Spacer(Modifier.width(6.dp))
-                            Text("Start Radio")
-                        }
-                    }
-                }
-            }
-        }
-
-        itemsIndexed(data.tracks, key = { idx, t -> "${idx}_${t.videoId}" }) { idx, track ->
-            Box(Modifier.padding(horizontal = 16.dp)) {
-                MusicTrackRow(
-                    track = track,
-                    onClick = { onPlayTrack(track, data.tracks, idx) },
-                    onMenu = { onMenuTrack(track) },
-                )
-            }
-        }
-
-        itemsIndexed(data.shelves, key = { idx, s -> "sub_${idx}_${s.title}" }) { _, shelf ->
-            if (shelf.items.isNotEmpty()) {
-                AlbumCarouselShelf(
-                    shelf = shelf,
-                    onOpenItem = { item ->
-                        if (item.browseId != null) onOpenDetail(item.browseId, item.params)
-                        else item.toTrack()?.let { onPlayTrack(it, listOf(it), 0) }
-                    },
-                )
             }
         }
     }
