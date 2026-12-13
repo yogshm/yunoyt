@@ -40,6 +40,9 @@ import androidx.media3.exoplayer.analytics.PlayerId
 import androidx.media3.exoplayer.source.TrackGroupArray
 import androidx.media3.exoplayer.trackselection.ExoTrackSelection
 import androidx.media3.exoplayer.upstream.Allocator
+import androidx.media3.exoplayer.upstream.DefaultAllocator
+import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
+import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.exoplayer.trackselection.AdaptiveTrackSelection
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.drm.DrmSessionManagerProvider
@@ -71,8 +74,30 @@ class PlaybackService : MediaSessionService() {
         super.onCreate()
         // The video renderer runs on AvSync's clock offset (TextureView lip sync).
         val sources = YouTubeMediaSourceFactory(this)
+        val hasHwAv1 = runCatching {
+            MediaCodecUtil.getDecoderInfos(MimeTypes.VIDEO_AV1, false, false).any { it.hardwareAccelerated }
+        }.getOrDefault(false)
+        val bandwidthMeter = DefaultBandwidthMeter.Builder(this)
+            .setInitialBitrateEstimate(C.NETWORK_TYPE_WIFI, 10_000_000L)
+            .setInitialBitrateEstimate(C.NETWORK_TYPE_5G_NSA, 10_000_000L)
+            .setInitialBitrateEstimate(C.NETWORK_TYPE_5G_SA, 10_000_000L)
+            .setInitialBitrateEstimate(C.NETWORK_TYPE_4G, 6_000_000L)
+            .build()
+        val loadControl = DefaultLoadControl.Builder()
+            .setAllocator(DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE))
+            .setTargetBufferBytes(64 * 1024 * 1024)
+            .setBufferDurationsMs(
+                /* minBufferMs = */ 30_000,
+                /* maxBufferMs = */ 60_000,
+                /* bufferForPlaybackMs = */ 1_000,
+                /* bufferForPlaybackAfterRebufferMs = */ 2_000,
+            )
+            .setPrioritizeTimeOverSizeThresholds(false)
+            .setBackBuffer(180_000, /* retainBackBufferFromKeyframe = */ true)
+            .build()
         val player = ExoPlayer.Builder(this, SyncedRenderersFactory(this))
             .setMediaSourceFactory(sources)
+            .setBandwidthMeter(bandwidthMeter)
             // Auto quality climbs after 2 s of buffer instead of the default 10 s, so a
             // video that starts low reaches HD within a few seconds (YouTube-like).
             .setTrackSelector(
@@ -91,11 +116,16 @@ class PlaybackService : MediaSessionService() {
                     setParameters(
                         buildUponParameters()
                             .setAllowVideoMixedDecoderSupportAdaptiveness(true)
-                            .setAllowVideoNonSeamlessAdaptiveness(true),
+                            .setAllowVideoNonSeamlessAdaptiveness(true)
+                            .apply {
+                                if (!hasHwAv1) {
+                                    setPreferredVideoMimeTypes(MimeTypes.VIDEO_VP9, MimeTypes.VIDEO_H264)
+                                }
+                            },
                     )
                 },
             )
-            .setLoadControl(MemoryBudgetLoadControl(this))
+            .setLoadControl(loadControl)
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(C.USAGE_MEDIA)
@@ -686,9 +716,16 @@ private class SponsorSkipper(private val getPlayer: () -> ExoPlayer) : Player.Li
 @OptIn(UnstableApi::class)
 internal class YouTubeMediaSourceFactory(context: Context) : MediaSource.Factory {
     private val appContext = context.applicationContext
+    // Dedicated HTTP/1.1 client for Media3 playback (isolated from Net.kt) prevents HTTP/2 head-of-line stalling
+    // when streaming parallel 1080p/4K video and audio segments on high-speed Wi-Fi/5G.
+    private val playbackClient = Net.client.newBuilder()
+        .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
+        .connectionPool(okhttp3.ConnectionPool(12, 5, java.util.concurrent.TimeUnit.MINUTES))
+        .dispatcher(okhttp3.Dispatcher().apply { maxRequestsPerHost = 12 })
+        .build()
     private val dataSourceFactory: DataSource.Factory = DefaultDataSource.Factory(
         appContext,
-        OkHttpDataSource.Factory(Net.client).setUserAgent(Net.USER_AGENT),
+        OkHttpDataSource.Factory(playbackClient).setUserAgent(Net.USER_AGENT),
     )
     private val fallback = DefaultMediaSourceFactory(dataSourceFactory)
 

@@ -182,19 +182,48 @@ object YouTubeMusicApi {
 
     private val VERSION_REGEX = Regex("""\"INNERTUBE_CLIENT_VERSION\"\s*:\s*\"([^\"]+)\"""")
     private val VISITOR_REGEX = Regex("""\"VISITOR_DATA\"\s*:\s*\"([^\"]+)\"""")
-    private val GOOGLE_ART_PARAMS = Regex("""=(?:w\d+-h\d+|s\d+)[^/?#]*$""")
+    private val GOOGLE_ART_PARAMS = Regex("""=(?:w\d+-h\d+|s\d+)[^&]*""")
+    private val YTIMG_FILE_REGEX = Regex("""(hqdefault|mqdefault|default|sddefault|maxresdefault)(\.\w+)""")
     private val DURATION_REGEX = Regex("""^\d+(?::\d{2}){1,2}$""")
 
-    /** Upgrades Google usercontent/ggpht square artwork URLs to crisp 1080x1080 covers. */
-    fun squareArtworkUrl(url: String?, sizePx: Int = 1080): String? {
-        if (url.isNullOrBlank()) return null
+    /**
+     * Strictly upgrades YouTube Music & YouTube video cover art URLs to razor-sharp [targetSize]×[targetSize]
+     * (`=w1200-h1200-l90-rj` for googleusercontent/ggpht, and `maxresdefault.jpg` -> `sddefault.jpg` ->
+     * `hqdefault.jpg` fallback chain for `i.ytimg.com`).
+     */
+    fun upgradeArtworkUrl(
+        url: String?,
+        targetSize: Int = 1200,
+        ytimgFallbackStep: Int = 0,
+    ): String {
+        if (url.isNullOrBlank()) return ""
         val clean = url.trim()
-        if (clean.contains("lh3.googleusercontent.com") || clean.contains("yt3.ggpht.com")) {
-            val base = clean.replace(GOOGLE_ART_PARAMS, "")
-            return "$base=w$sizePx-h$sizePx-l90-rj"
+        if (clean.contains("googleusercontent.com", ignoreCase = true) ||
+            clean.contains("ggpht.com", ignoreCase = true)
+        ) {
+            val replacement = "=w$targetSize-h$targetSize-l90-rj"
+            return if (GOOGLE_ART_PARAMS.containsMatchIn(clean)) {
+                clean.replace(GOOGLE_ART_PARAMS, replacement)
+            } else {
+                "$clean$replacement"
+            }
+        }
+        if (clean.contains("i.ytimg.com/vi/", ignoreCase = true) &&
+            YTIMG_FILE_REGEX.containsMatchIn(clean)
+        ) {
+            val fileName = when (ytimgFallbackStep) {
+                0 -> "maxresdefault.jpg"
+                1 -> "sddefault.jpg"
+                else -> "hqdefault.jpg"
+            }
+            return clean.replace(YTIMG_FILE_REGEX, fileName)
         }
         return clean
     }
+
+    /** Upgrades artwork URLs cleanly to crisp square covers (defaults to 1200×1200). */
+    fun squareArtworkUrl(url: String?, sizePx: Int = 1200): String? =
+        upgradeArtworkUrl(url, targetSize = sizePx).takeIf { it.isNotBlank() }
 
     private fun refreshShellConfigIfNeeded() {
         val now = System.currentTimeMillis()

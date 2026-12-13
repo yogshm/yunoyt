@@ -372,7 +372,7 @@ class MusicCrossfadeController(
             MediaMetadata.Builder()
                 .setTitle(item.title)
                 .setArtist(item.channelName)
-                .setArtworkUri(YouTubeMusicApi.squareArtworkUrl(item.thumbnailUrl, 1080)?.toUri())
+                .setArtworkUri(YouTubeMusicApi.upgradeArtworkUrl(item.thumbnailUrl, 1200).takeIf { it.isNotBlank() }?.toUri())
                 .setDurationMs(item.durationSec.takeIf { it > 0 }?.times(1000))
                 .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
                 .build(),

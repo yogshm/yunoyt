@@ -81,11 +81,11 @@ object MusicSeamlessEngine {
     }
 
     private fun prewarmArtwork(context: Context, item: QueueItem) {
-        val url = YouTubeMusicApi.squareArtworkUrl(item.thumbnailUrl, 1080) ?: return
+        val url = YouTubeMusicApi.upgradeArtworkUrl(item.thumbnailUrl, 1200).ifBlank { return }
         runCatching {
             val req = ImageRequest.Builder(context)
                 .data(url)
-                .size(1080)
+                .size(coil.size.Size.ORIGINAL)
                 .build()
             context.imageLoader.enqueue(req)
         }
