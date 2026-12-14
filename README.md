@@ -1,30 +1,27 @@
 <div align="center">
 
 <br/>
-<br/>
 
-<img src="app/src/main/res/drawable-nodpi/wordmark.png" alt="Yuno" width="240" />
+<h1>GYTube</h1>
 
-<hr />
-
-### Ad-free YouTube & Built-in YouTube Music client for Android (120Hz Jetpack Compose)
+### Fast, Ad-Free YouTube & Built-In YouTube Music Client for Android (120Hz Jetpack Compose)
 
 <br/>
 
-[![Latest release](https://img.shields.io/github/v/release/yogshm/yunoyt?style=for-the-badge&labelColor=0d1117)](https://github.com/yogshm/yunoyt/releases)
+[![Latest release](https://img.shields.io/github/v/release/yogshm/yunoyt?style=for-the-badge&labelColor=0d1117&color=FF0033)](https://github.com/yogshm/yunoyt/releases)
 [![Build Status](https://img.shields.io/github/actions/workflow/status/yogshm/yunoyt/build.yml?style=for-the-badge&labelColor=0d1117)](https://github.com/yogshm/yunoyt/actions)
 [![License](https://img.shields.io/github/license/yogshm/yunoyt?style=for-the-badge&labelColor=0d1117)](https://github.com/yogshm/yunoyt/blob/main/LICENSE)
 
 <br/>
 
-[**Download**](#download) · [**Features**](#features) · [**Music Mode**](#music-mode) · [**Building**](#building) · [**Disclaimer**](#disclaimer)
+[**Download**](#download) · [**Video Features**](#video-features) · [**Music Mode**](#music-mode) · [**UI & Sync**](#ui-sync) · [**Building**](#building) · [**Disclaimer**](#disclaimer)
 
 <br/>
 
 </div>
 
 > [!IMPORTANT]
-> Yuno is an independent client and is not affiliated with, endorsed by, or connected to YouTube or Google in any way. Use at your own discretion.
+> **GYTube** is an independent open-source client (evolved from Yuno, retaining the existing internal package ID so updates install cleanly in-place without wiping your signed-in account, watch history, queue, or settings). It is **not** affiliated with, endorsed by, or connected to YouTube or Google LLC in any way.
 
 ---
 
@@ -34,32 +31,36 @@
   <tr>
     <td width="50%" valign="top">
 
-#### Video Player & Gestures
-- **Up to 1080p adaptive DASH playback** via `NewPipeExtractor v0.26.5` & AndroidX Media3 `1.10.1` (`OkHttp` HTTP/2 connection pool + fast-start buffering).
-- **8× Pinch-to-Zoom & Clamped Pan:** Smooth 3-state zoom (`Original 1.0x` → magnetic haptic snap to `Zoomed to fill` → free `8.0×` zoom & clamped pan) with a sleek auto-fading Zoom HUD pill.
-- **VLC-Smooth Brightness & Volume Gestures:** Continuous zero-step vertical drags with live HUD percentages — **0%–150% Ultra Brightness** (screen + HDR headroom + real-time contrast lift) and **0%–200% Ultra Volume** (`LoudnessEnhancer` safe gain boost).
-- **In-Player Screen Lock:** Blocks accidental taps, seeks, swipes, and pinches; tap anywhere for `"Tap to unlock"`.
-- **Premium Controls:** Speed **`0.25×`–`4.0×`** + 2× long-press hold, **Mute + Auto-Captions**, **Audio Track picker & Original Audio Lock** (prevents silent AI auto-dubbing), **Stable Volume**, **Sleep Timer** (`10m`–`60m` / `End of video` with 2s fade-out), **SponsorBlock** + **Jump Ahead** pill.
-- **Fullscreen "More videos" Drawer:** Bottom-right pill & swipe-up drawer with live YouTube filter chips and horizontal video carousel.
+#### <a id="video-features"></a>Video Engine & Pro Player UI
+- **Dual-Layer 1080p/4K Streaming Engine:** Combines **NewTube `sabr-media3` (`com.yuno.engine`)** native SABR playback + **Smart Route Memory** (`RouteMemory`) + bounded preload with the untouched **official `NewPipeExtractor v0.26.5` / `OkHttp` fallback** on **AndroidX Media3 `1.10.1`**.
+- **Most Replayed Heatmap, Chapters & Filmstrip Scrubbing:** Cubic Bezier Most Replayed intensity wave, segmented chapter gaps with live active chapter pill, floating scrub thumbnail preview, and drag-up **storyboard filmstrip** frame-accurate seeking.
+- **Fullscreen Right-Hand Side Panels:** Open **Comments**, **Description**, **Chapters**, or **Queue** cleanly beside landscape video without leaving fullscreen, plus a translucent bottom-right **"More videos"** drawer with filter chips.
+- **8× Pinch-to-Zoom & Clamped Pan:** Three-state zoom (`Original 1.0×` → magnetic haptic snap to `Zoomed to fill` → free `8.0×` zoom & clamped pan) with a sleek auto-fading Zoom HUD pill.
+- **VLC-Smooth Brightness & Volume Gestures:** Continuous zero-step vertical drags with live HUD percentages — **0%–150% Ultra Brightness** (screen + HDR headroom lift) and **0%–200% Ultra Volume** (`LoudnessEnhancer` safe gain boost).
+- **Premium Controls & SponsorBlock:** Speed **`0.25×`–`4.0×`** + 2× long-press hold, **In-Player Screen Lock**, **Audio Track picker & Original Audio Lock** (prevents silent AI auto-dubs), **Stable Volume**, **Sleep Timer** (`10m`–`60m` / `End of video` with fade-out), **SponsorBlock**, and **Jump Ahead** pill.
 
 #### Floating Mini Player, Queue & Autoplay
-- **YouTube Floating Mini Player:** Elevated 16:9 card with red progress seam & thumb, free drag + safe corner snapping, two-finger **pinch-to-resize** (`55%`–`85%`), auto-hiding tap overlay (`X`, Expand, Play/Pause, Next/Previous), swipe-to-dismiss, and **single-owner `VideoSurface`** handoff (zero freezes across Mini Player, Portrait, and Fullscreen).
-- **Play Next & Queue Management:** `Play next in queue` and `Add to queue` in every `⋮` overflow menu, plus an interactive **Queue** sheet and fullscreen drawer with drag/reorder, removal, and live count badge.
-- **YouTube Autoplay & Up Next:** 3-tier recommendation resolver with anti-loop protection, 5-second interactive foreground **Up Next** countdown card, top-bar Autoplay toggle pill, and automatic background/lock-screen playback.
+- **Floating 16:9 Video Mini Player:** Elevated corner-snapping floating card with red progress seam & thumb, two-finger **pinch-to-resize** (`55%`–`85%`), auto-hiding tap overlay, swipe-to-dismiss, and **single-owner `VideoSurface`** handoff across Mini Player, Portrait, and Fullscreen (zero Adreno surface freezes).
+- **Play Next & Interactive Queue:** `Play next in queue` and `Add to queue` across overflow menus, shared across both Video and Music playback.
+- **YouTube Autoplay & Up Next:** 3-tier server recommendation resolver with anti-loop session tracking, 5-second interactive **Up Next** countdown card, quick Autoplay toggle pill, and background/lock-screen advance.
 
     </td>
     <td width="50%" valign="top">
 
-#### <a id="music-mode"></a>Built-In YouTube Music Mode
-- **Dedicated Music Tab (`WEB_REMIX`):** Quick Picks multi-row track grid, dynamic Mood & Genre filter chips, Listen Again / New Releases / Albums / Artists shelves, Music Search (`Songs`, `Videos`, `Albums`, `Artists`, `Playlists`), and infinite **`RDAMVM` Radio**.
-- **Apple Music-Inspired Now Playing Screen:** Animated 120Hz ambient gradients (`ArtworkPalette`), `1080×1080` 1:1 square cover with play/pause spring scale, Shuffle & Repeat (`Off` / `All` / `One`), codec badge (`OPUS`/`AAC`), and an instant **`Song | Video`** toggle at the exact millisecond.
-- **Synced Word-Level Lyrics & Translation:** Multi-provider lookup (**BetterLyrics** TTML, **LyricsPlus**, **LRCLIB**, and YouTube Music timed/plain lyrics) with 120Hz karaoke word sweep, duet alignment, tap-to-seek, manual search/retry, and on-device **ML Kit** line translation.
-- **Gapless Lookahead, Equal-Power Crossfade & 5-Band EQ:** Pre-resolves the next 2 tracks + square artwork in advance, supports **0ms native Media3 gapless playback** (`Off`) or **`1s`–`12s` dual-ExoPlayer equal-power (`cos`/`sin`) crossfade**, dedicated **`100 MB` audio cache**, Float32 audio sink, **Skip Silence**, separate **Wi-Fi / Mobile quality tiers**, and a **5-band Equalizer + Bass Boost** with presets.
+#### <a id="music-mode"></a>Built-In GYTube Music Mode (`WEB_REMIX`)
+- **BitChord-Inspired Full-Screen Player & Mini Bar:** Smooth interactive swipe-down minimize sheet (`MusicPlayerSheet`), floating `FrostedSurface` compact **`MusicMiniPlayer`** docked above the bottom bar in Song mode, **`1200×1200`** sharp square artwork with play/pause spring physics, horizontal swipe-to-skip cover gestures, and breathing ambient palette gradients (`ArtworkPalette` + `MusicBackdrop`).
+- **3-Tab Expandable Player Drawer (`UP NEXT` | `LYRICS` | `RELATED`):**
+  - **`UP NEXT`:** Unified `skipToNextSong` / `skipToPreviousSong` / `jumpToQueueIndex`, Shuffle & Repeat (`Off` / `All` / `One`), infinite **`RDAMVM` Radio**, swipe-right **Play next**, swipe-left **Remove with UNDO**, and long-press **multi-select** (batch *Add to playlist* / *Remove*).
+  - **`LYRICS`:** Multi-provider **word-synced karaoke lyrics** (**BetterLyrics** TTML, **LyricsPlus**, **LRCLIB**, and YouTube Music timed lyrics) with tap-to-seek, duet alignment, shareable lyric card generator (`LyricCardGenerator`), and on-device **ML Kit** line translation.
+  - **`RELATED`:** Similar songs, recommended albums/playlists, and *About the artist*.
+- **Synced YouTube Music Playlist & Library Manager:** Full `WEB_REMIX` CRUD for signed-in accounts (`Create`, `Rename`, `Delete`, single/batch `Add to playlist`, swipe-to-remove with **UNDO**, live song reordering, **Save to Library**, and pinned playlists) — **100% cloud-synced with zero local file scanning**.
+- **Music Search Power Pack:** Segmented **`YouTube Music | Your Library`** toggle, category chips (`All`, `Songs`, `Videos`, `Albums`, `Artists`, `Playlists`), and swipe-right (**Play next**) / swipe-left (**Add to queue**) on every song row.
+- **Gapless Lookahead, Equal-Power Crossfade & 5-Band EQ:** Pre-resolves next 2 tracks + cover art, **`0ms` native gapless** or **`1s`–`12s` dual-ExoPlayer `cos`/`sin` crossfade**, **`100 MB` audio cache**, Float32 sink, **Skip Silence**, **5-band Equalizer + Bass Boost**, and instant **`Song | Video`** switch at exact playback position.
 
-#### UI, Feeds, Deep Links & Privacy
-- **Late-2026 YouTube UI & 120Hz Smoothness:** Single-header Home recommendations & real InnerTube filter chips, **Subscriptions**, **Shorts** (with Clear Screen mode & `0 min` kill-switch), **Library**, lightweight `FrostedSurface` chrome (no heavy blur passes), and **True AMOLED Black (`#000000`)** theme.
+#### <a id="ui-sync"></a>Home, Watch History Sync, Deep Links & UX
+- **Clean 120Hz YouTube UI:** Crisp GYTube adaptive vector + monochrome Android 13+ themed icon, single-header **Home** recommendations & real InnerTube chips, **Subscriptions**, **Shorts** (with Clear Screen & `0 min` toggle), **Library**, **True AMOLED Black (`#000000`)**, and **tap-active-tab scroll-to-top** (pops nested Music routes or smoothly scrolls back to top).
+- **Full Watch History Sync:** Date-grouped **Today / Yesterday / Older** `FEhistory` parser (`lockupViewModel` + `videoRenderer` + Shorts shelf), watched-progress red bars, live watchtime sync (`stats/playback` + `stats/watchtime`), infinite scroll, search-within-history, and delete item / pause history.
 - **Open YouTube Links by Default:** Deep-link routing for `youtube.com`, `m.youtube.com`, `music.youtube.com`, and `youtu.be` (`/watch?t=`, `/shorts/`, `/live/`, `/playlist?list=`, `/@handle`, `/channel/`) with system verification shortcut in Settings.
-- **Optional Google Sign-In:** Encrypted session cookies (`Android Keystore`), full library/history/playlist/comment sync, and persistent-keystore GitHub Releases updates.
 
     </td>
   </tr>
@@ -71,9 +72,9 @@
 
 <h1><a id="download"></a>Download</h1>
 
-**[Yuno.apk](https://github.com/yogshm/yunoyt/releases/latest/download/Yuno.apk)** — latest signed release APK.  
+**[Yuno.apk](https://github.com/yogshm/yunoyt/releases/latest/download/Yuno.apk)** — latest signed release APK (installs **GYTube** and updates in-place).  
 Also available under [**GitHub Releases**](https://github.com/yogshm/yunoyt/releases) (`Yuno.apk`, `app-release.apk`, and `app-debug.apk`).  
-Releases are signed persistently so newer versions update in-place over your existing install while keeping your account and settings intact.
+Releases keep the same internal application ID and persistent release keystore so newer versions upgrade directly over your existing installation without losing your signed-in session, watch history, queue, or settings.
 
 </div>
 
@@ -95,12 +96,13 @@ $env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
 ```sh
 # Linux / macOS
 ./gradlew assembleDebug      # app/build/outputs/apk/debug/app-debug.apk
-./gradlew assembleRelease    # R8-minified, resource-shrunk APK
+./gradlew assembleRelease    # app/build/outputs/apk/release/app-release.apk (R8-minified)
 ```
 
 Key directories:
-- `app/src/main/java/com/yuno/` — Core video engine, Media3 `PlaybackService`, player UI, feeds, Shorts, settings, and deep-link routing
-- `app/src/main/java/com/yuno/music/` — YouTube Music `WEB_REMIX` API, Music Home/Player UI, synced lyrics, 5-band EQ, 100 MB audio cache, gapless lookahead, and crossfade controller
+- `app/src/main/java/com/yuno/` — Core video UI, Media3 `PlaybackService`, `QueueManager`, `VideoSurface` handoff, feeds, Watch History, Shorts, Settings, and deep-link routing
+- `app/src/main/java/com/yuno/engine/` — Lightweight `sabr-media3` SABR streaming engine & smart `RouteMemory`
+- `app/src/main/java/com/yuno/music/` — YouTube Music `WEB_REMIX` API, BitChord-inspired Player & Mini Player, synced playlist CRUD, synced lyrics + lyric card share, 5-band EQ, `100 MB` audio cache, gapless lookahead, and equal-power crossfade
 
 </div>
 
@@ -110,8 +112,9 @@ Key directories:
 
 <h2>Credits & Inspirations</h2>
 
-- [danielkanan/Yuno](https://github.com/danielkanan/Yuno): Original Yuno codebase & video extraction core (`GPL-3.0`)
-- [BitChord](https://github.com/kushagrasinghx/BitChord): Inspiration for Music Player visuals, synced lyrics sweep, and equal-power crossfade patterns
+- [danielkanan/Yuno](https://github.com/danielkanan/Yuno): Original Yuno codebase & `NewPipeExtractor` video extraction core (`GPL-3.0`)
+- [aleixrodriala/newtube](https://github.com/aleixrodriala/newtube): MIT-licensed `sabr-media3` SABR streaming & smart route memory
+- [BitChord](https://github.com/kushagrasinghx/BitChord): Inspiration for Music Player visuals, synced lyrics karaoke sweep, and equal-power crossfade patterns
 - [NewPipeExtractor](https://github.com/TeamNewPipe/NewPipeExtractor): YouTube stream extraction (`GPL-3.0`)
 - [AndroidX Media3](https://github.com/androidx/media): ExoPlayer, MediaSession, and AudioSink playback engine
 - [SponsorBlock](https://sponsor.ajay.app): Crowd-sourced sponsor segments (`CC BY-NC-SA 4.0`)
@@ -119,9 +122,9 @@ Key directories:
 
 <h1><a id="disclaimer"></a>Disclaimer</h1>
 
-Yuno is an independent, sideloaded **YouTube & YouTube Music client**. It is **not** associated with Google LLC, YouTube, or any of their services, and is not distributed through the Google Play Store.
+GYTube is an independent, sideloaded **YouTube & YouTube Music client**. It is **not** associated with Google LLC, YouTube, or any of their services, and is not distributed through the Google Play Store.
 
-* **No hosting:** Yuno does not host media; it streams directly from YouTube via [NewPipeExtractor](https://github.com/TeamNewPipe/NewPipeExtractor).
+* **No hosting:** GYTube does not host media; it streams directly from YouTube via [NewPipeExtractor](https://github.com/TeamNewPipe/NewPipeExtractor) and YouTube's playback endpoints.
 * **Your responsibility:** Use at your own discretion in accordance with applicable terms and local laws.
 * **SponsorBlock** data is `CC BY-NC-SA 4.0` ([SponsorBlock](https://sponsor.ajay.app)); non-commercial use only.
 * **Copyleft:** Licensed under **GPL-3.0**. See [LICENSE](LICENSE).
