@@ -41,7 +41,10 @@ import kotlinx.coroutines.withContext
  * screens render, as snapshot state so only readers recompose.
  */
 @Stable
-class PlayerState(private val scope: CoroutineScope) {
+class PlayerState(
+    private val scope: CoroutineScope,
+    private val appContext: android.content.Context? = null,
+) {
     var controller by mutableStateOf<MediaController?>(null)
         internal set
 
@@ -143,6 +146,24 @@ class PlayerState(private val scope: CoroutineScope) {
         internal set
     var scrubDragging by mutableStateOf(false)
         internal set
+    var scrubFilmstripOpen by mutableStateOf(false)
+        internal set
+    var scrubFraction by mutableFloatStateOf(0f)
+        internal set
+    var heatmapMarkers by mutableStateOf<List<InnerTube.HeatmapMarker>>(emptyList())
+        private set
+    var chapterInfos by mutableStateOf<List<InnerTube.ChapterInfo>>(emptyList())
+        private set
+    var baseDislikes by mutableStateOf<Long?>(null)
+        private set
+    var abLoopStartMs by mutableStateOf<Long?>(null)
+        private set
+    var abLoopEndMs by mutableStateOf<Long?>(null)
+        private set
+    val abLoopActive: Boolean
+        get() = abLoopStartMs != null && abLoopEndMs != null && abLoopEndMs!! > abLoopStartMs!! + 300L
+    val loopVideo: Boolean
+        get() = repeatMode == QueueManager.RepeatMode.ONE
     private var resumePlayAfterScrub = false
     private var speedBeforeHold: Float? = null
 
@@ -252,6 +273,9 @@ class PlayerState(private val scope: CoroutineScope) {
         onChapters = { id, chapters ->
             val d = details
             if (d != null && d.item.id == id && d.chapters.isEmpty()) details = d.copy(chapters = chapters)
+            if (current?.id == id && chapterInfos.isEmpty() && chapters.isNotEmpty()) {
+                chapterInfos = chapters.map { InnerTube.ChapterInfo(it.startMs, it.title, null) }
+            }
         }
     }
 
@@ -574,6 +598,10 @@ class PlayerState(private val scope: CoroutineScope) {
         playingFormat = null
         loading = true
         sheet = null
+        heatmapMarkers = emptyList()
+        chapterInfos = emptyList()
+        baseDislikes = null
+        clearAbLoop()
         comments.clearFor(item.id)
         liveChat.stop()
         captions.clear()
@@ -581,8 +609,18 @@ class PlayerState(private val scope: CoroutineScope) {
         inWatchLater = false
         // Local Library history (guest + signed-in backup); YouTube's own history still needs sign-in.
         WatchHistory.record(item)
-        // Decouple Comments & Up Next recommendations from StreamInfo so they load immediately in parallel.
+        if (playbackMode == PlaybackMode.MUSIC_AUDIO_ONLY) {
+            com.yuno.music.MusicHistoryStore.recordPlayed(item)
+        }
+        // Decouple Comments, RYD, and Up Next recommendations from StreamInfo so they load immediately in parallel.
         comments.load(item.id)
+        if (ShowDislikeCounts.on) {
+            ReturnDislikeApi.cached(item.id)?.let { baseDislikes = it }
+            scope.launch {
+                val count = ReturnDislikeApi.fetch(item.id)
+                if (current?.id == item.id && count != null) baseDislikes = count
+            }
+        }
         scope.launch {
             runCatching { InnerTube.watchNextData(item.id) }
                 .onSuccess { data ->
@@ -597,6 +635,8 @@ class PlayerState(private val scope: CoroutineScope) {
                                 listOf(InnerTube.RelatedChip("All", selected = true, continuationToken = null)) + data.chips
                             }
                         }
+                        if (data.heatmap.isNotEmpty()) heatmapMarkers = data.heatmap
+                        if (data.chapters.isNotEmpty()) chapterInfos = data.chapters
                         upNextVideo = nextAutoplayTarget(item.id)
                         relatedLoading = false
                     }
@@ -620,8 +660,65 @@ class PlayerState(private val scope: CoroutineScope) {
         }
         loadJob?.cancel()
         loadJob = scope.launch {
+            val trySabr = playbackMode == PlaybackMode.VIDEO &&
+                com.yuno.engine.RouteMemory.preferredRoute(appContext) == com.yuno.engine.PlaybackRoute.NEWTUBE_SABR &&
+                !com.yuno.engine.SabrCache.isBypassed(item.id)
+            var sabrDetails: VideoDetails? = null
+            if (trySabr) {
+                sabrDetails = try {
+                    val resolved = withContext(Dispatchers.IO) {
+                        com.yuno.engine.NewTubeSabrResolver.resolve(item.id)
+                    }
+                    if (!resolved.isLive) {
+                        val candidate = resolved.toVideoDetails(fallback = item)
+                        if (candidate.playable) {
+                            com.yuno.engine.RouteMemory.recordSuccess(
+                                com.yuno.engine.PlaybackRoute.NEWTUBE_SABR,
+                                appContext,
+                            )
+                            candidate
+                        } else {
+                            com.yuno.engine.RouteMemory.recordSabrFailure("no_playable_tracks", appContext)
+                            com.yuno.engine.SabrCache.markBypassed(item.id)
+                            null
+                        }
+                    } else {
+                        null
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: com.yuno.engine.NewTubeSabrResolver.SabrResolveException) {
+                    if (!e.isLiveStream) {
+                        com.yuno.engine.RouteMemory.recordSabrFailure("${e.code}: ${e.message}", appContext)
+                        com.yuno.engine.SabrCache.markBypassed(item.id)
+                    }
+                    null
+                } catch (e: Throwable) {
+                    com.yuno.engine.RouteMemory.recordSabrFailure(e.message ?: "sabr_error", appContext)
+                    com.yuno.engine.SabrCache.markBypassed(item.id)
+                    null
+                }
+            }
+            if (sabrDetails != null) {
+                val d = sabrDetails
+                Log.i("YunoTime", "sabr details +${android.os.SystemClock.elapsedRealtime() - openedAt}ms")
+                details = d
+                captions.useTracks(d.captions)
+                if (!aspectFromFrames) d.aspect?.let { videoAspect = it }
+                known[item.id] = d.item
+                QueueManager.updateCurrentMetadata(d.item)
+                WatchHistory.record(d.item)
+                upNextVideo = nextAutoplayTarget(item.id)
+                if (startPlayback) startPlayback(d.item)
+                loading = false
+                return@launch
+            }
             runCatching { YouTube.details(item.id) }
                 .onSuccess { d ->
+                    com.yuno.engine.RouteMemory.recordSuccess(
+                        com.yuno.engine.PlaybackRoute.OFFICIAL_YUNO_NEWPIPE,
+                        appContext,
+                    )
                     Log.i("YunoTime", "details +${android.os.SystemClock.elapsedRealtime() - openedAt}ms")
                     details = d
                     captions.useTracks(d.captions)
@@ -632,6 +729,9 @@ class PlayerState(private val scope: CoroutineScope) {
                     QueueManager.updateCurrentMetadata(d.item)
                     // Refresh the history row with title/thumb/duration from details.
                     WatchHistory.record(d.item)
+                    if (playbackMode == PlaybackMode.MUSIC_AUDIO_ONLY) {
+                        com.yuno.music.MusicHistoryStore.updateMetadata(d.item)
+                    }
                     if (!d.live) {
                         if (d.related.isNotEmpty()) {
                             if (unfilteredRelatedVideos.isEmpty()) unfilteredRelatedVideos = d.related
@@ -817,8 +917,78 @@ class PlayerState(private val scope: CoroutineScope) {
     }
 
     /** The chapter playing at [ms], or null when the video has none. */
+    fun resolvedChapters(): List<InnerTube.ChapterInfo> = when {
+        chapterInfos.isNotEmpty() -> chapterInfos
+        else -> details?.chapters.orEmpty().map { InnerTube.ChapterInfo(it.startMs, it.title, null) }
+    }
+
     fun chapterAt(ms: Long): String? =
-        details?.chapters?.lastOrNull { it.startMs <= ms }?.title?.takeIf { it.isNotBlank() }
+        resolvedChapters().lastOrNull { it.startMs <= ms }?.title?.takeIf { it.isNotBlank() }
+
+    /** Dislike count from RYD adjusted for the user's own toggle since opening. */
+    val displayDislikes: Long?
+        get() {
+            if (!ShowDislikeCounts.on) return null
+            val base = baseDislikes ?: return null
+            val now = accountState?.like ?: return base
+            val delta = when {
+                now == LikeStatus.Dislike && originalLike != LikeStatus.Dislike -> 1L
+                now != LikeStatus.Dislike && originalLike == LikeStatus.Dislike -> -1L
+                else -> 0L
+            }
+            return (base + delta).coerceAtLeast(0L)
+        }
+
+    fun toggleLoopVideo(): Boolean {
+        val next = if (repeatMode == QueueManager.RepeatMode.ONE) {
+            QueueManager.RepeatMode.OFF
+        } else {
+            QueueManager.RepeatMode.ONE
+        }
+        QueueManager.setRepeatMode(next)
+        val enabled = next == QueueManager.RepeatMode.ONE
+        actionMessage = if (enabled) "Loop video is on" else "Loop video is off"
+        return enabled
+    }
+
+    fun setLoopPointA() {
+        val pos = (controller?.currentPosition ?: positionMs).coerceAtLeast(0L)
+        abLoopStartMs = pos
+        val end = abLoopEndMs
+        if (end != null && end <= pos + 300L) {
+            abLoopEndMs = null
+        }
+        actionMessage = "Loop A set at ${formatDuration(pos)}"
+    }
+
+    fun setLoopPointB() {
+        val pos = (controller?.currentPosition ?: positionMs).coerceAtLeast(0L)
+        val start = abLoopStartMs ?: 0L
+        if (pos <= start + 300L) {
+            actionMessage = "Point B must be after A (${formatDuration(start)})"
+            return
+        }
+        if (abLoopStartMs == null) abLoopStartMs = 0L
+        abLoopEndMs = pos
+        actionMessage = "A–B Loop active (${formatDuration(start)}–${formatDuration(pos)})"
+    }
+
+    fun clearAbLoop() {
+        abLoopStartMs = null
+        abLoopEndMs = null
+    }
+
+    internal fun tickAbLoop() {
+        val start = abLoopStartMs ?: return
+        val end = abLoopEndMs ?: return
+        if (end <= start + 300L) return
+        val player = controller ?: return
+        val pos = player.currentPosition
+        if (pos >= end) {
+            player.seekTo(start)
+            positionMs = start
+        }
+    }
 
     /** Jumps directly to any item index in [queueItems]. */
     fun playQueueAt(index: Int) {
@@ -924,8 +1094,27 @@ class PlayerState(private val scope: CoroutineScope) {
         }
 
     fun setLike(target: LikeStatus) {
+        val cur = current ?: return
+        if (playbackMode == PlaybackMode.MUSIC_AUDIO_ONLY && target == LikeStatus.Like) {
+            val musicTrack = com.yuno.music.MusicTrack(
+                videoId = cur.id,
+                title = cur.title,
+                artist = cur.channel.ifBlank { "YouTube Music" },
+                thumbnailUrl = cur.thumbnail,
+                durationSec = cur.durationSec,
+            )
+            if (!Account.signedIn) {
+                val nowLiked = !com.yuno.music.MusicHistoryStore.isLocalLiked(cur.id)
+                com.yuno.music.MusicHistoryStore.setLocalLiked(musicTrack, nowLiked)
+                actionMessage = if (nowLiked) "Saved to Liked Songs" else "Removed from Liked Songs"
+                return
+            } else {
+                val willLike = (accountState?.like ?: LikeStatus.None) != LikeStatus.Like
+                com.yuno.music.MusicHistoryStore.setLocalLiked(musicTrack, willLike)
+            }
+        }
         if (!Account.signedIn) { actionMessage = "Sign in to like videos."; return }
-        val id = current?.id ?: return
+        val id = cur.id
         val before = accountState ?: return
         val next = if (before.like == target) LikeStatus.None else target
         accountState = before.copy(like = next)
@@ -1080,8 +1269,16 @@ class PlayerState(private val scope: CoroutineScope) {
         val playWhenReady = player.playWhenReady
         replaceCurrent(player, item, position)
         player.playWhenReady = playWhenReady
-        val info = StreamCache.get(item.id) ?: return
-        details = details?.copy(quality = StreamSelection.pick(info).playedHeight?.let { "${it}p" })
+        val info = StreamCache.get(item.id)
+        if (info != null) {
+            details = details?.copy(quality = StreamSelection.pick(info).playedHeight?.let { "${it}p" })
+        } else {
+            val sabr = com.yuno.engine.SabrCache.get(item.id)
+            if (sabr != null) {
+                val updated = sabr.toVideoDetails(fallback = item)
+                details = details?.copy(quality = updated.quality)
+            }
+        }
     }
 
     val audioTracks: List<AudioTrackOption> get() = details?.audioTracks.orEmpty()
@@ -1095,9 +1292,17 @@ class PlayerState(private val scope: CoroutineScope) {
         val playWhenReady = player.playWhenReady
         replaceCurrent(player, item, position)
         player.playWhenReady = playWhenReady
-        val info = StreamCache.get(item.id) ?: return
-        val picked = StreamSelection.pick(info, trackKey)
-        details = details?.copy(selectedAudioTrackKey = picked.audio?.let { StreamSelection.trackKey(it) })
+        val info = StreamCache.get(item.id)
+        if (info != null) {
+            val picked = StreamSelection.pick(info, trackKey)
+            details = details?.copy(selectedAudioTrackKey = picked.audio?.let { StreamSelection.trackKey(it) })
+        } else {
+            val sabr = com.yuno.engine.SabrCache.get(item.id)
+            if (sabr != null) {
+                val updated = sabr.toVideoDetails(fallback = item, preferredAudioKey = trackKey)
+                details = details?.copy(selectedAudioTrackKey = updated.selectedAudioTrackKey)
+            }
+        }
     }
 
     fun setHighQualityAudio(on: Boolean) {
@@ -1155,7 +1360,12 @@ class PlayerState(private val scope: CoroutineScope) {
     }
 
     /** Fresh links too: the cached ones may be exactly what YouTube refused. */
-    fun retry() = current?.let { item -> StreamCache.invalidate(item.id); current = null; open(item) }
+    fun retry() = current?.let { item ->
+        com.yuno.engine.SabrCache.invalidate(item.id)
+        StreamCache.invalidate(item.id)
+        current = null
+        open(item)
+    }
 
     /** The video in YouTube's own app, from where it stopped. */
     fun openInYouTube(context: android.content.Context) {
@@ -1234,6 +1444,7 @@ class PlayerState(private val scope: CoroutineScope) {
         resumePlayAfterScrub = false
         scrubDragging = false
         scrubPreviewMs = null
+        scrubFilmstripOpen = false
         if (seekMs != null) seekTo(seekMs)
         if (resume) player?.play()
     }
@@ -1383,6 +1594,10 @@ class PlayerState(private val scope: CoroutineScope) {
         sheet = null
         current = null
         details = null
+        heatmapMarkers = emptyList()
+        chapterInfos = emptyList()
+        baseDislikes = null
+        clearAbLoop()
         unfilteredRelatedVideos = emptyList()
         relatedVideos = emptyList()
         relatedChips = emptyList()
@@ -1598,7 +1813,13 @@ class PlayerState(private val scope: CoroutineScope) {
                 if (error != null) { error = null; errorDetail = null }
                 cancelAutoplayCountdown(rememberDismissal = false)
             } else if (playbackState == Player.STATE_ENDED) {
-                maybeStartAutoplayCountdown()
+                if (abLoopActive) {
+                    val start = abLoopStartMs ?: 0L
+                    controller?.seekTo(start)
+                    controller?.play()
+                } else {
+                    maybeStartAutoplayCountdown()
+                }
             }
         }
 
@@ -1675,7 +1896,7 @@ class PlayerState(private val scope: CoroutineScope) {
 fun rememberPlayerState(): PlayerState {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val state = remember { PlayerState(scope) }
+    val state = remember { PlayerState(scope, context.applicationContext) }
     DisposableEffect(context) {
         val token = SessionToken(context, ComponentName(context, PlaybackService::class.java))
         val future = MediaController.Builder(context, token).buildAsync()
@@ -1699,12 +1920,18 @@ fun rememberPlayerState(): PlayerState {
             delay(250)
         }
     }
+    LaunchedEffect(state.isPlaying, state.abLoopActive) {
+        while (isActive && state.isPlaying && state.abLoopActive) {
+            state.tickAbLoop()
+            delay(80)
+        }
+    }
     return state
 }
 
 enum class PlaybackMode { VIDEO, MUSIC_AUDIO_ONLY }
 
-enum class PlayerSheet { Quality, Speed, Chapters, Comments, LiveChat, Queue, Captions, Transcript, Settings, AudioTrack, SleepTimer, Equalizer }
+enum class PlayerSheet { Quality, Speed, Chapters, Comments, Description, LiveChat, Queue, Captions, Transcript, Settings, AudioTrack, SleepTimer, Equalizer }
 
 val PlayerSheet?.isPanel: Boolean get() = this == PlayerSheet.Comments || this == PlayerSheet.LiveChat || this == PlayerSheet.Transcript
 

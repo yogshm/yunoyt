@@ -509,7 +509,7 @@ fun FullscreenQueueDrawer(player: PlayerState, onDismiss: () -> Unit) {
 }
 
 @Composable
-private fun QueuePanelContent(
+internal fun QueuePanelContent(
     player: PlayerState,
     darkChrome: Boolean,
     onDismiss: () -> Unit,

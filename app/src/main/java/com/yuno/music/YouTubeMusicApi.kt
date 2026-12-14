@@ -219,6 +219,27 @@ data class MusicDetailPage(
 )
 
 @Immutable
+data class MusicAboutArtist(
+    val name: String,
+    val bio: String,
+    val browseId: String? = null,
+    val thumbnailUrl: String? = null,
+)
+
+@Immutable
+data class MusicRelatedData(
+    val songs: List<MusicTrack>,
+    val collections: List<MusicShelfItem>,
+    val aboutArtist: MusicAboutArtist? = null,
+)
+
+@Immutable
+data class MusicLibraryData(
+    val likedSongs: List<MusicTrack>,
+    val collections: List<MusicCollectionItem>,
+)
+
+@Immutable
 data class MusicTimedLyricLine(
     val startMs: Long,
     val endMs: Long,
@@ -658,6 +679,207 @@ object YouTubeMusicApi {
             )
             parseArtistPageResponse(resp, browseId, nameHint, thumbHint)
         }
+
+    /**
+     * Fetches the YouTube Music `Related` tab for [videoId] lazily via `/next` -> `/browse` (`MPTR...`),
+     * returning similar songs, recommended playlists/albums, and an About the Artist bio card.
+     */
+    suspend fun fetchRelatedTab(videoId: String): MusicRelatedData = withContext(Dispatchers.IO) {
+        if (videoId.isBlank()) return@withContext MusicRelatedData(emptyList(), emptyList(), null)
+        val nextResp = runCatching {
+            postMusic(
+                endpoint = "next",
+                body = JSONObject().apply {
+                    put("videoId", videoId)
+                    put("isAudioOnly", true)
+                },
+            )
+        }.getOrNull() ?: return@withContext MusicRelatedData(emptyList(), emptyList(), null)
+
+        val tabs = nextResp.optJSONObject("contents")
+            ?.optJSONObject("singleColumnMusicWatchNextResultsRenderer")
+            ?.optJSONObject("tabbedRenderer")
+            ?.optJSONObject("watchNextTabbedResultsRenderer")
+            ?.optJSONArray("tabs")
+
+        var relatedBrowseId: String? = null
+        var relatedParams: String? = null
+        if (tabs != null) {
+            for (i in 0 until tabs.length()) {
+                val tab = tabs.optJSONObject(i)?.optJSONObject("tabRenderer") ?: continue
+                val title = tab.optString("title")
+                val ep = tab.optJSONObject("endpoint")?.optJSONObject("browseEndpoint") ?: continue
+                val bid = ep.optString("browseId").takeIf { it.isNotBlank() } ?: continue
+                val pageType = ep.optJSONObject("browseEndpointContextSupportedConfigs")
+                    ?.optJSONObject("browseEndpointContextMusicConfig")
+                    ?.optString("pageType").orEmpty()
+                if (pageType == "MUSIC_PAGE_TYPE_TRACK_RELATED" ||
+                    bid.startsWith("MPTR") ||
+                    title.equals("Related", ignoreCase = true)
+                ) {
+                    relatedBrowseId = bid
+                    relatedParams = ep.optString("params").takeIf { it.isNotBlank() }
+                    break
+                }
+            }
+        }
+
+        // Extract primary track artist hint from the watch panel so "About the artist" always links cleanly.
+        val firstPanel = findObjectByKey(nextResp, "playlistPanelVideoRenderer")
+        var fallbackArtistName = ""
+        var fallbackArtistId: String? = null
+        var fallbackArtistThumb: String? = null
+        val panelRuns = firstPanel?.optJSONObject("longBylineText")?.optJSONArray("runs")
+        if (panelRuns != null) {
+            for (i in 0 until panelRuns.length()) {
+                val r = panelRuns.optJSONObject(i) ?: continue
+                val bid = r.optJSONObject("navigationEndpoint")?.optJSONObject("browseEndpoint")?.optString("browseId")
+                if (!bid.isNullOrBlank() && bid.startsWith("UC")) {
+                    fallbackArtistName = r.optString("text").trim()
+                    fallbackArtistId = bid
+                    break
+                }
+            }
+        }
+        if (fallbackArtistThumb == null) {
+            fallbackArtistThumb = firstPanel?.optJSONObject("thumbnail")?.optJSONArray("thumbnails")?.bestThumb()
+        }
+
+        if (relatedBrowseId == null) {
+            return@withContext MusicRelatedData(emptyList(), emptyList(), null)
+        }
+
+        val browseResp = runCatching {
+            postMusic(
+                endpoint = "browse",
+                body = JSONObject().apply {
+                    put("browseId", relatedBrowseId)
+                    if (!relatedParams.isNullOrBlank()) put("params", relatedParams)
+                },
+            )
+        }.getOrNull() ?: return@withContext MusicRelatedData(emptyList(), emptyList(), null)
+
+        val songs = mutableListOf<MusicTrack>()
+        val collections = mutableListOf<MusicShelfItem>()
+        var aboutArtist: MusicAboutArtist? = null
+
+        val sections = browseResp.optJSONObject("contents")
+            ?.optJSONObject("sectionListRenderer")
+            ?.optJSONArray("contents")
+            ?: findObjectByKey(browseResp, "sectionListRenderer")?.optJSONArray("contents")
+
+        if (sections != null) {
+            for (i in 0 until sections.length()) {
+                val sec = sections.optJSONObject(i) ?: continue
+                sec.optJSONObject("musicCarouselShelfRenderer")?.let { carousel ->
+                    parseCarouselShelf(carousel)?.let { shelf ->
+                        if (shelf.tracks.isNotEmpty() && songs.isEmpty()) {
+                            songs += shelf.tracks
+                        } else {
+                            shelf.items.forEach { item ->
+                                if (item.toCollectionItem() != null || item.isArtist) {
+                                    collections += item
+                                } else if (item.toTrack() != null) {
+                                    songs += item.toTrack()!!
+                                }
+                            }
+                        }
+                    }
+                }
+                sec.optJSONObject("musicShelfRenderer")?.let { shelfObj ->
+                    parsePlainShelf(shelfObj)?.tracks?.let { list ->
+                        if (list.isNotEmpty()) songs += list
+                    }
+                }
+                sec.optJSONObject("musicDescriptionShelfRenderer")?.let { desc ->
+                    val bio = desc.optJSONObject("description").runsText().trim()
+                    val header = desc.optJSONObject("header").runsText().trim()
+                    if (bio.isNotBlank()) {
+                        val subName = header
+                            .removePrefix("About ")
+                            .ifBlank { fallbackArtistName.ifBlank { "Artist" } }
+                        aboutArtist = MusicAboutArtist(
+                            name = subName,
+                            bio = bio,
+                            browseId = fallbackArtistId,
+                            thumbnailUrl = squareArtworkUrl(fallbackArtistThumb),
+                        )
+                    }
+                }
+            }
+        }
+
+        MusicRelatedData(
+            songs = songs.distinctBy { it.videoId }.filter { it.videoId != videoId },
+            collections = collections.distinctBy { it.id },
+            aboutArtist = aboutArtist,
+        )
+    }
+
+    /**
+     * Fetches signed-in Music Library data (`Liked songs` + `Playlists` + `Albums`).
+     */
+    suspend fun fetchLibraryData(): MusicLibraryData = withContext(Dispatchers.IO) {
+        if (!Account.signedIn) return@withContext MusicLibraryData(emptyList(), emptyList())
+        var liked = runCatching {
+            val resp = postMusic("browse", JSONObject().put("browseId", "FEmusic_liked_videos"))
+            parseDetailResponse(resp).tracks
+        }.getOrDefault(emptyList())
+        if (liked.isEmpty()) {
+            liked = runCatching {
+                val resp = postMusic("browse", JSONObject().put("browseId", "VLLM"))
+                parseDetailResponse(resp).tracks
+            }.getOrDefault(emptyList())
+        }
+
+        val cols = LinkedHashMap<String, MusicCollectionItem>()
+        for (browseId in listOf("FEmusic_liked_playlists", "FEmusic_liked_albums")) {
+            runCatching {
+                val resp = postMusic("browse", JSONObject().put("browseId", browseId))
+                val parsed = parseHomeResponse(resp)
+                parsed.shelves.forEach { shelf ->
+                    shelf.items.forEach { item ->
+                        item.toCollectionItem()?.let { c -> cols.putIfAbsent(c.id, c) }
+                    }
+                }
+                val rows = mutableListOf<JSONObject>()
+                collectObjectsByKey(resp, "musicTwoRowItemRenderer", rows)
+                rows.forEach { row ->
+                    parseTwoRowItem(row)?.toCollectionItem()?.let { c -> cols.putIfAbsent(c.id, c) }
+                }
+                val listRows = mutableListOf<JSONObject>()
+                collectObjectsByKey(resp, "musicResponsiveListItemRenderer", listRows)
+                listRows.forEach { row ->
+                    parseResponsiveBrowseItem(row)?.toCollectionItem()?.let { c -> cols.putIfAbsent(c.id, c) }
+                }
+            }
+        }
+        MusicLibraryData(likedSongs = liked, collections = cols.values.toList())
+    }
+
+    /**
+     * Lazily fetches `playerConfig.audioConfig.loudnessDb` from `WEB_REMIX /player` for Music Mode
+     * loudness normalization without modifying `YouTube.kt`.
+     */
+    suspend fun ensureTrackLoudnessDb(videoId: String): Float? = withContext(Dispatchers.IO) {
+        if (videoId.isBlank()) return@withContext null
+        MusicLoudnessCache.cachedDb(videoId)?.let { return@withContext it }
+        runCatching {
+            val resp = postMusic("player", JSONObject().put("videoId", videoId), anonymous = false)
+            val audioCfg = resp.optJSONObject("playerConfig")?.optJSONObject("audioConfig")
+                ?: return@runCatching null
+            val rawDb = when {
+                audioCfg.has("loudnessDb") -> audioCfg.optDouble("loudnessDb", Double.NaN)
+                audioCfg.has("perceptualLoudnessDb") -> audioCfg.optDouble("perceptualLoudnessDb", Double.NaN)
+                else -> Double.NaN
+            }
+            if (!rawDb.isNaN()) {
+                val db = rawDb.toFloat()
+                MusicLoudnessCache.putDb(videoId, db)
+                db
+            } else null
+        }.getOrNull()
+    }
 
     /**
      * Fetches YouTube Music Radio queue (`RDAMVM<videoId>`) or playlist mix for instant infinite playback.

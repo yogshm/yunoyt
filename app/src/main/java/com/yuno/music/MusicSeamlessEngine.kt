@@ -6,6 +6,7 @@ import coil.imageLoader
 import coil.request.ImageRequest
 import com.yuno.AutoplayEnabled
 import com.yuno.BotCheck
+import com.yuno.MusicAudioSettings
 import com.yuno.PlayerAudioEngine
 import com.yuno.QueueItem
 import com.yuno.QueueManager
@@ -48,6 +49,17 @@ object MusicSeamlessEngine {
         if (vid == null || !PlayerAudioEngine.isMusicMode) return
 
         lookaheadJob = scope.launch {
+            if (MusicAudioSettings.normalizeVolume) {
+                val hadCached = MusicLoudnessCache.cachedDb(vid) != null
+                if (!hadCached) {
+                    val db = YouTubeMusicApi.ensureTrackLoudnessDb(vid)
+                    if (db != null && activeId == vid && PlayerAudioEngine.isMusicMode) {
+                        withContext(Dispatchers.Main) {
+                            com.yuno.PlayerAudioEngine.onMusicAudioConfigChanged?.invoke()
+                        }
+                    }
+                }
+            }
             delay(LOOKAHEAD_DELAY_MS)
             if (!PlayerAudioEngine.isMusicMode || activeId != vid) return@launch
 

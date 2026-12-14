@@ -264,7 +264,7 @@ internal fun fromSlider(slider: Float): Float {
 }
 
 private const val SwipeRangeShare = 0.45f
-private const val SideShare = 0.36f
+private const val SideShare = 0.22f
 private val EdgeGuard = 28.dp
 private const val ExitDistancePx = 120f
 private const val ExitFlick = 1400f

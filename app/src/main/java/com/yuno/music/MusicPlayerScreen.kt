@@ -1,9 +1,14 @@
 package com.yuno.music
 
+import android.content.Context
 import android.content.Intent
+import android.os.Build
+import android.provider.Settings
 import android.view.HapticFeedbackConstants
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -17,8 +22,11 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -46,6 +54,7 @@ import androidx.compose.material.icons.rounded.Equalizer
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.FormatQuote
+import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.Pause
@@ -65,17 +74,21 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
@@ -92,14 +105,19 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.yuno.Account
 import com.yuno.LikeStatus
 import com.yuno.MusicAudioSettings
 import com.yuno.PlaybackMode
@@ -110,7 +128,13 @@ import com.yuno.SleepTimer
 import com.yuno.YouTube
 import com.yuno.formatDuration
 import com.yuno.rememberArtworkPalette
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.roundToLong
+import kotlin.math.sin
 
 /**
  * BitChord / Apple Music-inspired Now Playing canvas for Yuno Music Mode:
@@ -159,6 +183,46 @@ fun MusicPlayerScreen(
     var likeBurst by remember { mutableStateOf(false) }
     var previewLines by remember(item.id) { mutableStateOf<List<LyricLine>>(emptyList()) }
 
+    val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var isResumed by remember { mutableStateOf(true) }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> isResumed = true
+                Lifecycle.Event.ON_PAUSE -> isResumed = false
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // 14s sinusoidal slow-breathing gradient drift (0 recompositions; paused automatically when paused or screen off).
+    var breathePhase by remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(state.isPlaying, isResumed) {
+        if (!state.isPlaying || !isResumed) return@LaunchedEffect
+        var lastNs = 0L
+        while (isActive) {
+            withFrameNanos { nowNs ->
+                if (lastNs != 0L) {
+                    val dtMs = ((nowNs - lastNs) / 1_000_000f).coerceIn(0f, 64f)
+                    breathePhase = (breathePhase + dtMs / 14_000f) % 1f
+                }
+                lastNs = nowNs
+            }
+        }
+    }
+
+    var drawerTab by remember { mutableStateOf(MusicDrawerTab.UP_NEXT) }
+    val drawerFraction = remember { Animatable(0f) }
+    var containerHeightPx by remember { mutableFloatStateOf(1600f) }
+    val drawerExpanded = drawerFraction.value > 0.02f
+    BackHandler(enabled = drawerFraction.value > 0.1f) {
+        scope.launch { drawerFraction.animateTo(0f, spring(dampingRatio = 0.85f, stiffness = 460f)) }
+    }
+
     LaunchedEffect(item.id) {
         val cached = LyricsRepository.cached(item.id)
         if (cached != null) {
@@ -189,7 +253,8 @@ fun MusicPlayerScreen(
         label = "musicCoverScale",
     )
 
-    val liked = state.accountState?.like == LikeStatus.Like
+    val liked = state.accountState?.like == LikeStatus.Like ||
+        (!Account.signedIn && MusicHistoryStore.isLocalLiked(item.id))
     val durationMs = state.durationMs.coerceAtLeast(1L)
     val liveFraction = (state.positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
     val displayedFraction = if (scrubFraction >= 0f) scrubFraction else liveFraction
@@ -214,13 +279,19 @@ fun MusicPlayerScreen(
         "$codec · $tier"
     }
 
-    // Full-bleed edge-to-edge BitChord/Apple Music ambient mesh backdrop behind status & nav bars
+    // Full-bleed edge-to-edge BitChord/Apple Music breathing ambient mesh backdrop behind status & nav bars
     Box(
         modifier = modifier
             .fillMaxSize()
+            .onSizeChanged { containerHeightPx = it.height.toFloat().coerceAtLeast(1f) }
             .background(Color(0xFF0B0B0E))
             .drawBehind {
                 val wideRadius = maxOf(size.width * 1.48f, size.height * 0.92f)
+                val angle = breathePhase * 2f * PI.toFloat()
+                val driftX1 = cos(angle) * size.width * 0.10f
+                val driftY1 = sin(angle) * size.height * 0.08f
+                val driftX2 = sin(angle * 0.8f + 1.2f) * size.width * 0.11f
+                val driftY2 = cos(angle * 0.8f + 0.7f) * size.height * 0.09f
                 drawRect(
                     brush = Brush.verticalGradient(
                         0f to cDominant,
@@ -231,21 +302,21 @@ fun MusicPlayerScreen(
                 drawRect(
                     brush = Brush.radialGradient(
                         colors = listOf(cVibrant.copy(alpha = 0.42f), Color.Transparent),
-                        center = Offset(size.width * 0.16f, size.height * 0.24f),
+                        center = Offset(size.width * 0.16f + driftX1, size.height * 0.24f + driftY1),
                         radius = wideRadius,
                     ),
                 )
                 drawRect(
                     brush = Brush.radialGradient(
                         colors = listOf(cDarkVibrant.copy(alpha = 0.46f), Color.Transparent),
-                        center = Offset(size.width * 0.88f, size.height * 0.62f),
+                        center = Offset(size.width * 0.88f - driftX2, size.height * 0.62f + driftY2),
                         radius = wideRadius,
                     ),
                 )
                 drawRect(
                     brush = Brush.radialGradient(
-                        colors = listOf(cVibrant.copy(alpha = 0.22f), Color.Transparent),
-                        center = Offset(size.width * 0.50f, size.height * 0.85f),
+                        colors = listOf(cVibrant.copy(alpha = 0.24f), Color.Transparent),
+                        center = Offset(size.width * 0.50f + driftX2 * 0.6f, size.height * 0.85f - driftY1 * 0.6f),
                         radius = wideRadius,
                     ),
                 )
@@ -440,6 +511,9 @@ fun MusicPlayerScreen(
                             isPlaying = state.isPlaying,
                             accentColor = cVibrant,
                             onSeek = { state.seekTo(it) },
+                            artworkUrl = highResCover,
+                            dominantColor = cDominant,
+                            darkVibrantColor = cDarkVibrant,
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxWidth(),
@@ -453,35 +527,117 @@ fun MusicPlayerScreen(
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         Spacer(Modifier.weight(0.55f))
+                        // Interactive Swipe-to-Skip 1200×1200 Square Album Art with adjacent peek
+                        val artDragX = remember(item.id) { Animatable(0f) }
+                        var artWidthPx by remember { mutableFloatStateOf(1f) }
+                        val nextPeekItem = remember(state.queueItems, state.queueIndex, item.id) { QueueManager.peekNext() }
+                        val prevPeekItem = remember(state.queueItems, state.queueIndex, state.hasPrevious, item.id) { QueueManager.peekPrevious() }
+                        val dragPx = artDragX.value
+                        val peekItem = when {
+                            dragPx < -4f -> nextPeekItem
+                            dragPx > 4f -> prevPeekItem
+                            else -> null
+                        }
+                        val peekArtUrl = remember(peekItem?.thumbnailUrl) {
+                            peekItem?.thumbnailUrl?.let { YouTubeMusicApi.upgradeArtworkUrl(it, 1200).ifBlank { it } }
+                        }
+                        val dragFrac = (abs(dragPx) / artWidthPx).coerceIn(0f, 1f)
+
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth(0.88f)
                                 .aspectRatio(1f)
-                                .graphicsLayer {
-                                    scaleX = coverScale
-                                    scaleY = coverScale
-                                }
-                                .shadow(
-                                    elevation = 24.dp,
-                                    shape = RoundedCornerShape(14.dp),
-                                    spotColor = Color.Black.copy(alpha = 0.55f),
-                                    ambientColor = Color.Black.copy(alpha = 0.45f),
-                                )
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(Color(0xFF1A1A1F)),
+                                .onSizeChanged { artWidthPx = it.width.toFloat().coerceAtLeast(1f) }
+                                .draggable(
+                                    state = rememberDraggableState { d ->
+                                        scope.launch { artDragX.snapTo((artDragX.value + d).coerceIn(-artWidthPx * 1.1f, artWidthPx * 1.1f)) }
+                                    },
+                                    orientation = Orientation.Horizontal,
+                                    onDragStopped = { velocity ->
+                                        val threshold = artWidthPx * 0.28f
+                                        val cur = artDragX.value
+                                        when {
+                                            (cur < -threshold || velocity < -950f) && (state.hasNext || nextPeekItem != null) -> {
+                                                view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                                scope.launch {
+                                                    artDragX.animateTo(-artWidthPx * 1.12f, tween(130))
+                                                    state.playNextUp()
+                                                    artDragX.snapTo(0f)
+                                                }
+                                            }
+                                            (cur > threshold || velocity > 950f) && (state.hasPrevious || prevPeekItem != null) -> {
+                                                view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                                scope.launch {
+                                                    artDragX.animateTo(artWidthPx * 1.12f, tween(130))
+                                                    state.playPrevious()
+                                                    artDragX.snapTo(0f)
+                                                }
+                                            }
+                                            else -> {
+                                                scope.launch { artDragX.animateTo(0f, spring(dampingRatio = 0.72f, stiffness = 480f)) }
+                                            }
+                                        }
+                                    },
+                                ),
+                            contentAlignment = Alignment.Center,
                         ) {
-                            AsyncImage(
-                                model = artRequest,
-                                contentDescription = item.title,
-                                contentScale = ContentScale.Crop,
-                                filterQuality = FilterQuality.High,
-                                onError = {
-                                    if (ytimgFallbackStep < 2 && highResCover.contains("i.ytimg.com", ignoreCase = true)) {
-                                        ytimgFallbackStep++
+                            if (peekArtUrl != null && abs(dragPx) > 4f) {
+                                val peekScale = 0.88f + 0.12f * dragFrac
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .graphicsLayer {
+                                            scaleX = peekScale
+                                            scaleY = peekScale
+                                            alpha = (dragFrac * 1.4f).coerceIn(0f, 1f)
+                                        }
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(Color(0xFF1A1A1F)),
+                                ) {
+                                    AsyncImage(
+                                        model = ImageRequest.Builder(context)
+                                            .data(peekArtUrl)
+                                            .size(coil.size.Size.ORIGINAL)
+                                            .build(),
+                                        contentDescription = peekItem?.title,
+                                        contentScale = ContentScale.Crop,
+                                        filterQuality = FilterQuality.High,
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                }
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .graphicsLayer {
+                                        val s = coverScale * (1f - 0.06f * dragFrac)
+                                        scaleX = s
+                                        scaleY = s
+                                        translationX = dragPx
+                                        rotationZ = (dragPx / artWidthPx) * 4.5f
                                     }
-                                },
-                                modifier = Modifier.fillMaxSize(),
-                            )
+                                    .shadow(
+                                        elevation = 24.dp,
+                                        shape = RoundedCornerShape(14.dp),
+                                        spotColor = Color.Black.copy(alpha = 0.55f),
+                                        ambientColor = Color.Black.copy(alpha = 0.45f),
+                                    )
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(Color(0xFF1A1A1F)),
+                            ) {
+                                AsyncImage(
+                                    model = artRequest,
+                                    contentDescription = item.title,
+                                    contentScale = ContentScale.Crop,
+                                    filterQuality = FilterQuality.High,
+                                    onError = {
+                                        if (ytimgFallbackStep < 2 && highResCover.contains("i.ytimg.com", ignoreCase = true)) {
+                                            ytimgFallbackStep++
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            }
                         }
                         Spacer(Modifier.weight(0.65f))
 
@@ -766,12 +922,12 @@ fun MusicPlayerScreen(
 
                 Spacer(Modifier.height(14.dp))
 
-                // Bottom Utility Row: Lyrics | Equalizer | Queue | Share
+                // Bottom Utility Row: Lyrics | Equalizer | Output Switcher | Queue | Share
                 val upcomingCount = (state.queueItems.size - (state.queueIndex + 1)).coerceAtLeast(0)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(bottom = 8.dp),
+                        .padding(bottom = 4.dp),
                     horizontalArrangement = Arrangement.SpaceEvenly,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -783,7 +939,7 @@ fun MusicPlayerScreen(
                                 view.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
                                 showLyrics = !showLyrics
                             }
-                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                            .padding(horizontal = 12.dp, vertical = 7.dp),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.FormatQuote,
@@ -798,7 +954,7 @@ fun MusicPlayerScreen(
                             .clip(CircleShape)
                             .background(if (AudioEffectsManager.enabled) Color.White.copy(alpha = 0.18f) else Color.Transparent)
                             .pressScale(0.86f) { state.sheet = PlayerSheet.Equalizer }
-                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                            .padding(horizontal = 12.dp, vertical = 7.dp),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Equalizer,
@@ -810,10 +966,30 @@ fun MusicPlayerScreen(
 
                     Box(
                         modifier = Modifier
+                            .clip(CircleShape)
+                            .pressScale(0.86f) {
+                                view.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
+                                openAudioOutputSwitcher(context)
+                            }
+                            .padding(horizontal = 12.dp, vertical = 7.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Headphones,
+                            contentDescription = "Audio output",
+                            tint = Color.White.copy(alpha = 0.80f),
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+
+                    Box(
+                        modifier = Modifier
                             .clip(RoundedCornerShape(18.dp))
                             .background(if (upcomingCount > 0) Color.White.copy(alpha = 0.14f) else Color.Transparent)
-                            .pressScale(0.86f) { state.sheet = PlayerSheet.Queue }
-                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                            .pressScale(0.86f) {
+                                drawerTab = MusicDrawerTab.UP_NEXT
+                                scope.launch { drawerFraction.animateTo(1f, spring(dampingRatio = 0.85f, stiffness = 460f)) }
+                            }
+                            .padding(horizontal = 12.dp, vertical = 7.dp),
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(
@@ -851,7 +1027,7 @@ fun MusicPlayerScreen(
                                 }
                                 context.startActivity(Intent.createChooser(send, item.title))
                             }
-                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                            .padding(horizontal = 12.dp, vertical = 7.dp),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Share,
@@ -861,8 +1037,107 @@ fun MusicPlayerScreen(
                         )
                     }
                 }
+
+                // Official YT Music 3-Tab Bottom Drawer Trigger: UP NEXT | LYRICS | RELATED
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .draggable(
+                            state = rememberDraggableState { dy ->
+                                val next = (drawerFraction.value - dy / containerHeightPx).coerceIn(0f, 1f)
+                                scope.launch { drawerFraction.snapTo(next) }
+                            },
+                            orientation = Orientation.Vertical,
+                            onDragStopped = { v ->
+                                val expand = drawerFraction.value > 0.22f || v < -650f
+                                scope.launch {
+                                    drawerFraction.animateTo(
+                                        if (expand) 1f else 0f,
+                                        spring(dampingRatio = 0.85f, stiffness = 460f),
+                                    )
+                                }
+                            },
+                        )
+                        .padding(top = 4.dp, bottom = 4.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(width = 36.dp, height = 3.5.dp)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.34f)),
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Row(Modifier.fillMaxWidth()) {
+                        MusicDrawerTab.entries.forEach { tab ->
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clickable {
+                                        drawerTab = tab
+                                        scope.launch {
+                                            drawerFraction.animateTo(1f, spring(dampingRatio = 0.85f, stiffness = 460f))
+                                        }
+                                    }
+                                    .padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = tab.title,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = 0.7.sp,
+                                    color = Color.White.copy(alpha = 0.78f),
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
+
+        if (drawerExpanded) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        val f = drawerFraction.value.coerceIn(0f, 1f)
+                        translationY = (1f - f) * containerHeightPx
+                        alpha = (f * 1.4f).coerceIn(0f, 1f)
+                    }
+                    .clipToBounds(),
+            ) {
+                MusicPlayerExpandedDrawer(
+                    state = state,
+                    activeTab = drawerTab,
+                    onSelectTab = { drawerTab = it },
+                    onCollapseDrawer = {
+                        scope.launch {
+                            drawerFraction.animateTo(0f, spring(dampingRatio = 0.85f, stiffness = 460f))
+                        }
+                    },
+                    onCollapsePlayerAndNavigate = onCollapse,
+                    artworkUrl = highResCover,
+                    dominantColor = cDominant,
+                    darkVibrantColor = cDarkVibrant,
+                    accentColor = cVibrant,
+                )
+            }
+        }
+    }
+}
+
+private fun openAudioOutputSwitcher(context: Context) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        val outputIntent = Intent("com.android.systemui.action.LAUNCH_MEDIA_OUTPUT_DIALOG")
+            .putExtra("package_name", context.packageName)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (runCatching { context.startActivity(outputIntent) }.isSuccess) return
+    }
+    runCatching {
+        context.startActivity(
+            Intent(Settings.ACTION_BLUETOOTH_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
     }
 }
 

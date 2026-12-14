@@ -535,6 +535,17 @@ fun YunoApp() {
         shorts.mainBusy = { player.isBuffering }
     }
 
+    LaunchedEffect(com.yuno.music.MusicNavBridge.pendingCollection, com.yuno.music.MusicNavBridge.pendingArtist) {
+        if (com.yuno.music.MusicNavBridge.pendingCollection != null ||
+            com.yuno.music.MusicNavBridge.pendingArtist != null
+        ) {
+            dropStack()
+            tab = Tab.Music
+            player.expanded = false
+            showNowPlaying = false
+        }
+    }
+
     LaunchedEffect(player.openRequest, player.expanded, player.current?.id) {
         if (player.current == null) {
             player.expanded = false
@@ -946,8 +957,8 @@ fun YunoApp() {
         when (player.sheet) {
             PlayerSheet.Quality -> QualitySheet(player, onDismiss = { player.sheet = null })
             PlayerSheet.Speed -> SpeedSheet(player, onDismiss = { player.sheet = null })
-            PlayerSheet.Chapters -> ChaptersSheet(player, onDismiss = { player.sheet = null })
-            PlayerSheet.Comments, PlayerSheet.LiveChat, PlayerSheet.Transcript -> Unit // a panel inside the player (PlayerScreen)
+            PlayerSheet.Chapters -> if (!showFullscreen) ChaptersSheet(player, onDismiss = { player.sheet = null })
+            PlayerSheet.Comments, PlayerSheet.Description, PlayerSheet.LiveChat, PlayerSheet.Transcript -> Unit // panels inside PlayerScreen / FullscreenPlayer
             PlayerSheet.Captions -> CaptionsSheet(player, onDismiss = { player.sheet = null }, onTranscript = { player.sheet = PlayerSheet.Transcript })
             PlayerSheet.Queue -> if (!showFullscreen) QueueSheet(player, onDismiss = { player.sheet = null })
             PlayerSheet.Settings -> PlayerSettingsSheet(player, onDismiss = { player.sheet = null })

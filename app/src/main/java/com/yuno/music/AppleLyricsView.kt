@@ -5,9 +5,11 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -29,6 +31,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -57,6 +60,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.font.FontWeight
@@ -87,7 +91,11 @@ fun AppleLyricsView(
     accentColor: Color,
     onSeek: (Long) -> Unit,
     modifier: Modifier = Modifier,
+    artworkUrl: String? = null,
+    dominantColor: Color = Color(0xFF1A1A20),
+    darkVibrantColor: Color = Color(0xFF101015),
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val view = LocalView.current
 
@@ -97,6 +105,8 @@ fun AppleLyricsView(
     var showTranslation by remember(videoId) { mutableStateOf(false) }
     var translating by remember(videoId) { mutableStateOf(false) }
     var searchOpen by remember { mutableStateOf(false) }
+    var selectionRange by remember(videoId) { mutableStateOf<IntRange?>(null) }
+    var sharingCard by remember { mutableStateOf(false) }
 
     // Smooth 120Hz frame-interpolated playback clock for buttery karaoke word sweep between 250ms polls.
     var interpolatedPosMs by remember(videoId) { mutableLongStateOf(positionMs) }
@@ -368,17 +378,39 @@ fun AppleLyricsView(
                             )
                             val alignRight = line.alignment == LyricAlignment.END
                             val translated = if (showTranslation) translatedLines?.getOrNull(idx) else null
+                            val sel = selectionRange
+                            val inSelectionMode = sel != null
+                            val isSelected = sel != null && idx in sel
 
                             LyricRowItem(
                                 line = line,
                                 translatedText = translated,
-                                isActive = isActive && isSynced,
+                                isActive = if (inSelectionMode) isSelected else (isActive && isSynced),
+                                selectionMode = inSelectionMode,
+                                selected = isSelected,
+                                accentColor = accentColor,
                                 currentPosMs = interpolatedPosMs,
-                                alpha = lineAlpha,
-                                scale = lineScale,
+                                alpha = if (inSelectionMode) (if (isSelected) 1f else 0.30f) else lineAlpha,
+                                scale = if (inSelectionMode) (if (isSelected) 1.01f else 0.98f) else lineScale,
                                 alignEnd = alignRight,
+                                onLongClick = {
+                                    view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                    selectionRange = idx..idx
+                                },
                                 onClick = {
-                                    if (line.isSynced) {
+                                    val curSel = selectionRange
+                                    if (curSel != null) {
+                                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                        selectionRange = when {
+                                            curSel.first == idx && curSel.last == idx -> null
+                                            idx == curSel.first -> (curSel.first + 1)..curSel.last
+                                            idx == curSel.last -> curSel.first..(curSel.last - 1)
+                                            idx < curSel.first && (curSel.last - idx + 1) <= 4 -> idx..curSel.last
+                                            idx > curSel.last && (idx - curSel.first + 1) <= 4 -> curSel.first..idx
+                                            idx in curSel -> idx..idx
+                                            else -> idx..idx
+                                        }
+                                    } else if (line.isSynced) {
                                         view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                                         onSeek(line.timeMs)
                                         userDragging = false
@@ -399,7 +431,80 @@ fun AppleLyricsView(
                         }
                     }
 
-                    if (isSynced && userDragging && activeIndex >= 0) {
+                    if (selectionRange != null) {
+                        val range = selectionRange!!
+                        val count = (range.last - range.first + 1).coerceIn(1, 4)
+                        Row(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 12.dp)
+                                .clip(RoundedCornerShape(22.dp))
+                                .background(Color(0xEB18181E))
+                                .border(0.8.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(22.dp))
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text(
+                                text = "$count line${if (count == 1) "" else "s"} selected (max 4)",
+                                color = Color.White,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(Color.White.copy(alpha = 0.14f))
+                                    .clickable { selectionRange = null }
+                                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                            ) {
+                                Text("Cancel", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(Color.White)
+                                    .clickable(enabled = !sharingCard) {
+                                        val pickedText = range
+                                            .mapNotNull { i -> lines.getOrNull(i)?.text?.takeIf { it.isNotBlank() } }
+                                            .take(4)
+                                        if (pickedText.isEmpty()) return@clickable
+                                        sharingCard = true
+                                        scope.launch {
+                                            val uri = runCatching {
+                                                LyricCardGenerator.createAndShare(
+                                                    context = context,
+                                                    title = title,
+                                                    artist = artist,
+                                                    artworkUrl = artworkUrl,
+                                                    selectedLines = pickedText,
+                                                    dominantColor = dominantColor,
+                                                    darkVibrantColor = darkVibrantColor,
+                                                    vibrantColor = accentColor,
+                                                )
+                                            }.getOrNull()
+                                            sharingCard = false
+                                            selectionRange = null
+                                            if (uri != null) {
+                                                LyricCardGenerator.launchShareIntent(context, uri, title)
+                                            }
+                                        }
+                                    }
+                                    .padding(horizontal = 14.dp, vertical = 7.dp),
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                    if (sharingCard) {
+                                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = Color.Black)
+                                    } else {
+                                        Icon(Icons.Rounded.Share, null, tint = Color.Black, modifier = Modifier.size(15.dp))
+                                    }
+                                    Text("Share Card", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    } else if (isSynced && userDragging && activeIndex >= 0) {
                         Box(
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
@@ -447,27 +552,32 @@ fun AppleLyricsView(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun LyricRowItem(
     line: LyricLine,
     translatedText: String?,
     isActive: Boolean,
+    selectionMode: Boolean,
+    selected: Boolean,
+    accentColor: Color,
     currentPosMs: Long,
     alpha: Float,
     scale: Float,
     alignEnd: Boolean,
+    onLongClick: () -> Unit,
     onClick: () -> Unit,
 ) {
     val textAlign = if (alignEnd) TextAlign.End else TextAlign.Start
     var layoutResult by remember(line.text) { mutableStateOf<TextLayoutResult?>(null) }
 
-    val activeSweepFraction = remember(line, isActive, currentPosMs) {
-        if (!isActive || !line.isSynced) 0f
+    val activeSweepFraction = remember(line, isActive, currentPosMs, selectionMode) {
+        if (selectionMode || !isActive || !line.isSynced) 0f
         else computeLineSweepFraction(line, currentPosMs)
     }
 
     val color by animateColorAsState(
-        targetValue = if (isActive) Color.White else Color.White.copy(alpha = alpha),
+        targetValue = if (selected || isActive) Color.White else Color.White.copy(alpha = alpha),
         animationSpec = tween(180),
         label = "lyricColor",
     )
@@ -475,9 +585,19 @@ private fun LyricRowItem(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(
+            .then(
+                if (selected) {
+                    Modifier
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(accentColor.copy(alpha = 0.28f))
+                        .border(1.2.dp, Color.White.copy(alpha = 0.65f), RoundedCornerShape(14.dp))
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                } else Modifier,
+            )
+            .combinedClickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
+                onLongClick = onLongClick,
                 onClick = onClick,
             )
             .graphicsLayer {

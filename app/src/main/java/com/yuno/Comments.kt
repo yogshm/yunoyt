@@ -129,6 +129,11 @@ class CommentsState(private val scope: CoroutineScope) {
     val replies = mutableStateMapOf<String, List<Comment>>()
     /** Comments the account has liked: from YouTube, plus taps this session. */
     val liked = mutableStateMapOf<String, Boolean>()
+    /** Comment translations (`commentId -> English text`), busy state, and toggle visibility. */
+    val translated = mutableStateMapOf<String, String>()
+    val translating = mutableStateMapOf<String, Boolean>()
+    val showTranslated = mutableStateMapOf<String, Boolean>()
+    val translateErrors = mutableStateMapOf<String, String>()
 
     /** Optimistic like toggle; reverts with a note if YouTube refuses. */
     fun toggleLike(comment: Comment, onError: (String) -> Unit) {
@@ -150,6 +155,7 @@ class CommentsState(private val scope: CoroutineScope) {
         videoId = id
         comments = emptyList(); total = -1; disabled = false; error = null; next = null
         replies.clear(); repliesLoading.clear(); replyingTo = null; draft = ""; postError = null
+        translated.clear(); translating.clear(); showTranslated.clear(); translateErrors.clear()
         loading = true
     }
 
@@ -166,6 +172,10 @@ class CommentsState(private val scope: CoroutineScope) {
         replies.clear()
         repliesLoading.clear()
         liked.clear()
+        translated.clear()
+        translating.clear()
+        showTranslated.clear()
+        translateErrors.clear()
         loading = true
         job?.cancel()
         val startedAt = android.os.SystemClock.elapsedRealtime()
@@ -226,6 +236,29 @@ class CommentsState(private val scope: CoroutineScope) {
 
     fun hideReplies(comment: Comment) {
         replies.remove(comment.id)
+    }
+
+    fun toggleTranslation(comment: Comment, detectedTag: String) {
+        if (translated.containsKey(comment.id)) {
+            showTranslated[comment.id] = showTranslated[comment.id] != true
+            return
+        }
+        if (translating[comment.id] == true) return
+        translateErrors.remove(comment.id)
+        translating[comment.id] = true
+        val activeVideoId = videoId
+        scope.launch {
+            val res = runCatching { CommentTranslator.translateToEnglish(comment.text, detectedTag) }
+                .getOrElse { Result.failure(it) }
+            if (videoId != activeVideoId) return@launch
+            translating.remove(comment.id)
+            res.onSuccess { out ->
+                translated[comment.id] = out
+                showTranslated[comment.id] = true
+            }.onFailure {
+                translateErrors[comment.id] = "Translation unavailable"
+            }
+        }
     }
 
     // ── Posting (signed in) ──
@@ -370,6 +403,41 @@ fun CommentsPanel(state: CommentsState, partialTop: Dp, onClose: () -> Unit) {
         )
         // Clear of the gesture bar when the keyboard isn't up.
         Spacer(Modifier.fillMaxWidth().background(c.surfaceContainer).windowInsetsBottomHeight(WindowInsets.navigationBars))
+    }
+}
+
+/** Shared comments body used by landscape Fullscreen side panels. */
+@Composable
+internal fun FullscreenCommentsSideBody(state: CommentsState, modifier: Modifier = Modifier) {
+    val c = MaterialTheme.colorScheme
+    val list = rememberLazyListState()
+    val nearEnd by remember {
+        derivedStateOf { (list.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0) >= list.layoutInfo.totalItemsCount - 4 }
+    }
+    LaunchedEffect(nearEnd) { if (nearEnd) state.loadMore() }
+    Column(modifier) {
+        LazyColumn(state = list, modifier = Modifier.fillMaxWidth().weight(1f)) {
+            items(state.comments, key = { it.id }, contentType = { "comment" }) { comment ->
+                CommentRow(comment, state, darkPanel = true)
+            }
+            if (state.loading || state.hasMore) item {
+                if (state.comments.isEmpty()) CommentSkeletons() else CommentSkeleton()
+            }
+            if (!state.loading && state.comments.isEmpty()) item {
+                Text(
+                    stringResource(if (state.disabled) R.string.comments_turned_off else R.string.comments_none),
+                    color = Color.White.copy(alpha = 0.72f),
+                    fontSize = 14.sp,
+                    modifier = Modifier.padding(20.dp),
+                )
+            }
+            item { Spacer(Modifier.height(12.dp)) }
+        }
+        if (Account.signedIn) Composer(state) else Text(
+            stringResource(R.string.comments_sign_in_to_comment),
+            color = c.onSurfaceVariant, fontSize = 13.sp,
+            modifier = Modifier.fillMaxWidth().background(c.surfaceContainer).padding(horizontal = 16.dp, vertical = 12.dp),
+        )
     }
 }
 
@@ -600,8 +668,15 @@ private fun Composer(state: CommentsState) {
 }
 
 @Composable
-private fun CommentRow(comment: Comment, state: CommentsState, isReply: Boolean = false) {
+private fun CommentRow(comment: Comment, state: CommentsState, isReply: Boolean = false, darkPanel: Boolean = false) {
     val c = MaterialTheme.colorScheme
+    val ink = if (darkPanel) Color.White else c.onSurface
+    val subInk = if (darkPanel) Color.White.copy(alpha = 0.68f) else c.onSurfaceVariant
+    val translatedText = state.translated[comment.id]
+    val showingTrans = translatedText != null && state.showTranslated[comment.id] == true
+    val isTranslating = state.translating[comment.id] == true
+    val detectedLang = remember(comment.id, comment.text) { CommentTranslator.detectLanguageTag(comment.text) }
+    val transError = state.translateErrors[comment.id]
     Row(
         Modifier
             .fillMaxWidth()
@@ -624,18 +699,57 @@ private fun CommentRow(comment: Comment, state: CommentsState, isReply: Boolean 
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (comment.pinned) Icon(Icons.Rounded.PushPin, stringResource(R.string.comments_pinned), tint = c.onSurfaceVariant, modifier = Modifier.size(14.dp))
-                Text(comment.displayName(), fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-                displayAge(comment.ago)?.let { Text(it, color = c.onSurfaceVariant, fontSize = 12.sp, maxLines = 1) }
+                if (comment.pinned) Icon(Icons.Rounded.PushPin, stringResource(R.string.comments_pinned), tint = subInk, modifier = Modifier.size(14.dp))
+                Text(comment.displayName(), color = ink, fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                displayAge(comment.ago)?.let { Text(it, color = subInk, fontSize = 12.sp, maxLines = 1) }
             }
             Spacer(Modifier.height(3.dp))
-            Text(comment.text, fontSize = 14.sp, lineHeight = 20.sp)
+            Text(if (showingTrans) translatedText.orEmpty() else comment.text, color = ink, fontSize = 14.sp, lineHeight = 20.sp)
+            if (translatedText != null || isTranslating || detectedLang != null || transError != null) {
+                Row(
+                    modifier = Modifier.padding(top = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    when {
+                        isTranslating -> {
+                            CircularProgressIndicator(color = subInk, strokeWidth = 1.8.dp, modifier = Modifier.size(11.dp))
+                            Text("Translating...", color = subInk, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                        translatedText != null -> {
+                            Text(
+                                text = if (showingTrans) "See original" else "Translate to English",
+                                color = if (darkPanel) Color(0xFF90CAF9) else c.primary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .pressable { state.toggleTranslation(comment, detectedLang ?: "es") }
+                                    .padding(vertical = 2.dp),
+                            )
+                        }
+                        detectedLang != null -> {
+                            Text(
+                                text = "Translate to English",
+                                color = if (darkPanel) Color(0xFF90CAF9) else c.primary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .pressable { state.toggleTranslation(comment, detectedLang) }
+                                    .padding(vertical = 2.dp),
+                            )
+                            if (transError != null) {
+                                Text("· $transError", color = subInk, fontSize = 11.sp)
+                            }
+                        }
+                    }
+                }
+            }
             Spacer(Modifier.height(6.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 // Like (signed in): pops like the video's like, and the count follows.
                 val isLiked = state.liked[comment.id] == true
                 val canLike = Account.signedIn && !comment.id.startsWith("local-")
-                val likeTint = if (isLiked) c.primary else c.onSurfaceVariant
+                val likeTint = if (isLiked) (if (darkPanel) Color.White else c.primary) else subInk
                 Row(
                     Modifier
                         .pressable(enabled = canLike) { state.toggleLike(comment) { state.postError = it } }
@@ -655,13 +769,13 @@ private fun CommentRow(comment: Comment, state: CommentsState, isReply: Boolean 
                 }
                 if (comment.hearted) {
                     Spacer(Modifier.width(12.dp))
-                    Icon(Icons.Rounded.Favorite, stringResource(R.string.comments_hearted), tint = c.primary, modifier = Modifier.size(14.dp))
+                    Icon(Icons.Rounded.Favorite, stringResource(R.string.comments_hearted), tint = if (darkPanel) Color(0xFFFF4E6E) else c.primary, modifier = Modifier.size(14.dp))
                 }
                 if (Account.signedIn && !comment.id.startsWith("local-")) {
                     Spacer(Modifier.width(16.dp))
                     Text(
                         stringResource(R.string.comments_reply),
-                        color = c.onSurfaceVariant, fontSize = 12.sp, fontWeight = FontWeight.ExtraBold,
+                        color = subInk, fontSize = 12.sp, fontWeight = FontWeight.ExtraBold,
                         modifier = Modifier.pressable { state.startReply(comment) }.padding(vertical = 2.dp),
                     )
                 }
@@ -679,19 +793,19 @@ private fun CommentRow(comment: Comment, state: CommentsState, isReply: Boolean 
                     Text(
                         if (open) stringResource(R.string.comments_hide_replies)
                         else plural(R.plurals.comments_replies, comment.replyCount.toLong(), comment.replyCount.toString()),
-                        color = c.primary,
+                        color = if (darkPanel) Color(0xFF90CAF9) else c.primary,
                         fontWeight = FontWeight.ExtraBold,
                         fontSize = 13.sp,
                     )
                     if (busy) {
                         Spacer(Modifier.width(8.dp))
-                        CircularProgressIndicator(color = c.primary, strokeWidth = 2.dp, modifier = Modifier.size(14.dp))
+                        CircularProgressIndicator(color = if (darkPanel) Color.White else c.primary, strokeWidth = 2.dp, modifier = Modifier.size(14.dp))
                     }
                 }
             }
         }
     }
     if (!isReply) {
-        state.replies[comment.id]?.forEach { reply -> CommentRow(reply, state, isReply = true) }
+        state.replies[comment.id]?.forEach { reply -> CommentRow(reply, state, isReply = true, darkPanel = darkPanel) }
     }
 }

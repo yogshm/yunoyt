@@ -19,6 +19,7 @@
 -keep class com.yuno.InnerTube** { *; }
 -keep class com.yuno.PlayerFallback** { *; }
 -keep class com.yuno.music.** { *; }
+-keep class com.yuno.engine.** { *; }
 -dontwarn org.schabi.newpipe.extractor.**
 -dontwarn com.grack.nanojson.**
 -dontwarn org.jsoup.**

@@ -72,17 +72,17 @@ class PlaybackService : MediaSessionService() {
 
     override fun onCreate() {
         super.onCreate()
-        // The video renderer runs on AvSync's clock offset (TextureView lip sync).
-        val sources = YouTubeMediaSourceFactory(this)
-        val hasHwAv1 = runCatching {
-            MediaCodecUtil.getDecoderInfos(MimeTypes.VIDEO_AV1, false, false).any { it.hardwareAccelerated }
-        }.getOrDefault(false)
         val bandwidthMeter = DefaultBandwidthMeter.Builder(this)
             .setInitialBitrateEstimate(C.NETWORK_TYPE_WIFI, 10_000_000L)
             .setInitialBitrateEstimate(C.NETWORK_TYPE_5G_NSA, 10_000_000L)
             .setInitialBitrateEstimate(C.NETWORK_TYPE_5G_SA, 10_000_000L)
             .setInitialBitrateEstimate(C.NETWORK_TYPE_4G, 6_000_000L)
             .build()
+        // The video renderer runs on AvSync's clock offset (TextureView lip sync).
+        val sources = YouTubeMediaSourceFactory(this, bandwidthMeter)
+        val hasHwAv1 = runCatching {
+            MediaCodecUtil.getDecoderInfos(MimeTypes.VIDEO_AV1, false, false).any { it.hardwareAccelerated }
+        }.getOrDefault(false)
         val loadControl = DefaultLoadControl.Builder()
             .setAllocator(DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE))
             .setTargetBufferBytes(64 * 1024 * 1024)
@@ -150,7 +150,7 @@ class PlaybackService : MediaSessionService() {
         val activeDeckProvider: () -> ExoPlayer = { crossfadeController?.activeDeck ?: player }
         val sponsorSkipper = SponsorSkipper(activeDeckProvider)
         val speedKeeper = SpeedKeeper(activeDeckProvider)
-        val streamRecoverer = StreamRecoverer(activeDeckProvider, sources, resolver)
+        val streamRecoverer = StreamRecoverer(this, activeDeckProvider, sources, resolver)
         val localResumeSaver = ResumeSaver(player).also { resumeSaver = it }
         val sessionSaver = SessionSaver()
         val localWatchTime = WatchTimeReporter(activeDeckProvider).also { watchTime = it }
@@ -175,7 +175,7 @@ class PlaybackService : MediaSessionService() {
             sleepTimer = it
             SleepTimer.onChanged = { it.sync() }
         }
-        val preloader = QueuePreloader(activeDeckProvider, resolver).also {
+        val preloader = QueuePreloader(this, activeDeckProvider, resolver).also {
             queuePreloader = it
         }
         lateinit var crossfade: com.yuno.music.MusicCrossfadeController
@@ -340,22 +340,70 @@ class PlaybackService : MediaSessionService() {
             mediaItems.map { item ->
                 // An opened video is already loaded (the player waited for it); this resolves
                 // restored and queued items, which nobody is waiting for yet.
-                val info = BotCheck.withoutWaiting(item.mediaId) { StreamCache.getOrLoad(item.mediaId) }
-                val artworkUri = item.mediaMetadata.artworkUri
-                    ?: info.thumbnails.maxByOrNull { it.width * it.height }?.url?.toUri()
-                item.buildUpon()
-                    .setUri(YouTube.watchUrl(item.mediaId))
-                    .setMediaMetadata(
-                        item.mediaMetadata.buildUpon()
-                            .setTitle(item.mediaMetadata.title ?: info.name)
-                            .setArtist(item.mediaMetadata.artist ?: info.uploaderName)
-                            .setArtworkUri(artworkUri)
-                            // Kept with the saved session, so a restored queue shows lengths.
-                            .setDurationMs(item.mediaMetadata.durationMs ?: info.duration.takeIf { it > 0 }?.times(1000))
-                            .setMediaType(MediaMetadata.MEDIA_TYPE_VIDEO)
-                            .build(),
-                    )
-                    .build()
+                val trySabr = !PlayerAudioEngine.isMusicMode &&
+                    com.yuno.engine.RouteMemory.preferredRoute(this@PlaybackService) == com.yuno.engine.PlaybackRoute.NEWTUBE_SABR &&
+                    !com.yuno.engine.SabrCache.isBypassed(item.mediaId)
+                val sabr = if (trySabr) {
+                    try {
+                        com.yuno.engine.NewTubeSabrResolver.resolve(item.mediaId).also {
+                            if (!it.isLive) {
+                                com.yuno.engine.RouteMemory.recordSuccess(
+                                    com.yuno.engine.PlaybackRoute.NEWTUBE_SABR,
+                                    this@PlaybackService,
+                                )
+                            }
+                        }
+                    } catch (e: com.yuno.engine.NewTubeSabrResolver.SabrResolveException) {
+                        if (!e.isLiveStream) {
+                            com.yuno.engine.RouteMemory.recordSabrFailure(
+                                "${e.code}: ${e.message}",
+                                this@PlaybackService,
+                            )
+                            com.yuno.engine.SabrCache.markBypassed(item.mediaId)
+                        }
+                        null
+                    } catch (e: Exception) {
+                        com.yuno.engine.RouteMemory.recordSabrFailure(
+                            e.message ?: "sabr_error",
+                            this@PlaybackService,
+                        )
+                        com.yuno.engine.SabrCache.markBypassed(item.mediaId)
+                        null
+                    }
+                } else null
+
+                if (sabr != null && !sabr.isLive) {
+                    val artworkUri = item.mediaMetadata.artworkUri ?: sabr.thumbnail.toUri()
+                    item.buildUpon()
+                        .setUri(YouTube.watchUrl(item.mediaId))
+                        .setMediaMetadata(
+                            item.mediaMetadata.buildUpon()
+                                .setTitle(item.mediaMetadata.title ?: sabr.title)
+                                .setArtist(item.mediaMetadata.artist ?: sabr.channel)
+                                .setArtworkUri(artworkUri)
+                                .setDurationMs(item.mediaMetadata.durationMs ?: sabr.durationSec.takeIf { it > 0 }?.times(1000))
+                                .setMediaType(MediaMetadata.MEDIA_TYPE_VIDEO)
+                                .build(),
+                        )
+                        .build()
+                } else {
+                    val info = BotCheck.withoutWaiting(item.mediaId) { StreamCache.getOrLoad(item.mediaId) }
+                    val artworkUri = item.mediaMetadata.artworkUri
+                        ?: info.thumbnails.maxByOrNull { it.width * it.height }?.url?.toUri()
+                    item.buildUpon()
+                        .setUri(YouTube.watchUrl(item.mediaId))
+                        .setMediaMetadata(
+                            item.mediaMetadata.buildUpon()
+                                .setTitle(item.mediaMetadata.title ?: info.name)
+                                .setArtist(item.mediaMetadata.artist ?: info.uploaderName)
+                                .setArtworkUri(artworkUri)
+                                // Kept with the saved session, so a restored queue shows lengths.
+                                .setDurationMs(item.mediaMetadata.durationMs ?: info.duration.takeIf { it > 0 }?.times(1000))
+                                .setMediaType(MediaMetadata.MEDIA_TYPE_VIDEO)
+                                .build(),
+                        )
+                        .build()
+                }
             }.toMutableList()
         }
     }
@@ -381,20 +429,116 @@ object StreamRecovery {
  */
 @OptIn(UnstableApi::class)
 private class StreamRecoverer(
+    private val context: Context,
     private val getPlayer: () -> ExoPlayer,
-    private val sources: MediaSource.Factory,
+    private val sources: YouTubeMediaSourceFactory,
     private val resolver: java.util.concurrent.Executor,
 ) : Player.Listener {
+    private val appContext = context.applicationContext
     private val player: ExoPlayer get() = getPlayer()
     private val main = Handler(Looper.getMainLooper())
     private var lastId: String? = null
     private var lastPositionMs = 0L
     private var lastAttemptMs = 0L
+    private var failoverInFlightId: String? = null
+    private var stallStartedMs = 0L
+    private var stallLastBufferedMs = -1L
+
+    private val stallWatchdog = object : Runnable {
+        override fun run() {
+            val id = player.currentMediaItem?.mediaId?.ifBlank { null }
+            if (id != null &&
+                sources.isSabrActive(id) &&
+                player.playbackState == Player.STATE_BUFFERING &&
+                player.playWhenReady &&
+                !player.isCurrentMediaItemLive &&
+                failoverInFlightId != id
+            ) {
+                val now = android.os.SystemClock.elapsedRealtime()
+                val buffered = player.bufferedPosition
+                if (buffered > stallLastBufferedMs + 128L) {
+                    stallLastBufferedMs = buffered
+                    stallStartedMs = now
+                } else if (stallStartedMs == 0L) {
+                    stallStartedMs = now
+                    stallLastBufferedMs = buffered
+                } else if (now - stallStartedMs >= SABR_STALL_THRESHOLD_MS) {
+                    val item = player.currentMediaItem
+                    if (item != null) {
+                        Log.w("Yuno", "SABR stalled >6s at 0 KB/s for $id; failing over to Official Yuno")
+                        triggerSabrFailover(
+                            id = id,
+                            item = item,
+                            positionMs = player.currentPosition,
+                            reason = "mid_stream_stall_6s",
+                            fromWatchdog = true,
+                        )
+                        return
+                    }
+                }
+                main.postDelayed(this, WATCHDOG_POLL_MS)
+            } else {
+                stallStartedMs = 0L
+                stallLastBufferedMs = -1L
+            }
+        }
+    }
+
+    override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+        stallStartedMs = 0L
+        stallLastBufferedMs = -1L
+        main.removeCallbacks(stallWatchdog)
+    }
+
+    override fun onPlaybackStateChanged(playbackState: Int) {
+        val id = player.currentMediaItem?.mediaId?.ifBlank { null }
+        when (playbackState) {
+            Player.STATE_READY -> {
+                stallStartedMs = 0L
+                stallLastBufferedMs = -1L
+                main.removeCallbacks(stallWatchdog)
+                if (id != null && sources.isSabrActive(id)) {
+                    com.yuno.engine.RouteMemory.recordSuccess(
+                        com.yuno.engine.PlaybackRoute.NEWTUBE_SABR,
+                        appContext,
+                    )
+                }
+            }
+            Player.STATE_BUFFERING -> {
+                if (id != null && sources.isSabrActive(id) && player.playWhenReady && !player.isCurrentMediaItemLive) {
+                    if (stallStartedMs == 0L) {
+                        stallStartedMs = android.os.SystemClock.elapsedRealtime()
+                        stallLastBufferedMs = player.bufferedPosition
+                    }
+                    main.removeCallbacks(stallWatchdog)
+                    main.postDelayed(stallWatchdog, WATCHDOG_POLL_MS)
+                }
+            }
+            else -> {
+                stallStartedMs = 0L
+                stallLastBufferedMs = -1L
+                main.removeCallbacks(stallWatchdog)
+            }
+        }
+    }
 
     override fun onPlayerError(error: PlaybackException) {
-        if (error.errorCode != PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS) return
         val item = player.currentMediaItem ?: return
         val id = item.mediaId
+        val isSabrErr = sources.isSabrActive(id) || hasCause(error, com.yuno.engine.sabr.SabrException::class.java)
+        if (isSabrErr && id.isNotBlank() && !com.yuno.engine.SabrCache.isBypassed(id)) {
+            val detail = error.cause?.message ?: error.errorCodeName
+            Log.w("Yuno", "SABR error for $id ($detail); failing over to Official Yuno")
+            triggerSabrFailover(
+                id = id,
+                item = item,
+                positionMs = player.currentPosition,
+                reason = detail,
+                fromWatchdog = false,
+            )
+            return
+        }
+        if (error.errorCode != PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS) return
         val position = player.currentPosition
         val live = player.isCurrentMediaItemLive
         val now = android.os.SystemClock.elapsedRealtime()
@@ -433,6 +577,58 @@ private class StreamRecoverer(
         }
     }
 
+    private fun triggerSabrFailover(
+        id: String,
+        item: MediaItem,
+        positionMs: Long,
+        reason: String,
+        fromWatchdog: Boolean,
+    ) {
+        if (failoverInFlightId == id) return
+        failoverInFlightId = id
+        stallStartedMs = 0L
+        main.removeCallbacks(stallWatchdog)
+        com.yuno.engine.RouteMemory.recordSabrFailure(reason, appContext)
+        com.yuno.engine.SabrCache.markBypassed(id)
+        StreamRecovery.failed = null
+        StreamRecovery.recovering = id
+        StreamCache.invalidate(id)
+        val resumePos = positionMs.coerceAtLeast(0L)
+        resolver.execute {
+            val result = runCatching { BotCheck.retryingBlocking(id) { StreamCache.getOrLoad(id) } }
+            main.post {
+                failoverInFlightId = null
+                StreamRecovery.recovering = null
+                if (player.currentMediaItem?.mediaId != id) return@post
+                if (!fromWatchdog && player.playerError == null && !sources.isSabrActive(id)) return@post
+                result
+                    .onSuccess {
+                        com.yuno.engine.RouteMemory.recordSuccess(
+                            com.yuno.engine.PlaybackRoute.OFFICIAL_YUNO_NEWPIPE,
+                            appContext,
+                        )
+                        val resumeAt = if (player.isCurrentMediaItemLive) C.TIME_UNSET else resumePos
+                        resume(item, resumeAt)
+                        player.play()
+                    }
+                    .onFailure {
+                        Log.w("Yuno", "SABR failover to Official Yuno failed for $id", it)
+                        StreamRecovery.failed = id to it
+                    }
+            }
+        }
+    }
+
+    private fun hasCause(throwable: Throwable?, target: Class<*>): Boolean {
+        var cur: Throwable? = throwable
+        var depth = 0
+        while (cur != null && depth++ < 8) {
+            if (target.isInstance(cur)) return true
+            cur = cur.cause
+        }
+        return false
+    }
+
     /**
      * A fresh source for the same item: added behind the refused one, which is then dropped
      * so the new one takes its index (no transient jump the UI's queue trimming could see).
@@ -448,6 +644,8 @@ private class StreamRecoverer(
     private companion object {
         const val PROGRESS_MS = 30_000L
         const val LIVE_RETRY_MS = 15_000L
+        const val WATCHDOG_POLL_MS = 1_500L
+        const val SABR_STALL_THRESHOLD_MS = 6_000L
     }
 }
 
@@ -641,7 +839,8 @@ private class SpeedKeeper(private val getPlayer: () -> ExoPlayer) : Player.Liste
         videoId = id
         AudioTrackPreference.reset()
         // Resolved before it was added (onAddMediaItems), so its details are in the cache by now.
-        val music = StreamCache.get(id)?.let(YouTube::isMusic) == true
+        val music = StreamCache.get(id)?.let(YouTube::isMusic)
+            ?: (com.yuno.engine.SabrCache.get(id)?.isMusic == true)
         val speed = PlaybackSpeed.forNewVideo(music)
         player.setPlaybackSpeed(speed)
         if (music) Log.i("Yuno", "speed for $id: ${speed}× (music)")
@@ -714,7 +913,10 @@ private class SponsorSkipper(private val getPlayer: () -> ExoPlayer) : Player.Li
  * whole stream in one go gets throttled to a crawl. The Shorts players (Shorts.kt) use it too.
  */
 @OptIn(UnstableApi::class)
-internal class YouTubeMediaSourceFactory(context: Context) : MediaSource.Factory {
+internal class YouTubeMediaSourceFactory(
+    context: Context,
+    private val bandwidthMeter: androidx.media3.exoplayer.upstream.BandwidthMeter? = null,
+) : MediaSource.Factory {
     private val appContext = context.applicationContext
     // Dedicated HTTP/1.1 client for Media3 playback (isolated from Net.kt) prevents HTTP/2 head-of-line stalling
     // when streaming parallel 1080p/4K video and audio segments on high-speed Wi-Fi/5G.
@@ -723,11 +925,24 @@ internal class YouTubeMediaSourceFactory(context: Context) : MediaSource.Factory
         .connectionPool(okhttp3.ConnectionPool(12, 5, java.util.concurrent.TimeUnit.MINUTES))
         .dispatcher(okhttp3.Dispatcher().apply { maxRequestsPerHost = 12 })
         .build()
+    // Uncached, non-redirecting HTTP/1.1 transport dedicated to stateful SABR POST responses.
+    private val sabrClient = playbackClient.newBuilder()
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .retryOnConnectionFailure(false)
+        .connectTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
+        .readTimeout(12, java.util.concurrent.TimeUnit.SECONDS)
+        .callTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
+        .build()
+    private val activeRoutes = java.util.concurrent.ConcurrentHashMap<String, com.yuno.engine.PlaybackRoute>()
     private val dataSourceFactory: DataSource.Factory = DefaultDataSource.Factory(
         appContext,
         OkHttpDataSource.Factory(playbackClient).setUserAgent(Net.USER_AGENT),
     )
     private val fallback = DefaultMediaSourceFactory(dataSourceFactory)
+
+    fun isSabrActive(videoId: String?): Boolean =
+        videoId != null && activeRoutes[videoId] == com.yuno.engine.PlaybackRoute.NEWTUBE_SABR
 
     override fun setDrmSessionManagerProvider(provider: DrmSessionManagerProvider): MediaSource.Factory =
         apply { fallback.setDrmSessionManagerProvider(provider) }
@@ -738,7 +953,44 @@ internal class YouTubeMediaSourceFactory(context: Context) : MediaSource.Factory
     override fun getSupportedTypes(): IntArray = fallback.supportedTypes
 
     override fun createMediaSource(mediaItem: MediaItem): MediaSource {
-        val info = StreamCache.get(mediaItem.mediaId) ?: return fallback.createMediaSource(mediaItem)
+        val id = mediaItem.mediaId
+        // Strictly scoped to Music Mode (`MUSIC_AUDIO_ONLY`): prefer the dedicated 100 MB audio cache
+        // when StreamCache is ready so Gapless/Crossfade keep working uninterrupted; fallback to SABR if needed.
+        if (PlayerAudioEngine.isMusicMode) {
+            StreamCache.get(id)?.let { musicInfo ->
+                com.yuno.music.MusicAudioCache.createAudioMediaSource(appContext, musicInfo, mediaItem)?.let {
+                    activeRoutes[id] = com.yuno.engine.PlaybackRoute.OFFICIAL_YUNO_NEWPIPE
+                    return it
+                }
+            }
+        }
+        val canUseSabr = bandwidthMeter != null &&
+            com.yuno.engine.PlaybackEnginePreference.useSabr &&
+            !com.yuno.engine.SabrCache.isBypassed(id) &&
+            (!PlayerAudioEngine.isMusicMode || StreamCache.get(id) == null) &&
+            com.yuno.engine.RouteMemory.preferredRoute(appContext) == com.yuno.engine.PlaybackRoute.NEWTUBE_SABR
+        if (canUseSabr) {
+            val sabrResolved = com.yuno.engine.SabrCache.get(id)
+            if (sabrResolved != null && !sabrResolved.isLive) {
+                val sabrInfo = runCatching {
+                    sabrResolved.buildStreamInfo(
+                        qualityHeight = QualityPreference.height,
+                        preferredAudioKey = AudioTrackPreference.selectedTrackKey,
+                        originalAudioLock = OriginalAudioLock.on,
+                        highQualityAudio = HighQualityAudio.on,
+                    )
+                }.getOrNull()
+                if (sabrInfo != null) {
+                    val sabrTransport = OkHttpDataSource.Factory(sabrClient)
+                        .setUserAgent(sabrResolved.mediaUserAgent)
+                    activeRoutes[id] = com.yuno.engine.PlaybackRoute.NEWTUBE_SABR
+                    Log.i("Yuno", "media source $id: NewTube SABR (${sabrInfo.tracks.size} tracks via ${sabrResolved.clientName})")
+                    return com.yuno.engine.sabr.SabrMediaSource(sabrInfo, sabrTransport, bandwidthMeter!!)
+                }
+            }
+        }
+        activeRoutes[id] = com.yuno.engine.PlaybackRoute.OFFICIAL_YUNO_NEWPIPE
+        val info = StreamCache.get(id) ?: return fallback.createMediaSource(mediaItem)
         when (val live = info.liveSource()) {
             is LiveSource.Dash -> return liveDash(live.url, mediaItem)
             is LiveSource.Hls -> return liveHls(live.url, mediaItem)
@@ -977,14 +1229,27 @@ private class SleepTimerController(private val getPlayer: () -> ExoPlayer) : Pla
  */
 @OptIn(UnstableApi::class)
 private class QueuePreloader(
+    context: Context,
     private val getPlayer: () -> ExoPlayer,
     private val io: java.util.concurrent.Executor,
 ) : Player.Listener {
+    private val appContext = context.applicationContext
     private val player: ExoPlayer get() = getPlayer()
     private val main = Handler(Looper.getMainLooper())
     private var lastPrefetchedId: String? = null
     private var lastAutoplayResolvedForId: String? = null
     private var advancingForId: String? = null
+
+    private fun prefetchSingleNext(videoId: String) {
+        if (!PlayerAudioEngine.isMusicMode &&
+            com.yuno.engine.RouteMemory.preferredRoute(appContext) == com.yuno.engine.PlaybackRoute.NEWTUBE_SABR
+        ) {
+            com.yuno.engine.SabrCache.prefetch(videoId)
+        } else {
+            StreamCache.prefetch(videoId)
+            Net.prewarmMediaConnection()
+        }
+    }
 
     private val poll = object : Runnable {
         override fun run() {
@@ -997,8 +1262,7 @@ private class QueuePreloader(
                 if (nextQueuedId != null) {
                     if (nextQueuedId != lastPrefetchedId) {
                         lastPrefetchedId = nextQueuedId
-                        StreamCache.prefetch(nextQueuedId)
-                        Net.prewarmMediaConnection()
+                        prefetchSingleNext(nextQueuedId)
                     }
                 } else if (player.hasNextMediaItem()) {
                     val nextIndex = player.nextMediaItemIndex
@@ -1006,8 +1270,7 @@ private class QueuePreloader(
                         val nextId = player.getMediaItemAt(nextIndex).mediaId
                         if (nextId.isNotBlank() && nextId != lastPrefetchedId) {
                             lastPrefetchedId = nextId
-                            StreamCache.prefetch(nextId)
-                            Net.prewarmMediaConnection()
+                            prefetchSingleNext(nextId)
                         }
                     }
                 } else if (AutoplayEnabled.on && !player.isCurrentMediaItemLive && currentId != null &&
@@ -1019,8 +1282,7 @@ private class QueuePreloader(
                             val next = AutoplayEngine.resolveNextBlocking(currentId)
                             if (next != null) {
                                 lastPrefetchedId = next.id
-                                StreamCache.prefetch(next.id)
-                                Net.prewarmMediaConnection()
+                                prefetchSingleNext(next.id)
                             }
                         }
                     }

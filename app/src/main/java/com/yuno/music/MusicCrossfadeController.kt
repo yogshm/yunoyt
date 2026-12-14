@@ -85,9 +85,11 @@ class MusicCrossfadeController(
             val elapsed = SystemClock.uptimeMillis() - fadeStartMs
             val progress = (elapsed.toFloat() / fadeDurationMs.toFloat()).coerceIn(0f, 1f)
             val angle = progress * (PI.toFloat() / 2f)
+            val outNorm = normalizedGainFor(outgoing)
+            val inNorm = normalizedGainFor(incoming)
             runCatching {
-                outgoing.volume = cos(angle).coerceIn(0f, 1f)
-                incoming.volume = sin(angle).coerceIn(0f, 1f)
+                outgoing.volume = (cos(angle) * outNorm).coerceIn(0f, 1f)
+                incoming.volume = (sin(angle) * inNorm).coerceIn(0f, 1f)
             }
 
             if (progress >= 1f) {
@@ -98,10 +100,19 @@ class MusicCrossfadeController(
         }
     }
 
+    private fun normalizedGainFor(player: ExoPlayer): Float {
+        if (!PlayerAudioEngine.isMusicMode) return 1f
+        return MusicLoudnessCache.gainFor(
+            player.currentMediaItem?.mediaId,
+            MusicAudioSettings.normalizeVolume,
+        )
+    }
+
     fun syncConfig() {
         val music = PlayerAudioEngine.isMusicMode
         runCatching {
             activeDeck.skipSilenceEnabled = if (music) MusicAudioSettings.skipSilence else false
+            if (!fadeActive) activeDeck.volume = normalizedGainFor(activeDeck)
         }
         if (music) {
             if (MusicAudioSettings.crossfadeSeconds == 0) {
@@ -138,7 +149,10 @@ class MusicCrossfadeController(
         if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO || reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK) {
             QueueManager.syncToNextIfMatches(vid)
         }
-        runCatching { activeDeck.skipSilenceEnabled = MusicAudioSettings.skipSilence }
+        runCatching {
+            activeDeck.skipSilenceEnabled = MusicAudioSettings.skipSilence
+            if (!fadeActive) activeDeck.volume = normalizedGainFor(activeDeck)
+        }
         MusicSeamlessEngine.scheduleLookahead(context, vid)
         if (MusicAudioSettings.crossfadeSeconds == 0) {
             syncGaplessTimeline()
@@ -338,7 +352,7 @@ class MusicCrossfadeController(
         }
         outgoingDeck = null
         if (!immediateStop) {
-            runCatching { activeDeck.volume = 1f }
+            runCatching { activeDeck.volume = normalizedGainFor(activeDeck) }
         }
     }
 
@@ -353,7 +367,7 @@ class MusicCrossfadeController(
             }
         }
         outgoingDeck = null
-        runCatching { activeDeck.volume = 1f }
+        runCatching { activeDeck.volume = normalizedGainFor(activeDeck) }
     }
 
     private fun trimGaplessUpcoming(player: ExoPlayer) {

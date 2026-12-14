@@ -222,6 +222,12 @@ fun PlayerScreen(
         }
     }
 
+    val darkTheme = isDarkTheme()
+    val showAmbientGlow = AmbientMode.on && !(darkTheme && ThemeSettings.amoledBlack)
+    val ambientPalette = if (showAmbientGlow) rememberArtworkPalette(item.thumbnail) else null
+    val ambientWash = ambientPalette?.wash ?: Color.Transparent
+    val ambientAccent = ambientPalette?.accent ?: Color.Transparent
+
     val pageColor = c.background
     DisposableEffect(dock) { onDispose { dock.attached = false } }
     Box(Modifier.fillMaxSize()) {
@@ -235,10 +241,40 @@ fun PlayerScreen(
                 .background(pageColor),
         )
         Box(
-            Modifier.fillMaxWidth().height(520.dp)
+            Modifier.fillMaxWidth().height(540.dp)
                 .playerPageFade { dock.pageAlpha(sheetMotion.holding) }
-                .background(Brush.verticalGradient(listOf(c.primaryContainer.copy(alpha = 0.75f), c.background))),
+                .background(
+                    if (showAmbientGlow) {
+                        Brush.verticalGradient(
+                            0f to ambientWash.copy(alpha = 0.28f),
+                            0.42f to ambientAccent.copy(alpha = 0.16f),
+                            0.78f to pageColor.copy(alpha = 0.04f),
+                            1f to pageColor,
+                        )
+                    } else {
+                        Brush.verticalGradient(listOf(c.primaryContainer.copy(alpha = 0.75f), c.background))
+                    },
+                ),
         )
+        if (showAmbientGlow) {
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .height(420.dp)
+                    .playerPageFade { dock.pageAlpha(sheetMotion.holding) }
+                    .drawBehind {
+                        drawRect(
+                            Brush.radialGradient(
+                                0f to ambientAccent.copy(alpha = 0.24f),
+                                0.55f to ambientWash.copy(alpha = 0.14f),
+                                1f to Color.Transparent,
+                                center = Offset(size.width * 0.5f, size.height * 0.28f),
+                                radius = size.width.coerceAtLeast(1f) * 0.95f,
+                            ),
+                        )
+                    },
+            )
+        }
         ActionMessage(
             state,
             Modifier.align(Alignment.BottomCenter).zIndex(1f)
@@ -884,7 +920,7 @@ private fun AccountActions(state: PlayerState) {
         ) { state.setLike(LikeStatus.Like) }
         ActionPill(
             icon = if (like == LikeStatus.Dislike) SfIcons.ThumbDownFill else SfIcons.ThumbDown,
-            label = null,
+            label = state.displayDislikes?.let { formatCount(it) },
             active = like == LikeStatus.Dislike,
             flourish = Flourish.Droop,
             shape = RoundedCornerShape(topStart = 8.dp, bottomStart = 8.dp, topEnd = 22.dp, bottomEnd = 22.dp),

@@ -334,6 +334,7 @@ enum class MusicQualityTier(val label: String, val maxBitrateKbps: Int) {
 object MusicAudioSettings {
     private const val KEY_CROSSFADE = "music_crossfade_sec"
     private const val KEY_SKIP_SILENCE = "music_skip_silence"
+    private const val KEY_NORMALIZE_VOLUME = "music_normalize_volume"
     private const val KEY_WIFI_QUALITY = "music_wifi_quality"
     private const val KEY_MOBILE_QUALITY = "music_mobile_quality"
 
@@ -347,6 +348,9 @@ object MusicAudioSettings {
     private var _skipSilence by mutableStateOf(false)
     val skipSilence: Boolean get() = _skipSilence
 
+    private var _normalizeVolume by mutableStateOf(true)
+    val normalizeVolume: Boolean get() = _normalizeVolume
+
     private var _wifiQuality by mutableStateOf(MusicQualityTier.HIGH)
     val wifiQuality: MusicQualityTier get() = _wifiQuality
 
@@ -358,6 +362,7 @@ object MusicAudioSettings {
         prefs = sp
         _crossfadeSeconds = sp.getInt(KEY_CROSSFADE, 4).coerceIn(0, 12)
         _skipSilence = sp.getBoolean(KEY_SKIP_SILENCE, false)
+        _normalizeVolume = sp.getBoolean(KEY_NORMALIZE_VOLUME, true)
         _wifiQuality = parseTier(sp.getString(KEY_WIFI_QUALITY, null), MusicQualityTier.HIGH)
         _mobileQuality = parseTier(sp.getString(KEY_MOBILE_QUALITY, null), MusicQualityTier.MEDIUM)
     }
@@ -372,6 +377,12 @@ object MusicAudioSettings {
     fun setSkipSilence(enabled: Boolean) {
         _skipSilence = enabled
         prefs?.edit()?.putBoolean(KEY_SKIP_SILENCE, enabled)?.apply()
+        PlayerAudioEngine.onMusicAudioConfigChanged?.invoke()
+    }
+
+    fun setNormalizeVolume(enabled: Boolean) {
+        _normalizeVolume = enabled
+        prefs?.edit()?.putBoolean(KEY_NORMALIZE_VOLUME, enabled)?.apply()
         PlayerAudioEngine.onMusicAudioConfigChanged?.invoke()
     }
 
@@ -420,6 +431,49 @@ object StableVolume {
         on = enabled
         prefs?.edit()?.putBoolean(KEY, enabled)?.apply()
         onChanged?.invoke(enabled)
+    }
+}
+
+/**
+ * Portrait Ambient Mode: samples the current video thumbnail via [ArtworkPalette] for a subtle
+ * radial glow behind the 16:9 player into the title & action bar.
+ */
+object AmbientMode {
+    private const val KEY = "ambient_mode"
+    private var prefs: SharedPreferences? = null
+
+    var on by mutableStateOf(true)
+        private set
+
+    fun init(context: Context) {
+        prefs = context.getSharedPreferences("playback", Context.MODE_PRIVATE)
+        on = prefs?.getBoolean(KEY, true) != false
+    }
+
+    fun set(enabled: Boolean) {
+        on = enabled
+        prefs?.edit()?.putBoolean(KEY, enabled)?.apply()
+    }
+}
+
+/**
+ * Displays community dislike counts fetched silently via [ReturnDislikeApi].
+ */
+object ShowDislikeCounts {
+    private const val KEY = "show_dislike_counts"
+    private var prefs: SharedPreferences? = null
+
+    var on by mutableStateOf(true)
+        private set
+
+    fun init(context: Context) {
+        prefs = context.getSharedPreferences("playback", Context.MODE_PRIVATE)
+        on = prefs?.getBoolean(KEY, true) != false
+    }
+
+    fun set(enabled: Boolean) {
+        on = enabled
+        prefs?.edit()?.putBoolean(KEY, enabled)?.apply()
     }
 }
 

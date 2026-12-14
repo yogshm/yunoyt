@@ -326,6 +326,36 @@ private fun PlaybackBody(player: PlayerState, search: SettingsSearch) {
                 AutoplayEnabled.set(it)
             }
         }
+        val ambientTitle = "Ambient mode"
+        val ambientLine = "Subtle color glow behind the portrait player sampled from the video"
+        row(ambientTitle, ambientLine, "ambient", "glow", "color", "player") {
+            ToggleRow(SfIcons.Palette, ambientTitle, ambientLine, AmbientMode.on) {
+                AmbientMode.set(it)
+            }
+        }
+        val rydTitle = "Show dislike counts"
+        val rydLine = "Display community dislike estimates via Return YouTube Dislike"
+        row(rydTitle, rydLine, "dislike", "votes", "count", "ryd") {
+            ToggleRow(SfIcons.ThumbDown, rydTitle, rydLine, ShowDislikeCounts.on) {
+                ShowDislikeCounts.set(it)
+            }
+        }
+        val engineModes = com.yuno.engine.VideoEngineMode.entries
+        val currentEngine = com.yuno.engine.PlaybackEnginePreference.mode
+        val engineTitle = "Video Playback Engine"
+        val engineLine = "${currentEngine.label} · ${currentEngine.subtitle}"
+        row(engineTitle, engineLine, "sabr", "newtube", "newpipe", "engine", "fallback", "route") {
+            ChoiceRow(
+                icon = Icons.Rounded.Speed,
+                title = engineTitle,
+                subtitle = currentEngine.label,
+                options = engineModes.map { it.label },
+                selectedIndex = engineModes.indexOf(currentEngine).coerceAtLeast(0),
+            ) {
+                com.yuno.engine.PlaybackEnginePreference.set(engineModes[it])
+                com.yuno.engine.SabrCache.invalidateAll()
+            }
+        }
         DefaultLinksRow(player, search)
         MusicAudioSettingsGroup(search)
     }
@@ -386,6 +416,13 @@ private fun MusicAudioSettingsGroup(search: SettingsSearch) {
         row(skipTitle, skipLine, "silence", "trim", "music") {
             ToggleRow(Icons.Rounded.SkipNext, skipTitle, skipLine, MusicAudioSettings.skipSilence) {
                 MusicAudioSettings.setSkipSilence(it)
+            }
+        }
+        val normTitle = "Normalize song volume"
+        val normLine = "Balance loudness across quiet acoustic and loud mastered tracks in Music mode"
+        row(normTitle, normLine, "loudness", "normalize", "volume", "replaygain", "music") {
+            ToggleRow(Icons.Rounded.GraphicEq, normTitle, normLine, MusicAudioSettings.normalizeVolume) {
+                MusicAudioSettings.setNormalizeVolume(it)
             }
         }
         val tiers = MusicQualityTier.entries

@@ -954,6 +954,20 @@ object InnerTube {
         state
     }
 
+    @Immutable
+    data class HeatmapMarker(
+        val startMs: Long,
+        val durationMs: Long,
+        val intensity: Float,
+    )
+
+    @Immutable
+    data class ChapterInfo(
+        val startMs: Long,
+        val title: String,
+        val thumbnailUrl: String? = null,
+    )
+
     data class RelatedChip(
         val label: String,
         val selected: Boolean,
@@ -963,6 +977,8 @@ object InnerTube {
     data class WatchNextData(
         val videos: List<VideoItem>,
         val chips: List<RelatedChip>,
+        val heatmap: List<HeatmapMarker> = emptyList(),
+        val chapters: List<ChapterInfo> = emptyList(),
     )
 
     /**
@@ -1085,7 +1101,96 @@ object InnerTube {
         WatchNextData(
             videos = parseWatchNextRecommendations(next, currentVideoId),
             chips = parseRelatedChips(next),
+            heatmap = parseHeatmapMarkers(next),
+            chapters = parseWatchChapters(next),
         )
+
+    internal fun parseHeatmapMarkers(root: JSONObject): List<HeatmapMarker> {
+        val out = ArrayList<HeatmapMarker>()
+        runCatching {
+            root.forEachObject { obj ->
+                obj.optJSONObject("heatMarkerRenderer")?.let { hm ->
+                    val startMs = hm.optLong("timeRangeStartMillis", -1L)
+                    val durationMs = hm.optLong("markerDurationMillis", 0L)
+                    val score = hm.optDouble("heatMarkerIntensityScoreNormalized", Double.NaN)
+                    if (startMs >= 0L && durationMs > 0L && !score.isNaN()) {
+                        out += HeatmapMarker(
+                            startMs = startMs,
+                            durationMs = durationMs,
+                            intensity = score.toFloat().coerceIn(0f, 1f),
+                        )
+                    }
+                }
+                if (obj.optString("markerType") == "MARKER_TYPE_HEATMAP" || obj.has("heatMarkersDecorations")) {
+                    val arr = obj.optJSONArray("markers")
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val m = arr.optJSONObject(i) ?: continue
+                            val startMs = m.optLong("startMillis", m.optLong("timeRangeStartMillis", -1L))
+                            val durationMs = m.optLong("durationMillis", m.optLong("markerDurationMillis", 0L))
+                            val score = m.optDouble(
+                                "intensityScoreNormalized",
+                                m.optDouble("heatMarkerIntensityScoreNormalized", Double.NaN),
+                            )
+                            if (startMs >= 0L && durationMs > 0L && !score.isNaN()) {
+                                out += HeatmapMarker(
+                                    startMs = startMs,
+                                    durationMs = durationMs,
+                                    intensity = score.toFloat().coerceIn(0f, 1f),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return out
+            .distinctBy { it.startMs }
+            .sortedBy { it.startMs }
+    }
+
+    internal fun parseWatchChapters(root: JSONObject): List<ChapterInfo> {
+        val byStart = LinkedHashMap<Long, ChapterInfo>()
+        runCatching {
+            root.forEachObject { obj ->
+                val ch = obj.optJSONObject("chapterRenderer")
+                if (ch != null) {
+                    val title = ch.text("title")?.trim()?.ifBlank { null }
+                    val startMs = ch.optLong("timeRangeStartMillis", -1L)
+                    val thumb = ch.thumbnails()?.lastOrNull()?.let(::absoluteUrl)
+                    if (title != null && startMs >= 0L) {
+                        val existing = byStart[startMs]
+                        if (existing == null || (existing.thumbnailUrl == null && thumb != null)) {
+                            byStart[startMs] = ChapterInfo(startMs = startMs, title = title, thumbnailUrl = thumb)
+                        }
+                    }
+                }
+                val item = obj.optJSONObject("macroMarkersListItemRenderer")
+                if (item != null) {
+                    val title = item.text("title")?.trim()?.ifBlank { null }
+                    val watchSec = item.optJSONObject("onTap")
+                        ?.optJSONObject("watchEndpoint")
+                        ?.optLong("startTimeSeconds", -1L)
+                        ?: item.optJSONObject("navigationEndpoint")
+                            ?.optJSONObject("watchEndpoint")
+                            ?.optLong("startTimeSeconds", -1L)
+                        ?: -1L
+                    val timeLabel = item.text("timeDescription")?.trim()
+                    val startMs = if (watchSec >= 0L) watchSec * 1000L else parseDuration(timeLabel) * 1000L
+                    val validStart = if (watchSec >= 0L || (timeLabel != null && DURATION.matches(timeLabel))) startMs else -1L
+                    val thumb = item.optJSONObject("thumbnailDetails")?.thumbnails()?.lastOrNull()?.let(::absoluteUrl)
+                        ?: item.thumbnails()?.lastOrNull()?.let(::absoluteUrl)
+                    if (title != null && validStart >= 0L) {
+                        val existing = byStart[validStart]
+                        if (existing == null || (existing.thumbnailUrl == null && thumb != null)) {
+                            byStart[validStart] = ChapterInfo(startMs = validStart, title = title, thumbnailUrl = thumb)
+                        }
+                    }
+                }
+            }
+        }
+        return byStart.values.sortedBy { it.startMs }
+    }
 
     /**
      * Parses `youtubei/v1/next` recommendations:

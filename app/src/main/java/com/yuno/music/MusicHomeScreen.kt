@@ -32,6 +32,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.OndemandVideo
@@ -81,6 +82,7 @@ import kotlinx.coroutines.launch
 private sealed interface MusicNavRoute {
     data class Collection(val item: MusicCollectionItem) : MusicNavRoute
     data class Artist(val item: MusicArtistItem) : MusicNavRoute
+    data object Library : MusicNavRoute
 }
 
 /**
@@ -173,6 +175,16 @@ fun MusicHomeScreen(
     LaunchedEffect(Unit) {
         if (homePage == null) loadHome(null)
     }
+    LaunchedEffect(MusicNavBridge.pendingCollection, MusicNavBridge.pendingArtist) {
+        MusicNavBridge.pendingCollection?.let { item ->
+            MusicNavBridge.pendingCollection = null
+            openCollection(item)
+        }
+        MusicNavBridge.pendingArtist?.let { artist ->
+            MusicNavBridge.pendingArtist = null
+            openArtist(artist)
+        }
+    }
 
     BackHandler(enabled = currentNav != null || searchMode || selectedChip != null) {
         when {
@@ -210,6 +222,16 @@ fun MusicHomeScreen(
                 modifier = modifier,
             )
         }
+        MusicNavRoute.Library -> {
+            MusicLibraryScreen(
+                player = player,
+                bottomPadding = listBottomPad,
+                onBack = { navStack = navStack.dropLast(1) },
+                onOpenCollection = ::openCollection,
+                onMenuTrack = { menuTrack = it },
+                modifier = modifier,
+            )
+        }
         null -> {
             Column(
                 modifier = modifier
@@ -222,6 +244,7 @@ fun MusicHomeScreen(
                     onQueryChange = { searchQuery = it },
                     onSearchSubmit = { runSearch(searchQuery, searchFilter) },
                     onBack = if (searchMode) { { searchMode = false } } else null,
+                    onOpenLibrary = { navStack = navStack + MusicNavRoute.Library },
                     onOpenSearch = { searchMode = true },
                     onAccount = onAccount,
                 )
@@ -301,6 +324,7 @@ private fun MusicTopHeader(
     onQueryChange: (String) -> Unit,
     onSearchSubmit: () -> Unit,
     onBack: (() -> Unit)?,
+    onOpenLibrary: () -> Unit,
     onOpenSearch: () -> Unit,
     onAccount: () -> Unit,
 ) {
@@ -382,6 +406,18 @@ private fun MusicTopHeader(
                 }
             } else {
                 Spacer(Modifier.weight(1f))
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(c.surfaceContainerHigh)
+                    .clickable(onClick = onOpenLibrary)
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Icon(Icons.Rounded.LibraryMusic, "Music Library", tint = c.onSurface, modifier = Modifier.size(16.dp))
+                    Text("Library", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = c.onSurface)
+                }
             }
             IconButton(onClick = onOpenSearch) {
                 Icon(Icons.Rounded.Search, "Search Music", tint = c.onSurface)

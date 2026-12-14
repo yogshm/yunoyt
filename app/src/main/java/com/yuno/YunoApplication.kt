@@ -23,13 +23,18 @@ class YunoApplication : Application(), ImageLoaderFactory {
         YoutubeStreamExtractor.setFetchIosClient(false)
         ThemeSettings.init(this)
         ChannelColorSetting.init(this)
+        com.yuno.engine.PlaybackEnginePreference.init(this)
+        com.yuno.engine.RouteMemory.init(this)
         Onboarding.init(this)
         QualityPreference.init(this)
         PlaybackSpeed.init(this)
         HighQualityAudio.init(this)
         OriginalAudioLock.init(this)
         StableVolume.init(this)
+        AmbientMode.init(this)
+        ShowDislikeCounts.init(this)
         com.yuno.music.AudioEffectsManager.init(this)
+        com.yuno.music.MusicHistoryStore.init(this)
         MusicAudioSettings.init(this)
         AutoCaptionsOnMute.init(this)
         AutoplayEnabled.init(this)
@@ -56,7 +61,10 @@ class YunoApplication : Application(), ImageLoaderFactory {
             object : android.net.ConnectivityManager.NetworkCallback() {
                 private var last: android.net.Network? = null
                 override fun onAvailable(network: android.net.Network) {
-                    if (last != null && last != network) StreamCache.invalidateAll()
+                    if (last != null && last != network) {
+                        StreamCache.invalidateAll()
+                        com.yuno.engine.SabrCache.invalidateAll()
+                    }
                     last = network
                 }
             },

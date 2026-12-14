@@ -25,6 +25,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ChevronLeft
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.ClosedCaption
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ExpandLess
@@ -40,6 +42,8 @@ import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Repeat
+import androidx.compose.material.icons.rounded.RepeatOne
 import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shield
@@ -48,6 +52,7 @@ import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material.icons.rounded.VolumeOff
 import androidx.compose.material.icons.rounded.VolumeUp
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.runtime.mutableFloatStateOf
@@ -220,8 +225,8 @@ fun VideoContent(
             controlsVisible = true
         }
     }
-    LaunchedEffect(fullscreen, state.screenLocked, state.moreVideosOpen, state.sheet) {
-        if (fullscreen && (state.screenLocked || state.moreVideosOpen || state.sheet == PlayerSheet.Queue)) {
+    LaunchedEffect(fullscreen, state.screenLocked, state.moreVideosOpen) {
+        if (fullscreen && (state.screenLocked || state.moreVideosOpen)) {
             controlsVisible = false
             drop = null
             state.endHoldSpeed()
@@ -236,11 +241,12 @@ fun VideoContent(
     )
 
     // Double-tap seek: a double tap on the left/right 40% starts a burst of -/+10 s; each
-    // further tap on that side within SeekBurstWindowMs adds 10 s more (SeekBurstPill).
+    // further tap on that side within SeekBurstWindowMs adds 10 s more (DoubleTapSeekRipple).
     var burstSide by remember { mutableIntStateOf(1) }
     var burstSeconds by remember { mutableIntStateOf(0) }
     var burstTaps by remember { mutableIntStateOf(0) }
     var burstActive by remember { mutableStateOf(false) }
+    var burstTapOrigin by remember { mutableStateOf(Offset.Unspecified) }
     LaunchedEffect(burstTaps) {
         if (burstTaps == 0) return@LaunchedEffect
         delay(SeekBurstWindowMs)
@@ -273,9 +279,12 @@ fun VideoContent(
             jumpTarget = null
         }
     }
+    val currentHaptic by rememberUpdatedState(LocalHapticFeedback.current)
     fun toggleControls() { controlsVisible = !controlsVisible; touched() }
-    fun seekStep(side: Int) {
+    fun seekStep(side: Int, tapOrigin: Offset = Offset.Unspecified) {
         if (state.live && !state.liveDvr) return
+        currentHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        if (tapOrigin.isSpecified) burstTapOrigin = tapOrigin
         val moved = state.seekBy(side * SeekStep.ms)
         burstSeconds += ((abs(moved) + 500) / 1000).toInt()
         burstTaps++
@@ -284,7 +293,6 @@ fun VideoContent(
     val pip = LocalPictureInPicture.current
     val view = LocalView.current
     val currentView by rememberUpdatedState(view)
-    val currentHaptic by rememberUpdatedState(LocalHapticFeedback.current)
     val fullscreenControlsScrub = fullscreen && !portraitEdgeScrub
     val scrubbing = state.scrubDragging
     val scrubPreviewMs = state.scrubPreviewMs
@@ -459,7 +467,7 @@ fun VideoContent(
                 up.consume()
                 val x = up.position.x / size.width
                 val side = if (x < 0.4f) -1 else if (x > 0.6f) 1 else 0
-                if (burstActive && side == burstSide) { seekStep(side); return@awaitEachGesture }
+                if (burstActive && side == burstSide) { seekStep(side, up.position); return@awaitEachGesture }
                 burstActive = false
                 // A lone tap waits out the double-tap timeout before the controls come up, so a second
                 // tap on that side only seeks (Skipii pendingTap).
@@ -470,7 +478,7 @@ fun VideoContent(
                     burstSide = side
                     burstSeconds = 0
                     burstActive = true
-                    seekStep(side)
+                    seekStep(side, up.position)
                 } else {
                     pendingSide = side
                     pendingAt = up.uptimeMillis
@@ -591,7 +599,14 @@ fun VideoContent(
             }
         }
         if (!scrubbing) {
-            SeekBurstPill(burstSide, burstSeconds, burstTaps, burstActive, fullscreen)
+            DoubleTapSeekRipple(
+                side = burstSide,
+                seconds = burstSeconds,
+                taps = burstTaps,
+                active = burstActive,
+                fullscreen = fullscreen,
+                tapOrigin = burstTapOrigin,
+            )
         }
         if (!scrubbing) {
             jumpTarget?.let { target ->
@@ -650,7 +665,21 @@ fun VideoContent(
                 }
             }
         }
-        val chromeAlpha = if (scrubbing || (fullscreen && (state.screenLocked || state.moreVideosOpen || state.sheet == PlayerSheet.Queue))) 0f else visibleAlpha * controlsAlpha()
+        if (!scrubbing && !(fullscreen && state.screenLocked) && state.abLoopStartMs != null) {
+            AbLoopBadgePill(
+                startMs = state.abLoopStartMs!!,
+                endMs = state.abLoopEndMs,
+                onClear = { state.clearAbLoop() },
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(
+                        start = 12.dp,
+                        top = if (fullscreen && controlsVisible) 58.dp else 12.dp,
+                    )
+                    .zIndex(12f),
+            )
+        }
+        val chromeAlpha = if (scrubbing || (fullscreen && (state.screenLocked || state.moreVideosOpen))) 0f else visibleAlpha * controlsAlpha()
         VideoControlsOverlay.dimAlpha = chromeAlpha
         DisposableEffect(Unit) { onDispose { VideoControlsOverlay.dimAlpha = 0f } }
         Box(Modifier.fillMaxSize().graphicsLayer { alpha = chromeAlpha }) {
@@ -693,7 +722,14 @@ fun VideoContent(
                             fontSize = 16.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .pressable(enabled = enabled) {
+                                    touched()
+                                    state.sheet = PlayerSheet.Description
+                                }
+                                .padding(horizontal = 4.dp, vertical = 2.dp),
                         )
                     }
                     Row(
@@ -807,10 +843,21 @@ fun VideoContent(
                                     LiveChip(state.durationMs - state.positionMs <= 20_000) { touched(); state.jumpToLiveEdge() }
                                 }
                             }
-                            state.chapterAt(shownMs)?.let {
+                            state.chapterAt(shownMs)?.let { chapterName ->
                                 Text(
-                                    " · $it", color = Color.White.copy(alpha = 0.72f), fontSize = 12.sp, fontWeight = FontWeight.Bold,
-                                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                    " · $chapterName ›",
+                                    color = Color.White.copy(alpha = 0.86f),
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .pressable(enabled = enabled) {
+                                            touched()
+                                            state.sheet = PlayerSheet.Chapters
+                                        }
+                                        .padding(horizontal = 4.dp, vertical = 2.dp),
                                 )
                             }
                         }
@@ -867,11 +914,12 @@ fun VideoContent(
             }
         }
         // Portrait keeps the thin edge bar when controls are hidden; fullscreen hides the scrubber until controls (or a drag) show.
-        if (state.error == null && !(fullscreen && (state.screenLocked || state.moreVideosOpen || state.sheet == PlayerSheet.Queue)) && (!fullscreenControlsScrub || controlsVisible || scrubbing)) {
+        if (state.error == null && !(fullscreen && (state.screenLocked || state.moreVideosOpen)) && (!fullscreenControlsScrub || controlsVisible || scrubbing)) {
             val scrubActive = controlsVisible && interactive
             val morphFade = controlsAlpha()
             val scrubFade = if (scrubbing) 1f else morphFade
             val segments = if (SponsorBlock.enabled) state.segments.filter { it.action != SponsorBlock.Action.Off } else emptyList()
+            val chapters = state.resolvedChapters()
             val scrubModifier = when {
                 portraitEdgeScrub -> Modifier
                     .align(Alignment.BottomCenter)
@@ -896,6 +944,10 @@ fun VideoContent(
             val lockedLive = state.live && !state.liveDvr
             Scrubber(
                 segments = if (lockedLive) emptyList() else segments,
+                chapters = if (lockedLive) emptyList() else chapters,
+                heatmap = if (lockedLive) emptyList() else state.heatmapMarkers,
+                abLoopStartMs = state.abLoopStartMs,
+                abLoopEndMs = state.abLoopEndMs,
                 positionMs = if (lockedLive) 1L else state.positionMs,
                 bufferedMs = if (lockedLive) 1L else state.bufferedMs,
                 durationMs = if (lockedLive) 1L else state.durationMs,
@@ -913,7 +965,12 @@ fun VideoContent(
                 },
                 knob = if (fullscreenControlsScrub) FullscreenScrubKnob else 7.dp,
                 knobDragging = if (fullscreenControlsScrub) FullscreenScrubKnobDragging else 9.dp,
-                onPreview = { state.scrubPreviewMs = it; touched() },
+                onPreview = { ms, frac, filmstrip ->
+                    state.scrubPreviewMs = ms
+                    state.scrubFraction = frac
+                    state.scrubFilmstripOpen = filmstrip
+                    touched()
+                },
                 onSeek = { state.endScrubDragging(it); touched() },
                 onDraggingChanged = { dragging ->
                     if (dragging) state.beginScrubDragging()
@@ -923,8 +980,13 @@ fun VideoContent(
             )
         }
         if (scrubbing && scrubPreviewMs != null) {
-            Box(
-                Modifier
+            ScrubPreviewOverlay(
+                state = state,
+                previewMs = scrubPreviewMs,
+                fraction = state.scrubFraction,
+                filmstripOpen = state.scrubFilmstripOpen,
+                fullscreen = fullscreen,
+                modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
                     .then(
@@ -932,22 +994,13 @@ fun VideoContent(
                     )
                     .padding(
                         bottom = if (fullscreenControlsScrub) {
-                            FullscreenTimeRowBottomFromEdge
+                            FullscreenTimeRowBottomFromEdge + 6.dp
                         } else {
-                            EdgeScrubTimeRowBottomPad
+                            EdgeScrubTimeRowBottomPad + 4.dp
                         },
                     )
-                    .height(EdgeScrubTimeRowHeight)
                     .zIndex(11f),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    formatDuration(scrubPreviewMs),
-                    color = Color.White,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-            }
+            )
         }
         state.autoplayStatusBanner?.let { banner ->
             AutoplayBannerPill(
@@ -1041,8 +1094,14 @@ fun FullscreenPlayer(state: PlayerState, onExit: () -> Unit) {
             state.moreVideosOpen = false
         }
     }
-    BackHandler(enabled = state.screenLocked || state.moreVideosOpen || state.sheet == PlayerSheet.Queue) {
-        if (state.sheet == PlayerSheet.Queue) {
+    // Up/down on the left = brightness, on the right = volume; the middle swipes down to exit.
+    // When zoomed past fillScale, single-finger drags pan the zoomed video instead.
+    val sidePanelSheet = state.sheet?.takeIf {
+        it == PlayerSheet.Comments || it == PlayerSheet.Chapters ||
+            it == PlayerSheet.Description || it == PlayerSheet.Queue
+    }
+    BackHandler(enabled = state.screenLocked || state.moreVideosOpen || sidePanelSheet != null) {
+        if (sidePanelSheet != null) {
             state.sheet = null
         } else if (state.moreVideosOpen) {
             state.moreVideosOpen = false
@@ -1058,67 +1117,88 @@ fun FullscreenPlayer(state: PlayerState, onExit: () -> Unit) {
             }
         }
     }
-    // Up/down on the left = brightness, on the right = volume; the middle swipes down to exit.
-    // When zoomed past fillScale, single-finger drags pan the zoomed video instead.
     val sliders = rememberFullscreenSliders(
         playerProvider = { state.controller },
         isMuted = { state.muted },
     )
     val zoomState = rememberFullscreenZoomState(state)
-    Box(Modifier.fillMaxSize()) {
-        VideoContent(
-            state = state,
-            fullscreen = true,
-            onCollapse = onExit,
-            onToggleFullscreen = onExit,
-            zoomState = zoomState,
-            brightnessBoost = { sliders.videoBrightnessBoost },
-            onLockedTap = {
-                lockPillVisible = true
-                lockPillTapToken++
-            },
-            onOpenMoreVideos = {
-                if (!state.screenLocked) state.moreVideosOpen = true
-            },
-            modifier = Modifier
-                .fillMaxSize()
-                .fullscreenGestures(
-                    sliders = sliders,
-                    isLocked = { state.screenLocked || state.moreVideosOpen || state.sheet == PlayerSheet.Queue },
-                    isZoomed = { zoomState.isZoomedForPan },
-                    isPinching = { zoomState.pinching },
-                    onPan = { zoomState.panBy(it) },
-                    onSwipeUpBottom = {
-                        if (!state.screenLocked && state.sheet != PlayerSheet.Queue) state.moreVideosOpen = true
+    val screenW = LocalConfiguration.current.screenWidthDp.dp
+    val targetPanelW = maxOf(340.dp, screenW * 0.42f).coerceAtMost(420.dp)
+    val sidePanelOpen = sidePanelSheet != null && !state.screenLocked
+    var lastPanelSheet by remember { mutableStateOf<PlayerSheet?>(null) }
+    if (sidePanelSheet != null) lastPanelSheet = sidePanelSheet
+    val sidePanelW by animateDpAsState(
+        targetValue = if (sidePanelOpen) targetPanelW else 0.dp,
+        animationSpec = if (reduced) tween(0) else tween(220, easing = Motion.Emphasized),
+        label = "sidePanelW",
+    )
+    val sidePanelModalBlock = sidePanelOpen
+    Box(Modifier.fillMaxSize().background(Color.Black)) {
+        Row(Modifier.fillMaxSize()) {
+            Box(Modifier.weight(1f).fillMaxHeight()) {
+                VideoContent(
+                    state = state,
+                    fullscreen = true,
+                    onCollapse = onExit,
+                    onToggleFullscreen = onExit,
+                    zoomState = zoomState,
+                    brightnessBoost = { sliders.videoBrightnessBoost },
+                    onLockedTap = {
+                        lockPillVisible = true
+                        lockPillTapToken++
                     },
-                    onPull = { drag = it },
-                    onSwipeDown = {
-                        if (!state.screenLocked && !state.moreVideosOpen && state.sheet != PlayerSheet.Queue) onExit()
+                    onOpenMoreVideos = {
+                        if (!state.screenLocked) state.moreVideosOpen = true
                     },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .fullscreenGestures(
+                            sliders = sliders,
+                            isLocked = { state.screenLocked || state.moreVideosOpen || sidePanelModalBlock },
+                            isZoomed = { zoomState.isZoomedForPan },
+                            isPinching = { zoomState.pinching },
+                            onPan = { zoomState.panBy(it) },
+                            onSwipeUpBottom = {
+                                if (!state.screenLocked && !sidePanelModalBlock) state.moreVideosOpen = true
+                            },
+                            onPull = { drag = it },
+                            onSwipeDown = {
+                                if (!state.screenLocked && !state.moreVideosOpen && !sidePanelModalBlock) onExit()
+                            },
+                        )
+                        .then(
+                            // A layer around the picture for the whole time it's fullscreen
+                            // stops the video using the screen's own plane, so it stutters.
+                            if (reduced || drag == 0f) Modifier
+                            else Modifier.graphicsLayer { translationY = drag * 0.35f },
+                        ),
                 )
-                .then(
-                    // A layer around the picture for the whole time it's fullscreen
-                    // stops the video using the screen's own plane, so it stutters.
-                    if (reduced || drag == 0f) Modifier
-                    else Modifier.graphicsLayer { translationY = drag * 0.35f },
-                ),
-        )
-        if (!state.screenLocked && !state.moreVideosOpen && state.sheet != PlayerSheet.Queue) {
-            ZoomHudPill(zoomState, reduced, Modifier.align(Alignment.TopCenter))
-            SliderLevel(sliders)
-        }
-        if (state.screenLocked && lockPillVisible) {
-            ScreenLockedPill(
-                onUnlock = {
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    state.screenLocked = false
-                    lockPillVisible = false
-                },
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 26.dp)
-                    .zIndex(20f),
-            )
+                if (!state.screenLocked && !state.moreVideosOpen) {
+                    ZoomHudPill(zoomState, reduced, Modifier.align(Alignment.TopCenter))
+                    SliderLevel(sliders)
+                }
+                if (state.screenLocked && lockPillVisible) {
+                    ScreenLockedPill(
+                        onUnlock = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            state.screenLocked = false
+                            lockPillVisible = false
+                        },
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 26.dp)
+                            .zIndex(20f),
+                    )
+                }
+            }
+            if (sidePanelW > 1.dp && lastPanelSheet != null) {
+                FullscreenRightSidePanel(
+                    state = state,
+                    sheet = lastPanelSheet!!,
+                    onDismiss = { state.sheet = null },
+                    modifier = Modifier.width(sidePanelW).fillMaxHeight(),
+                )
+            }
         }
         if (state.moreVideosOpen && !state.screenLocked) {
             FullscreenMoreVideosOverlay(
@@ -1129,12 +1209,6 @@ fun FullscreenPlayer(state: PlayerState, onExit: () -> Unit) {
                     state.open(picked, expand = false)
                 },
                 onVideoMenu = videoMenu,
-            )
-        }
-        if (state.sheet == PlayerSheet.Queue && !state.screenLocked) {
-            FullscreenQueueDrawer(
-                player = state,
-                onDismiss = { state.sheet = null },
             )
         }
     }
@@ -1478,7 +1552,7 @@ fun SpeedSheet(state: PlayerState, onDismiss: () -> Unit) {
 @Composable
 fun ChaptersSheet(state: PlayerState, onDismiss: () -> Unit) {
     val c = MaterialTheme.colorScheme
-    val chapters = state.details?.chapters.orEmpty()
+    val chapters = state.resolvedChapters()
     if (chapters.isEmpty()) return
     val current = chapters.indexOfLast { it.startMs <= state.positionMs }.coerceAtLeast(0)
     ModalBottomSheet(
@@ -1499,9 +1573,47 @@ fun ChaptersSheet(state: PlayerState, onDismiss: () -> Unit) {
         // Scrolls: a long chapter list must stay reachable in landscape, where the sheet is short.
         LazyColumn(Modifier.height(340.dp)) {
             itemsIndexed(chapters) { index, chapter ->
-                SheetRow(chapter.title, formatDuration(chapter.startMs), index == current) {
-                    state.seekTo(chapter.startMs)
-                    if (!ChaptersStayOpen.on) onDismiss()
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .pressable(pressedScale = 0.98f) {
+                            state.seekTo(chapter.startMs)
+                            if (!ChaptersStayOpen.on) onDismiss()
+                        }
+                        .padding(horizontal = PageGutter, vertical = 4.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(if (index == current) c.primaryContainer else Color.Transparent)
+                        .padding(horizontal = 10.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    if (!chapter.thumbnailUrl.isNullOrBlank()) {
+                        Box(
+                            Modifier
+                                .width(72.dp)
+                                .aspectRatio(16f / 9f)
+                                .clip(RoundedCornerShape(8.dp)),
+                        ) {
+                            Thumbnail(chapter.thumbnailUrl, Modifier.fillMaxSize(), radius = 8)
+                        }
+                    }
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            chapter.title,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 15.sp,
+                            color = if (index == current) c.onPrimaryContainer else c.onSurface,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            formatDuration(chapter.startMs),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (index == current) c.onPrimaryContainer.copy(alpha = 0.78f) else c.onSurfaceVariant,
+                        )
+                    }
+                    if (index == current) Icon(SfIcons.Check, "Selected", tint = c.onPrimaryContainer)
                 }
             }
             item { Spacer(Modifier.height(20.dp)) }
@@ -1555,6 +1667,26 @@ fun PlayerSettingsSheet(state: PlayerState, onDismiss: () -> Unit) {
             }
             SheetRow("Playback speed", PlaybackSpeed.label(state.speed) + "×", selected = false) {
                 state.sheet = PlayerSheet.Speed
+            }
+            SheetRow(
+                "Loop video",
+                if (state.loopVideo) "On · repeating this video" else "Off",
+                selected = state.loopVideo,
+            ) {
+                state.toggleLoopVideo()
+            }
+            AbLoopSettingsRow(state)
+            if (state.resolvedChapters().isNotEmpty()) {
+                SheetRow(
+                    "Chapters",
+                    state.chapterAt(state.positionMs) ?: "${state.resolvedChapters().size} chapters",
+                    selected = false,
+                ) {
+                    state.sheet = PlayerSheet.Chapters
+                }
+            }
+            SheetRow("Ambient mode", if (AmbientMode.on) "On · portrait glow" else "Off", selected = AmbientMode.on) {
+                AmbientMode.set(!AmbientMode.on)
             }
             SheetRow("Stable Volume", if (StableVolume.on) "On · balanced loudness" else "Off", selected = StableVolume.on) {
                 state.setStableVolume(!StableVolume.on)
@@ -2398,84 +2530,204 @@ private fun ControlPill(label: String, enabled: Boolean, onClick: () -> Unit) {
 private const val SeekBurstWindowMs = 600L
 
 /**
- * Double-tap seek feedback: a glass pill at 22% / 78% across the video with the rewind /
- * fast-forward glyph and the burst's running total. Springs in; every tap ([taps] changes)
- * squishes it, dashes the glyph the way it seeks and throws sparks (the like Pop's burst).
- * Reduced motion: fade only.
+ * Official YouTube double-tap seek ripple: translucent radial semi-circle overlay on the tapped side,
+ * three staggered animated chevrons, cumulative jump total, and tap-origin splash feedback.
  */
 @Composable
-private fun SeekBurstPill(side: Int, seconds: Int, taps: Int, active: Boolean, fullscreen: Boolean) {
+private fun DoubleTapSeekRipple(
+    side: Int,
+    seconds: Int,
+    taps: Int,
+    active: Boolean,
+    fullscreen: Boolean,
+    tapOrigin: Offset,
+) {
     val reduced = rememberReducedMotion()
     val alpha by animateFloatAsState(
         targetValue = if (active) 1f else 0f,
-        animationSpec = tween(if (reduced) 0 else if (active) 140 else 200, easing = Motion.Emphasized),
-        label = "seekPillAlpha",
+        animationSpec = tween(if (reduced) 0 else if (active) 120 else 220, easing = Motion.Emphasized),
+        label = "seekRippleAlpha",
     )
-    val scale by animateFloatAsState(
-        targetValue = if (active || reduced) 1f else 0.4f,
-        animationSpec = if (active) spring(dampingRatio = 0.5f, stiffness = 500f) else tween(200, easing = Motion.Emphasized),
-        label = "seekPillScale",
-    )
-    val squishX = remember { Animatable(1f) }
-    val squishY = remember { Animatable(1f) }
-    val dash = remember { Animatable(0f) }
-    val sparks = remember { Animatable(1f) } // 0→1 = sparks flying; 1 = none
+    if (alpha <= 0.01f && !active) return
+
+    val splash = remember { Animatable(0f) }
+    val chevronWave = remember { Animatable(0f) }
     LaunchedEffect(taps) {
         if (taps == 0 || reduced) return@LaunchedEffect
-        launch { squishX.animateTo(1f, keyframes { durationMillis = 440; 1.14f at 120; 0.96f at 270 }) }
-        launch { squishY.animateTo(1f, keyframes { durationMillis = 440; 0.88f at 120; 1.04f at 270 }) }
-        launch { dash.animateTo(0f, keyframes { durationMillis = 380; 1f at 115 }) }
-        launch { sparks.snapTo(0f); sparks.animateTo(1f, tween(520, easing = Motion.Emphasized)) }
+        launch { splash.snapTo(0f); splash.animateTo(1f, tween(450, easing = Motion.Emphasized)) }
+        launch { chevronWave.snapTo(0f); chevronWave.animateTo(1f, tween(520, easing = androidx.compose.animation.core.LinearEasing)) }
     }
-    val sparkColor = MaterialTheme.colorScheme.primary
-    val font = if (fullscreen) 20.sp else 16.sp
-    Row(
+
+    Box(
         Modifier
-            .layout { measurable, constraints ->
-                val pill = measurable.measure(constraints.copy(minWidth = 0, minHeight = 0))
-                layout(constraints.maxWidth, constraints.maxHeight) {
-                    val centerX = constraints.maxWidth * (if (side < 0) 0.22f else 0.78f)
-                    pill.place((centerX - pill.width / 2f).roundToInt(), (constraints.maxHeight - pill.height) / 2)
-                }
-            }
-            .graphicsLayer {
-                this.alpha = alpha
-                scaleX = scale * squishX.value
-                scaleY = scale * squishY.value
-            }
+            .fillMaxSize()
+            .graphicsLayer { this.alpha = alpha }
             .drawBehind {
-                val t = sparks.value
-                if (t >= 1f) return@drawBehind
-                // Eight sparks, from just inside the pill out past its edge, fading.
-                val reach = size.width / 2f + 16.dp.toPx()
-                for (i in 0 until 8) {
-                    val a = (i / 8f + 1f / 16f) * 2f * PI.toFloat()
-                    val from = Offset(cos(a) * size.width * 0.36f, sin(a) * 12.dp.toPx())
-                    val to = Offset(cos(a) * reach, sin(a) * reach * 0.62f)
+                val halfW = size.width * 0.48f
+                val arcCenterX = if (side < 0) -size.height * 0.18f else size.width + size.height * 0.18f
+                val arcRadius = max(halfW + size.height * 0.22f, size.height * 0.72f)
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        0f to Color.White.copy(alpha = 0.22f),
+                        0.72f to Color.White.copy(alpha = 0.14f),
+                        1f to Color.Transparent,
+                        center = Offset(arcCenterX, size.height * 0.5f),
+                        radius = arcRadius,
+                    ),
+                    radius = arcRadius,
+                    center = Offset(arcCenterX, size.height * 0.5f),
+                )
+                val origin = if (tapOrigin.isSpecified) tapOrigin else Offset(
+                    if (side < 0) size.width * 0.24f else size.width * 0.76f,
+                    size.height * 0.5f,
+                )
+                val t = splash.value
+                if (!reduced && t < 1f) {
+                    val rippleR = (28.dp.toPx() + 92.dp.toPx() * t)
                     drawCircle(
-                        (if (i % 2 == 0) sparkColor else Color.White).copy(alpha = 1f - t),
-                        radius = 3.5.dp.toPx() * (1f - 0.65f * t),
-                        center = center + from + (to - from) * t,
+                        color = Color.White.copy(alpha = 0.24f * (1f - t)),
+                        radius = rippleR,
+                        center = origin,
+                    )
+                }
+            },
+    ) {
+        val chevronOrder = if (side < 0) listOf(2, 1, 0) else listOf(0, 1, 2)
+        val wave = if (reduced) 0.5f else chevronWave.value
+        Column(
+            modifier = Modifier
+                .align(if (side < 0) Alignment.CenterStart else Alignment.CenterEnd)
+                .fillMaxWidth(0.42f),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy((-6).dp), verticalAlignment = Alignment.CenterVertically) {
+                chevronOrder.forEach { stepIdx ->
+                    val phase = (wave * 3f - stepIdx).coerceIn(0f, 1.4f)
+                    val cAlpha = if (reduced) 0.85f else (0.28f + 0.72f * sin((phase / 1.4f) * PI).toFloat()).coerceIn(0.28f, 1f)
+                    Icon(
+                        if (side < 0) Icons.Rounded.ChevronLeft else Icons.Rounded.ChevronRight,
+                        contentDescription = null,
+                        tint = Color.White.copy(alpha = cAlpha),
+                        modifier = Modifier.size(if (fullscreen) 28.dp else 24.dp),
                     )
                 }
             }
-            .height(if (fullscreen) 48.dp else 40.dp)
+            Text(
+                text = if (side < 0) "-${seconds}s" else "+${seconds}s",
+                color = Color.White,
+                fontSize = if (fullscreen) 16.sp else 14.sp,
+                fontWeight = FontWeight.Bold,
+            )
+        }
+    }
+}
+
+@Composable
+private fun AbLoopBadgePill(
+    startMs: Long,
+    endMs: Long?,
+    onClear: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val label = if (endMs != null) {
+        "A–B ${formatDuration(startMs)}–${formatDuration(endMs)}"
+    } else {
+        "Loop A: ${formatDuration(startMs)}"
+    }
+    Row(
+        modifier = modifier
+            .height(30.dp)
             .clip(CircleShape)
-            .background(Color.Black.copy(alpha = 0.42f))
-            .padding(start = if (fullscreen) 14.dp else 11.dp, end = if (fullscreen) 18.dp else 15.dp),
+            .background(Color(0xE0141414))
+            .border(0.75.dp, Color(0xFF40C4FF).copy(alpha = 0.65f), CircleShape)
+            .pressable(onClick = onClear)
+            .padding(start = 10.dp, end = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
     ) {
-        Icon(
-            if (side < 0) SfIcons.FastRewind else SfIcons.FastForward,
-            contentDescription = null,
-            tint = Color.White,
-            modifier = Modifier
-                .size(if (fullscreen) 28.dp else 22.dp)
-                .graphicsLayer { translationX = side * 6.dp.toPx() * dash.value },
+        Icon(Icons.Rounded.RepeatOne, contentDescription = null, tint = Color(0xFF40C4FF), modifier = Modifier.size(15.dp))
+        Text(label, color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+        Icon(Icons.Rounded.Close, contentDescription = "Clear A-B loop", tint = Color.White.copy(alpha = 0.78f), modifier = Modifier.size(14.dp))
+    }
+}
+
+@Composable
+private fun AbLoopSettingsRow(state: PlayerState) {
+    val c = MaterialTheme.colorScheme
+    val aMs = state.abLoopStartMs
+    val bMs = state.abLoopEndMs
+    val status = when {
+        aMs != null && bMs != null -> "${formatDuration(aMs)} → ${formatDuration(bMs)}"
+        aMs != null -> "A: ${formatDuration(aMs)} (tap Set B)"
+        else -> "Off · repeat a custom segment"
+    }
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = PageGutter, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Icon(Icons.Rounded.Repeat, contentDescription = null, tint = if (state.abLoopActive) c.primary else c.onSurfaceVariant, modifier = Modifier.size(20.dp))
+            Column(Modifier.weight(1f)) {
+                Text("A–B Loop", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = c.onSurface)
+                Text(status, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = c.onSurfaceVariant)
+            }
+        }
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            AbPillButton(
+                label = if (aMs != null) "A: ${formatDuration(aMs)}" else "Set A",
+                active = aMs != null,
+                modifier = Modifier.weight(1f),
+                onClick = state::setLoopPointA,
+            )
+            AbPillButton(
+                label = if (bMs != null) "B: ${formatDuration(bMs)}" else "Set B",
+                active = bMs != null,
+                modifier = Modifier.weight(1f),
+                onClick = state::setLoopPointB,
+            )
+            if (aMs != null || bMs != null) {
+                AbPillButton(
+                    label = "Clear",
+                    active = false,
+                    modifier = Modifier.weight(0.8f),
+                    onClick = state::clearAbLoop,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AbPillButton(
+    label: String,
+    active: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val c = MaterialTheme.colorScheme
+    Box(
+        modifier = modifier
+            .height(34.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (active) c.primaryContainer else c.surfaceContainerHigh)
+            .pressable(onClick = onClick)
+            .padding(horizontal = 8.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            label,
+            color = if (active) c.onPrimaryContainer else c.onSurface,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
-        Spacer(Modifier.width(8.dp))
-        Text(if (side < 0) "−" else "+", color = Color.White, fontWeight = FontWeight.ExtraBold, fontSize = font)
-        RollingText("$seconds", Color.White, up = true, fontSize = font)
     }
 }
 
@@ -2529,15 +2781,12 @@ fun MorphPlayButton(
     }
 }
 
-private val ScrubberActiveRed = Color(0xFFFF0033)
-
 /** Touch above the bar (on the video) and below it (into the page — the list must not steal this). */
 internal val EdgeScrubTouchPadAbove = 14.dp
 internal val EdgeScrubTouchPadBelow = 36.dp
 internal val EdgeScrubTouchHeight = EdgeScrubTouchPadAbove + EdgeScrubTouchPadBelow
 /** Current / total row above the bar (fullscreen chip sets the row height). */
 private val EdgeScrubTimeRowBottomPad = EdgeScrubTouchPadAbove + 6.dp
-private val EdgeScrubTimeRowHeight = 34.dp
 /** Landscape fullscreen: shared horizontal inset for the time row and scrubber. */
 private val FullscreenControlsHorizontalPad = 20.dp
 
@@ -2565,128 +2814,6 @@ private val FullscreenTimeRowBottomFromEdge: Dp
 /** Knob radii (not diameters). */
 private val FullscreenScrubKnob = 5.dp
 private val FullscreenScrubKnobDragging = 6.dp
-
-/**
- * Scrubber: buffered and played tracks, optional knob. On the video stage the bar is pinned to
- * the bottom edge (full width); [active] turns the played track red and shows the knob. Dragging
- * can follow the finger ([relativeDrag] false) or slide from where you started (true).
- */
-@Composable
-private fun Scrubber(
-    segments: List<SponsorBlock.Segment>,
-    positionMs: Long,
-    bufferedMs: Long,
-    durationMs: Long,
-    enabled: Boolean,
-    onPreview: (Long) -> Unit,
-    onSeek: (Long) -> Unit,
-    onDraggingChanged: (Boolean) -> Unit = {},
-    modifier: Modifier = Modifier,
-    active: Boolean = true,
-    relativeDrag: Boolean = false,
-    edgeToEdge: Boolean = false,
-    edgeTouchPadAbove: Dp = EdgeScrubTouchPadAbove,
-    tapToSeek: Boolean = true,
-    track: Color = Color.White.copy(alpha = 0.3f),
-    buffered: Color = Color.White.copy(alpha = 0.5f),
-    played: Color = Color.White,
-    trackHeight: Dp = 4.dp,
-    touchHeight: Dp = 24.dp,
-    knob: Dp = 7.dp,
-    knobDragging: Dp = 9.dp,
-) {
-    var dragFraction by remember { mutableStateOf<Float?>(null) }
-    val currentPositionMs by rememberUpdatedState(positionMs)
-    val duration = durationMs.coerceAtLeast(1L)
-    val playedFraction = dragFraction ?: (positionMs.toFloat() / duration).coerceIn(0f, 1f)
-    val bufferedFraction = (bufferedMs.toFloat() / duration).coerceIn(0f, 1f)
-    val dragging = dragFraction != null
-    // Controls visible, or a lone drag while they're hidden: red + thumb, no overlay.
-    val chromeActive = active || dragging
-    val playedColor by animateColorAsState(
-        if (chromeActive) ScrubberActiveRed else played,
-        tween(160, easing = Motion.Emphasized),
-        label = "scrubPlayed",
-    )
-    val knobRadius by animateDpAsState(if (dragging) knobDragging else knob, label = "knob")
-    val h = if (edgeToEdge) 2.dp else trackHeight
-    val insetEnds = !edgeToEdge
-    Canvas(
-        modifier = modifier
-            .fillMaxWidth()
-            .height(touchHeight)
-            .pointerInput(enabled, durationMs, relativeDrag, tapToSeek, edgeToEdge, trackHeight) {
-                if (!enabled || durationMs <= 0) return@pointerInput
-                val slop = viewConfiguration.touchSlop * 0.35f
-                val endInset = if (edgeToEdge) 0f else (trackHeight / 2).toPx()
-                awaitEachGesture {
-                    val down = awaitFirstDown()
-                    down.consume()
-                    val width = (size.width - endInset * 2f).coerceAtLeast(1f)
-                    var fraction = (currentPositionMs.toFloat() / duration).coerceIn(0f, 1f)
-                    var dragged = false
-                    var slopAccum = Offset.Zero
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        val change = event.changes.firstOrNull { it.id == down.id } ?: run {
-                            if (dragged) onDraggingChanged(false)
-                            break
-                        }
-                        if (!change.pressed) {
-                            if (dragged) onSeek((fraction * durationMs).toLong())
-                            else if (tapToSeek) {
-                                val x = (change.position.x - endInset).coerceIn(0f, width)
-                                onSeek((x / width * durationMs).toLong())
-                            }
-                            dragFraction = null
-                            if (dragged) onDraggingChanged(false)
-                            break
-                        }
-                        val delta = change.positionChange()
-                        if (!dragged) {
-                            slopAccum += delta
-                            if (slopAccum.getDistance() < slop) continue
-                            dragged = true
-                            onDraggingChanged(true)
-                            fraction = (currentPositionMs.toFloat() / duration).coerceIn(0f, 1f)
-                            dragFraction = fraction
-                            onPreview((fraction * durationMs).toLong())
-                        } else {
-                            fraction = if (relativeDrag) {
-                                (fraction + delta.x / width).coerceIn(0f, 1f)
-                            } else {
-                                ((change.position.x - endInset) / width).coerceIn(0f, 1f)
-                            }
-                            dragFraction = fraction
-                            onPreview((fraction * durationMs).toLong())
-                        }
-                        change.consume()
-                    }
-                }
-            },
-    ) {
-        val trackH = h.toPx()
-        val centerY = if (edgeToEdge) edgeTouchPadAbove.toPx() else size.height / 2f
-        val y = centerY - trackH / 2f
-        val r = CornerRadius(trackH / 2f)
-        val endInset = if (insetEnds) trackH / 2f else 0f
-        val trackW = size.width - endInset * 2f
-        val left = endInset
-        drawRoundRect(track, Offset(left, y), Size(trackW, trackH), r)
-        drawRoundRect(buffered, Offset(left, y), Size(trackW * bufferedFraction, trackH), r)
-        drawRoundRect(playedColor, Offset(left, y), Size(trackW * playedFraction.coerceAtLeast(0f), trackH), r)
-        segments.forEach { seg ->
-            val x0 = left + trackW * (seg.startMs.toFloat() / duration).coerceIn(0f, 1f)
-            val x1 = left + trackW * (seg.endMs.toFloat() / duration).coerceIn(0f, 1f)
-            if (x1 > x0) drawRoundRect(seg.category.color, Offset(x0, y), Size(x1 - x0, trackH), r)
-        }
-        if (chromeActive) {
-            val knobR = knobRadius.toPx()
-            val knobX = (left + trackW * playedFraction).coerceIn(left + knobR, left + trackW - knobR)
-            drawCircle(playedColor, radius = knobR, center = Offset(knobX, centerY))
-        }
-    }
-}
 
 @Composable
 private fun FullscreenBottomBar(
@@ -2722,7 +2849,7 @@ private fun FullscreenBottomBar(
             ) { onTouched(); state.setLike(LikeStatus.Like) }
             FullscreenActionPill(
                 icon = if (like == LikeStatus.Dislike) SfIcons.ThumbDownFill else SfIcons.ThumbDown,
-                label = null,
+                label = state.displayDislikes?.let { formatCount(it) },
                 description = "Dislike",
                 enabled = enabled,
                 active = like == LikeStatus.Dislike,
