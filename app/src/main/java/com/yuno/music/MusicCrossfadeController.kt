@@ -56,6 +56,9 @@ class MusicCrossfadeController(
 
     private var outgoingDeck: ExoPlayer? = null
     private var fadeActive = false
+    @Volatile
+    var isTransitioning = false
+        private set
     private var fadeStartMs = 0L
     private var fadeDurationMs = 4_000L
     private var autoCrossfadeTriggeredForId: String? = null
@@ -73,29 +76,34 @@ class MusicCrossfadeController(
     private val fadeTickRunnable = object : Runnable {
         override fun run() {
             if (!fadeActive) return
-            val outgoing = outgoingDeck ?: run { finishFade(); return }
-            val incoming = activeDeck
+            try {
+                val outgoing = outgoingDeck ?: run { finishFade(); return }
+                val incoming = activeDeck
 
-            if (!incoming.isPlaying && incoming.playbackState != Player.STATE_BUFFERING && incoming.playWhenReady.not()) {
-                // User paused during crossfade: stop outgoing immediately with no echo.
-                finishFade(immediateStop = true)
-                return
-            }
+                if (!incoming.isPlaying && incoming.playbackState != Player.STATE_BUFFERING && !incoming.playWhenReady) {
+                    // User paused during crossfade: stop outgoing immediately with no echo.
+                    finishFade(immediateStop = true)
+                    return
+                }
 
-            val elapsed = SystemClock.uptimeMillis() - fadeStartMs
-            val progress = (elapsed.toFloat() / fadeDurationMs.toFloat()).coerceIn(0f, 1f)
-            val angle = progress * (PI.toFloat() / 2f)
-            val outNorm = normalizedGainFor(outgoing)
-            val inNorm = normalizedGainFor(incoming)
-            runCatching {
-                outgoing.volume = (cos(angle) * outNorm).coerceIn(0f, 1f)
-                incoming.volume = (sin(angle) * inNorm).coerceIn(0f, 1f)
-            }
+                val elapsed = SystemClock.uptimeMillis() - fadeStartMs
+                if (elapsed >= fadeDurationMs) {
+                    finishFade()
+                    return
+                }
+                val progress = (elapsed.toFloat() / fadeDurationMs.toFloat()).coerceIn(0f, 1f)
+                val angle = progress * (PI.toFloat() / 2f)
+                val outNorm = normalizedGainFor(outgoing)
+                val inNorm = normalizedGainFor(incoming)
+                runCatching {
+                    outgoing.volume = (cos(angle) * outNorm).coerceIn(0f, 1f)
+                    incoming.volume = (sin(angle) * inNorm).coerceIn(0f, 1f)
+                }
 
-            if (progress >= 1f) {
-                finishFade()
-            } else {
                 main.postDelayed(this, 8L) // ~120fps equal-power ramp
+            } catch (t: Throwable) {
+                Log.w(TAG, "Crossfade tick failed; recovering cleanly", t)
+                finishFade(immediateStop = true)
             }
         }
     }
@@ -145,8 +153,8 @@ class MusicCrossfadeController(
         lastSyncedGaplessSourceId = null
         if (!PlayerAudioEngine.isMusicMode) return
 
-        // If ExoPlayer transitioned natively via 0s gapless timeline, keep QueueManager in sync.
-        if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO || reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK) {
+        // Only auto-advance QueueManager when ExoPlayer moved natively on 0s gapless timeline.
+        if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
             QueueManager.syncToNextIfMatches(vid)
         }
         runCatching {
@@ -186,6 +194,29 @@ class MusicCrossfadeController(
     }
 
     /**
+     * Crossfades to [targetItem] when it is already cached and `crossfadeSeconds > 0`.
+     * Returns true if crossfade took ownership; false if caller should perform immediate swap.
+     */
+    fun crossfadeToResolved(targetItem: QueueItem): Boolean {
+        if (!PlayerAudioEngine.isMusicMode) return false
+        val cfSec = MusicAudioSettings.crossfadeSeconds
+        if (cfSec <= 0 || !activeDeck.isPlaying) return false
+        if (StreamCache.get(targetItem.videoId) == null) return false
+        return startCrossfadeTo(targetItem, durationMs = minOf(cfSec * 1_000L, 1_800L))
+    }
+
+    /** Immediately stops any active crossfade & standby audio before an explicit jump or uncached load. */
+    fun cancelForImmediateJump() {
+        try {
+            cancelFadeOnly()
+            trimGaplessUpcoming(activeDeck)
+        } finally {
+            fadeActive = false
+            isTransitioning = false
+        }
+    }
+
+    /**
      * Manual Next skip with equal-power crossfade when `crossfadeSeconds > 0` and the next track is resolved.
      * Returns true if crossfade handled the skip; false to let caller perform standard instant skip.
      */
@@ -196,8 +227,7 @@ class MusicCrossfadeController(
         val next = QueueManager.peekNext() ?: return false
         if (StreamCache.get(next.videoId) == null) return false
         val advanced = QueueManager.advanceNext() ?: return false
-        startCrossfadeTo(advanced, durationMs = minOf(cfSec * 1_000L, 1_800L))
-        return true
+        return startCrossfadeTo(advanced, durationMs = minOf(cfSec * 1_000L, 1_800L))
     }
 
     /**
@@ -278,18 +308,27 @@ class MusicCrossfadeController(
         }
     }
 
-    private fun startCrossfadeTo(nextItem: QueueItem, durationMs: Long) {
-        cancelFadeOnly()
-        val outgoing = activeDeck
-        val incoming = obtainStandbyDeck(outgoing)
+    private fun startCrossfadeTo(nextItem: QueueItem, durationMs: Long): Boolean {
+        if (isTransitioning) {
+            cancelFadeOnly()
+        }
+        isTransitioning = true
+        try {
+            cancelFadeOnly()
+            val outgoing = activeDeck
+            val incoming = obtainStandbyDeck(outgoing)
 
-        AutoplayEngine.recordPlayed(outgoing.currentMediaItem?.mediaId)
-        AutoplayEngine.recordPlayed(nextItem.videoId)
+            AutoplayEngine.recordPlayed(outgoing.currentMediaItem?.mediaId)
+            AutoplayEngine.recordPlayed(nextItem.videoId)
 
-        detachPrimaryListeners(outgoing)
-        outgoingDeck = outgoing
+            detachPrimaryListeners(outgoing)
+            outgoingDeck = outgoing
 
-        runCatching {
+            // Swap ownership and attach listeners BEFORE preparing incoming so transitions never miss listeners.
+            activeDeck = incoming
+            attachPrimaryListeners(incoming)
+            onActiveDeckSwapped(incoming)
+
             incoming.volume = 0f
             incoming.skipSilenceEnabled = MusicAudioSettings.skipSilence
             incoming.repeatMode = if (QueueManager.repeatMode.value == QueueManager.RepeatMode.ONE) {
@@ -302,16 +341,19 @@ class MusicCrossfadeController(
             incoming.setMediaItem(musicMediaItemFor(nextItem), 0L)
             incoming.prepare()
             incoming.playWhenReady = true
+
+            fadeDurationMs = durationMs.coerceAtLeast(400L)
+            fadeStartMs = SystemClock.uptimeMillis()
+            fadeActive = true
+            main.post(fadeTickRunnable)
+            return true
+        } catch (t: Throwable) {
+            Log.w(TAG, "startCrossfadeTo failed for ${nextItem.videoId}", t)
+            cancelForImmediateJump()
+            return false
+        } finally {
+            isTransitioning = false
         }
-
-        activeDeck = incoming
-        attachPrimaryListeners(incoming)
-        onActiveDeckSwapped(incoming)
-
-        fadeDurationMs = durationMs.coerceAtLeast(400L)
-        fadeStartMs = SystemClock.uptimeMillis()
-        fadeActive = true
-        main.post(fadeTickRunnable)
     }
 
     private fun obtainStandbyDeck(current: ExoPlayer): ExoPlayer {
@@ -341,33 +383,41 @@ class MusicCrossfadeController(
     }
 
     private fun finishFade(immediateStop: Boolean = false) {
-        fadeActive = false
-        main.removeCallbacks(fadeTickRunnable)
-        outgoingDeck?.let { out ->
-            runCatching {
-                out.volume = 1f
-                out.stop()
-                out.clearMediaItems()
+        try {
+            main.removeCallbacks(fadeTickRunnable)
+            outgoingDeck?.let { out ->
+                runCatching {
+                    out.volume = 1f
+                    out.stop()
+                    out.clearMediaItems()
+                }
             }
-        }
-        outgoingDeck = null
-        if (!immediateStop) {
-            runCatching { activeDeck.volume = normalizedGainFor(activeDeck) }
+            outgoingDeck = null
+            if (!immediateStop) {
+                runCatching { activeDeck.volume = normalizedGainFor(activeDeck) }
+            }
+        } finally {
+            fadeActive = false
+            isTransitioning = false
         }
     }
 
     private fun cancelFadeOnly() {
-        fadeActive = false
-        main.removeCallbacks(fadeTickRunnable)
-        outgoingDeck?.let { out ->
-            runCatching {
-                out.volume = 1f
-                out.stop()
-                out.clearMediaItems()
+        try {
+            main.removeCallbacks(fadeTickRunnable)
+            outgoingDeck?.let { out ->
+                runCatching {
+                    out.volume = 1f
+                    out.stop()
+                    out.clearMediaItems()
+                }
             }
+            outgoingDeck = null
+            runCatching { activeDeck.volume = normalizedGainFor(activeDeck) }
+        } finally {
+            fadeActive = false
+            isTransitioning = false
         }
-        outgoingDeck = null
-        runCatching { activeDeck.volume = normalizedGainFor(activeDeck) }
     }
 
     private fun trimGaplessUpcoming(player: ExoPlayer) {

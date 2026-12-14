@@ -678,9 +678,19 @@ fun YunoApp() {
                             onOpenPlaylist = { navigator.push(AppRoute.Playlist(it)) },
                             onSearch = openSearchPage,
                             onSignIn = { signingIn = true }, onAccount = openSettingsPage,
+                            onOpenHistory = { navigator.push(AppRoute.History) },
+                            onOpenShorts = { v -> openShorts(ShortsList(listOf(v), 0, null)) },
+                            player = player,
                             scrollToTop = scrollToTop[Tab.Library] ?: 0, pullState = libraryPull,
                         )
                     }
+                    AppRoute.History -> HistoryScreen(
+                        historyState = lib.watchHistory,
+                        player = player,
+                        contentPadding = contentPadding,
+                        onBack = goBack,
+                        onOpenShorts = { v -> openShorts(ShortsList(listOf(v), 0, null)) },
+                    )
                     AppRoute.Search -> SearchScreen(
                         search,
                         contentPadding,
@@ -737,7 +747,7 @@ fun YunoApp() {
         val channelLayout = channel != null && channel.current in setOf(
             ChannelTab.Videos, ChannelTab.Live, ChannelTab.Shows, ChannelTab.Podcasts, ChannelTab.Playlists,
         )
-        if (!(route == null && (tab == Tab.Shorts || tab == Tab.Music))) {
+        if (!(route == null && (tab == Tab.Shorts || tab == Tab.Music)) && route !is AppRoute.History) {
             val shareContext = LocalContext.current
             PageTopBar(
                 onBack = if (route != null) goBack else null,
@@ -996,10 +1006,15 @@ fun YunoApp() {
         )
         val outerMenuVideo = optionsFor.takeIf { !showNowPlaying }
         if (outerMenuVideo != null && optionsHeld == null) {
+            val activeRoute = shownRoute()
+            val historyRemove: ((VideoItem) -> Unit)? = if (activeRoute is AppRoute.History || (activeRoute == null && tab == Tab.Library)) {
+                { v -> lib.watchHistory.removeByVideo(v) }
+            } else null
             VideoOptionsSheet(
                 video = outerMenuVideo,
                 player = player,
                 onDismiss = { optionsFor = null },
+                onRemoveFromHistory = historyRemove,
             )
         }
         VideoHeldMenu(

@@ -301,6 +301,8 @@ class PlayerState(
     private var pendingList: List<VideoItem>? = null
     private var pendingIndex = 0
     private var playlistQueueJob: Job? = null
+    private var musicRadioJob: Job? = null
+    private var lastPrevTapElapsedMs = 0L
 
     // ── Queue ──
     // The player's playlist is always [current, ...queue]: opening a video swaps the
@@ -322,19 +324,59 @@ class PlayerState(
     fun open(item: VideoItem, expand: Boolean = true, startMs: Long? = null) =
         openInternal(item, expand = expand, startMs = startMs, preserveQueue = false, musicMode = false)
 
-    /** Opens a track from YouTube Music in Audio-Only mode and optionally seeds RDAMVM Radio into QueueManager. */
+    /** Opens an entry from Watch History and resumes accurately (>95% restarts at 0:00). */
+    fun openWithHistoryResume(
+        item: VideoItem,
+        watchedPercent: Float?,
+        isMusic: Boolean = false,
+    ) {
+        val localPos = ResumeStore.startPosition(item.id)
+        val cloudPos = if (localPos == 0L && watchedPercent != null && watchedPercent in 0.02f..0.95f && item.durationSec > 10L) {
+            (watchedPercent * item.durationSec * 1000L).toLong()
+        } else null
+        if (isMusic) {
+            playMusicTrack(
+                com.yuno.music.MusicTrack(
+                    videoId = item.id,
+                    title = item.title,
+                    artist = item.channel,
+                    artistId = null,
+                    album = null,
+                    albumId = null,
+                    thumbnailUrl = item.thumbnail.orEmpty(),
+                    durationSec = item.durationSec,
+                ),
+                startRadio = true,
+                expand = true,
+            )
+            if (cloudPos != null) pendingStartMs = item.id to cloudPos
+        } else {
+            openInternal(item, expand = true, startMs = cloudPos, preserveQueue = false, musicMode = false)
+        }
+    }
+
+    /** Opens a track from YouTube Music in Audio-Only mode and immediately seeds RDAMVM Radio into QueueManager. */
     fun playMusicTrack(
         track: com.yuno.music.MusicTrack,
         startRadio: Boolean = true,
         expand: Boolean = true,
     ) {
+        musicRadioJob?.cancel()
         val item = track.toVideoItem()
-        openInternal(item, expand = expand, startMs = 0L, preserveQueue = false, musicMode = true)
+        known[track.videoId] = item
+        QueueManager.seedList(listOf(track.toQueueItem()), 0)
+        openInternal(item, expand = expand, startMs = 0L, preserveQueue = true, musicMode = true)
+        rebuildQueue()
         if (startRadio) {
-            scope.launch {
-                val radioTracks = com.yuno.music.YouTubeMusicApi.startRadio(track.videoId)
+            musicRadioJob = scope.launch {
+                val radioTracks = withContext(Dispatchers.IO) {
+                    runCatching { com.yuno.music.YouTubeMusicApi.startRadio(track.videoId) }
+                        .getOrDefault(emptyList())
+                }
                 if (current?.id != track.videoId) return@launch
-                val filtered = radioTracks.filter { it.videoId != track.videoId }
+                val filtered = radioTracks
+                    .filter { it.videoId.isNotBlank() && it.videoId != track.videoId }
+                    .take(20)
                 if (filtered.isNotEmpty()) {
                     QueueManager.appendUpcoming(
                         items = filtered.map { it.toQueueItem() },
@@ -342,6 +384,7 @@ class PlayerState(
                     )
                     filtered.forEach { known[it.videoId] = it.toVideoItem() }
                     rebuildQueue()
+                    appContext?.let { ctx -> com.yuno.music.MusicSeamlessEngine.scheduleLookahead(ctx, track.videoId) }
                 }
             }
         }
@@ -354,6 +397,7 @@ class PlayerState(
         shuffle: Boolean = false,
         expand: Boolean = true,
     ) {
+        musicRadioJob?.cancel()
         val clean = tracks.filter { it.videoId.isNotBlank() }
         if (clean.isEmpty()) return
         val order = if (shuffle) clean.shuffled() else clean
@@ -394,6 +438,7 @@ class PlayerState(
             openedFromMusicTab = false
         }
         applyVideoTrack()
+        current?.let { WatchHistory.record(it, isShort = false, isMusic = target == PlaybackMode.MUSIC_AUDIO_ONLY) }
         if (target == PlaybackMode.VIDEO) {
             VideoSurfaceCoordinator.reassert(controller)
         }
@@ -608,7 +653,7 @@ class PlayerState(
         accountState = null
         inWatchLater = false
         // Local Library history (guest + signed-in backup); YouTube's own history still needs sign-in.
-        WatchHistory.record(item)
+        WatchHistory.record(item, isShort = false, isMusic = playbackMode == PlaybackMode.MUSIC_AUDIO_ONLY)
         if (playbackMode == PlaybackMode.MUSIC_AUDIO_ONLY) {
             com.yuno.music.MusicHistoryStore.recordPlayed(item)
         }
@@ -707,7 +752,7 @@ class PlayerState(
                 if (!aspectFromFrames) d.aspect?.let { videoAspect = it }
                 known[item.id] = d.item
                 QueueManager.updateCurrentMetadata(d.item)
-                WatchHistory.record(d.item)
+                WatchHistory.record(d.item, isShort = false, isMusic = playbackMode == PlaybackMode.MUSIC_AUDIO_ONLY)
                 upNextVideo = nextAutoplayTarget(item.id)
                 if (startPlayback) startPlayback(d.item)
                 loading = false
@@ -728,7 +773,7 @@ class PlayerState(
                     known[item.id] = d.item
                     QueueManager.updateCurrentMetadata(d.item)
                     // Refresh the history row with title/thumb/duration from details.
-                    WatchHistory.record(d.item)
+                    WatchHistory.record(d.item, isShort = false, isMusic = playbackMode == PlaybackMode.MUSIC_AUDIO_ONLY)
                     if (playbackMode == PlaybackMode.MUSIC_AUDIO_ONLY) {
                         com.yuno.music.MusicHistoryStore.updateMetadata(d.item)
                     }
@@ -839,16 +884,161 @@ class PlayerState(
         }
     }
 
+    /** Single source of truth for jumping directly to [index] in QueueManager during Music Mode. */
+    fun jumpToQueueIndex(index: Int) {
+        val list = QueueManager.queueItems.value
+        if (index !in list.indices) return
+        loadJob?.cancel()
+        musicRadioJob?.cancel()
+        cancelAutoplayCountdown(rememberDismissal = false)
+        com.yuno.music.MusicSeamlessEngine.cancel()
+        playbackMode = PlaybackMode.MUSIC_AUDIO_ONLY
+        openedFromMusicTab = true
+        PlayerAudioEngine.setMusicMode(true)
+        applyVideoTrack()
+
+        val qItem = QueueManager.playAt(index) ?: return
+        val target = qItem.toVideoItem()
+        known[target.id] = target
+        rebuildQueue()
+
+        val cached = StreamCache.get(target.id) != null
+        val player = controller
+        val canCrossfade = cached &&
+            MusicAudioSettings.crossfadeSeconds > 0 &&
+            player != null &&
+            player.isPlaying
+        if (canCrossfade && PlayerAudioEngine.onMusicCrossfadeTo?.invoke(qItem) == true) {
+            pendingStartMs = target.id to 0L
+            show(target, startPlayback = false)
+            loading = false
+            return
+        }
+
+        PlayerAudioEngine.onMusicCancelCrossfade?.invoke()
+        pendingStartMs = target.id to 0L
+        if (cached && player != null) {
+            show(target, startPlayback = false)
+            startPlayback(target)
+            loading = false
+        } else {
+            player?.pause()
+            show(target, startPlayback = true)
+        }
+    }
+
+    /** Single source of truth for advancing to the next song in Music Mode. */
+    fun skipToNextSong() {
+        if (playbackMode != PlaybackMode.MUSIC_AUDIO_ONLY) {
+            playNextUp()
+            return
+        }
+        val list = QueueManager.queueItems.value
+        val curIdx = QueueManager.currentIndex.value
+        if (curIdx >= 0 && curIdx + 1 < list.size) {
+            jumpToQueueIndex(curIdx + 1)
+            return
+        }
+        if (list.size > 1 && repeatMode == QueueManager.RepeatMode.ALL) {
+            jumpToQueueIndex(0)
+            return
+        }
+        val anchor = current ?: list.getOrNull(curIdx)?.toVideoItem() ?: return
+        loadJob?.cancel()
+        musicRadioJob?.cancel()
+        cancelAutoplayCountdown(rememberDismissal = false)
+        PlayerAudioEngine.onMusicCancelCrossfade?.invoke()
+        com.yuno.music.MusicSeamlessEngine.cancel()
+        loading = true
+        loadJob = scope.launch {
+            try {
+                val radioTracks = withContext(Dispatchers.IO) {
+                    runCatching { com.yuno.music.YouTubeMusicApi.startRadio(anchor.id) }
+                        .getOrDefault(emptyList())
+                }.filter { it.videoId.isNotBlank() && it.videoId != anchor.id }
+                    .take(20)
+                if (radioTracks.isNotEmpty()) {
+                    QueueManager.appendUpcoming(
+                        items = radioTracks.map { it.toQueueItem() },
+                        currentVideo = anchor.toQueueItem(),
+                    )
+                    radioTracks.forEach { known[it.videoId] = it.toVideoItem() }
+                    rebuildQueue()
+                    val nextIdx = QueueManager.currentIndex.value + 1
+                    if (nextIdx in QueueManager.queueItems.value.indices) {
+                        jumpToQueueIndex(nextIdx)
+                        return@launch
+                    }
+                }
+                val fallback = withContext(Dispatchers.IO) {
+                    AutoplayEngine.resolveNextBlocking(anchor.id)
+                }
+                if (fallback != null && fallback.id != anchor.id) {
+                    QueueManager.appendUpcoming(
+                        items = listOf(fallback.toQueueItem()),
+                        currentVideo = anchor.toQueueItem(),
+                    )
+                    known[fallback.id] = fallback
+                    rebuildQueue()
+                    val nextIdx = QueueManager.currentIndex.value + 1
+                    if (nextIdx in QueueManager.queueItems.value.indices) {
+                        jumpToQueueIndex(nextIdx)
+                        return@launch
+                    }
+                }
+                actionMessage = "No more related songs found"
+                loading = false
+            } catch (c: CancellationException) {
+                throw c
+            } catch (_: Throwable) {
+                loading = false
+            }
+        }
+    }
+
+    /** Single source of truth for going back / restarting in Music Mode. */
+    fun skipToPreviousSong(fromSwipeGesture: Boolean = false) {
+        if (playbackMode != PlaybackMode.MUSIC_AUDIO_ONLY) {
+            playPrevious()
+            return
+        }
+        val list = QueueManager.queueItems.value
+        val curIdx = QueueManager.currentIndex.value
+        val pos = controller?.currentPosition ?: positionMs
+        val now = android.os.SystemClock.elapsedRealtime()
+        val isDoubleTap = (now - lastPrevTapElapsedMs) <= 2_000L
+        lastPrevTapElapsedMs = now
+
+        if (!fromSwipeGesture && !isDoubleTap && pos > 3_500L) {
+            seekTo(0L)
+            controller?.play()
+            return
+        }
+        if (curIdx > 0 && curIdx in list.indices) {
+            jumpToQueueIndex(curIdx - 1)
+            return
+        }
+        if (curIdx == 0 && list.size > 1 && repeatMode == QueueManager.RepeatMode.ALL) {
+            jumpToQueueIndex(list.lastIndex)
+            return
+        }
+        val prev = previousItems.removeLastOrNull()
+        if (prev != null) {
+            val prevItem = prev.toQueueItem()
+            QueueManager.seedList(listOf(prevItem) + list.filter { it.videoId != prev.id }, 0)
+            known[prev.id] = prev
+            jumpToQueueIndex(0)
+            return
+        }
+        seekTo(0L)
+        controller?.play()
+    }
+
     /** The bar's Next: advances QueueManager first, then falls back to Autoplay recommendation. */
     fun playNextUp() {
-        if (playbackMode == PlaybackMode.MUSIC_AUDIO_ONLY && MusicAudioSettings.crossfadeSeconds > 0) {
-            val player = controller
-            val nextQueued = QueueManager.peekNext()
-            if (player != null && player.isPlaying && nextQueued != null && StreamCache.get(nextQueued.videoId) != null) {
-                cancelAutoplayCountdown(rememberDismissal = false)
-                player.seekToNext()
-                return
-            }
+        if (playbackMode == PlaybackMode.MUSIC_AUDIO_ONLY) {
+            skipToNextSong()
+            return
         }
         val nextQueued = QueueManager.advanceNext()?.toVideoItem()
         if (nextQueued != null) {
@@ -862,6 +1052,10 @@ class PlayerState(
 
     /** Steps back in QueueManager first, then falls back to previously played items. */
     fun playPrevious() {
+        if (playbackMode == PlaybackMode.MUSIC_AUDIO_ONLY) {
+            skipToPreviousSong(fromSwipeGesture = false)
+            return
+        }
         val prevQueued = QueueManager.stepPrevious()?.toVideoItem()
         if (prevQueued != null) {
             known[prevQueued.id] = prevQueued
@@ -992,6 +1186,10 @@ class PlayerState(
 
     /** Jumps directly to any item index in [queueItems]. */
     fun playQueueAt(index: Int) {
+        if (playbackMode == PlaybackMode.MUSIC_AUDIO_ONLY) {
+            jumpToQueueIndex(index)
+            return
+        }
         val target = QueueManager.playAt(index)?.toVideoItem() ?: return
         known[target.id] = target
         cancelAutoplayCountdown(rememberDismissal = false)
@@ -1563,6 +1761,9 @@ class PlayerState(
         loadJob?.cancel()
         relatedFilterJob?.cancel()
         playlistQueueJob?.cancel()
+        musicRadioJob?.cancel()
+        com.yuno.music.MusicSeamlessEngine.cancel()
+        PlayerAudioEngine.onMusicCancelCrossfade?.invoke()
         cancelAutoplayCountdown(rememberDismissal = false)
         autoplayBannerJob?.cancel()
         autoplayStatusBanner = null
@@ -1898,6 +2099,18 @@ fun rememberPlayerState(): PlayerState {
     val scope = rememberCoroutineScope()
     val state = remember { PlayerState(scope, context.applicationContext) }
     DisposableEffect(context) {
+        PlayerAudioEngine.onMusicJumpToIndex = { idx ->
+            state.jumpToQueueIndex(idx)
+            true
+        }
+        PlayerAudioEngine.onMusicSkipNext = {
+            state.skipToNextSong()
+            true
+        }
+        PlayerAudioEngine.onMusicSkipPrevious = { fromSwipe ->
+            state.skipToPreviousSong(fromSwipeGesture = fromSwipe)
+            true
+        }
         val token = SessionToken(context, ComponentName(context, PlaybackService::class.java))
         val future = MediaController.Builder(context, token).buildAsync()
         future.addListener({
@@ -1908,6 +2121,9 @@ fun rememberPlayerState(): PlayerState {
             }
         }, ContextCompat.getMainExecutor(context))
         onDispose {
+            PlayerAudioEngine.onMusicJumpToIndex = null
+            PlayerAudioEngine.onMusicSkipNext = null
+            PlayerAudioEngine.onMusicSkipPrevious = null
             state.controller?.removeListener(state.listener)
             MediaController.releaseFuture(future)
             state.controller = null

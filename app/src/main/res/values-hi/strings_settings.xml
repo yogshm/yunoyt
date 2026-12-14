@@ -25,7 +25,7 @@
         <item quantity="other">%1$s चैनलों की घंटी चालू</item>
     </plurals>
     <string name="settings_bells_none">अभी तक कोई घंटी चालू नहीं</string>
-<string name="settings_bells_empty">किसी चैनल के सदस्यता लें बटन पर घंटी चालू करें, और Yuno उसके हर नए वीडियो के बारे में बताएगा.</string>
+<string name="settings_bells_empty">किसी चैनल के सदस्यता लें बटन पर घंटी चालू करें, और GYTube उसके हर नए वीडियो के बारे में बताएगा.</string>
     <string name="settings_bell_line">हर नया वीडियो</string>
     <string name="settings_system_notifications">Android की सूचना सेटिंग</string>
     <string name="settings_system_notifications_line">आवाज़, वाइब्रेशन, परेशान न करें</string>
@@ -39,7 +39,7 @@
     <string name="settings_source_line">कोई समस्या बताएं या कोई सुविधा मांगें</string>
 <string name="settings_crash_title">क्रैश रिपोर्ट</string>
     <string name="settings_crash_saved">पिछले क्रैश से सेव की गई। इसे शेयर करें और GitHub issue में पेस्ट करें</string>
-    <string name="settings_crash_none">कोई क्रैश सेव नहीं है। Android ने पिछली बार Yuno को कैसे बंद किया, यह GitHub issue के लिए शेयर करता है</string>
+    <string name="settings_crash_none">कोई क्रैश सेव नहीं है। Android ने पिछली बार GYTube को कैसे बंद किया, यह GitHub issue के लिए शेयर करता है</string>
     <string name="settings_crash_tile">क्रैश रिपोर्ट सेव हुई</string>
     <string name="settings_crash_share">क्रैश रिपोर्ट शेयर करें</string>
     <string name="settings_no_app">इस फ़ोन पर कोई ऐप इसे नहीं खोल सकता</string>

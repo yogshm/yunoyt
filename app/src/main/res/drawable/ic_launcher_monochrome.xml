@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Pure white Play + Dual Equalizer silhouette strictly inside the 62dp safe zone -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M34,43.4 C34,41.8 35.7,40.8 37.1,41.6 L55.4,52.2 C56.8,53 56.8,55 55.4,55.8 L37.1,66.4 C35.7,67.2 34,66.2 34,64.6 Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M62.4,42 A2.2,2.2 0 0 1 64.6,44.2 V63.8 A2.2,2.2 0 0 1 62.4,66 A2.2,2.2 0 0 1 60.2,63.8 V44.2 A2.2,2.2 0 0 1 62.4,42 Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M71.4,46 A2.2,2.2 0 0 1 73.6,48.2 V59.8 A2.2,2.2 0 0 1 71.4,62 A2.2,2.2 0 0 1 69.2,59.8 V48.2 A2.2,2.2 0 0 1 71.4,46 Z" />
+</vector>

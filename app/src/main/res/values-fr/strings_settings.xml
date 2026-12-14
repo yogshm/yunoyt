@@ -26,7 +26,7 @@
         <item quantity="other">%1$s chaînes avec la cloche activée</item>
     </plurals>
     <string name="settings_bells_none">Aucune cloche activée pour l\'instant</string>
-<string name="settings_bells_empty">Activez la cloche sur le bouton S\'abonner d\'une chaîne et Yuno vous signale chacune de ses nouvelles vidéos.</string>
+<string name="settings_bells_empty">Activez la cloche sur le bouton S\'abonner d\'une chaîne et GYTube vous signale chacune de ses nouvelles vidéos.</string>
     <string name="settings_bell_line">Chaque nouvelle vidéo</string>
     <string name="settings_system_notifications">Paramètres de notification d\'Android</string>
     <string name="settings_system_notifications_line">Son, vibreur, Ne pas déranger</string>
@@ -40,7 +40,7 @@
     <string name="settings_source_line">Signaler un problème ou demander une fonction</string>
 <string name="settings_crash_title">Rapport de plantage</string>
     <string name="settings_crash_saved">Enregistré lors du dernier plantage. Partagez-le et collez-le dans une issue GitHub</string>
-    <string name="settings_crash_none">Aucun plantage enregistré. Partage la façon dont Android a fermé Yuno la dernière fois, pour une issue GitHub</string>
+    <string name="settings_crash_none">Aucun plantage enregistré. Partage la façon dont Android a fermé GYTube la dernière fois, pour une issue GitHub</string>
     <string name="settings_crash_tile">Rapport de plantage enregistré</string>
     <string name="settings_crash_share">Partager le rapport de plantage</string>
     <string name="settings_no_app">Aucune appli de ce téléphone ne peut l\'ouvrir</string>

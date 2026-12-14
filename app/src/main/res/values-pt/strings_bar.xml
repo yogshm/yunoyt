@@ -49,7 +49,7 @@
     <string name="bar_transcript">Transcrição</string>
 
     <!-- Message when the phone's settings don't allow picture-in-picture for the app. -->
-<string name="bar_pip_off">O picture-in-picture está desativado para o Yuno nas Configurações.</string>
+<string name="bar_pip_off">O picture-in-picture está desativado para o GYTube nas Configurações.</string>
 
     <!-- Pill above the scrub preview: let go here to not jump. Short. -->
     <string name="bar_cancel">Cancelar</string>

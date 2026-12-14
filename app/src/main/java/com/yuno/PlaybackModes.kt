@@ -306,6 +306,11 @@ object PlayerAudioEngine {
     var onBoostChanged: (() -> Unit)? = null
     var onMusicAudioConfigChanged: (() -> Unit)? = null
     var onMusicModeChanged: ((Boolean) -> Unit)? = null
+    var onMusicCrossfadeTo: ((QueueItem) -> Boolean)? = null
+    var onMusicCancelCrossfade: (() -> Unit)? = null
+    var onMusicSkipNext: (() -> Boolean)? = null
+    var onMusicSkipPrevious: ((fromSwipe: Boolean) -> Boolean)? = null
+    var onMusicJumpToIndex: ((Int) -> Boolean)? = null
 
     fun setMusicMode(music: Boolean) {
         if (_isMusicMode == music) return
@@ -592,6 +597,31 @@ object AutoplayEnabled {
     fun toggle(): Boolean {
         val next = !on
         set(next)
+        return next
+    }
+}
+
+/** Persistent "Pause watch history" setting stored in `"playback"` SharedPreferences. */
+object WatchHistorySettings {
+    private const val KEY_PAUSED = "watch_history_paused"
+    private var prefs: SharedPreferences? = null
+
+    private var _paused by mutableStateOf(false)
+    val paused: Boolean get() = _paused
+
+    fun init(context: Context) {
+        prefs = context.getSharedPreferences("playback", Context.MODE_PRIVATE)
+        _paused = prefs?.getBoolean(KEY_PAUSED, false) == true
+    }
+
+    fun setPaused(value: Boolean) {
+        _paused = value
+        prefs?.edit()?.putBoolean(KEY_PAUSED, value)?.apply()
+    }
+
+    fun togglePaused(): Boolean {
+        val next = !_paused
+        setPaused(next)
         return next
     }
 }

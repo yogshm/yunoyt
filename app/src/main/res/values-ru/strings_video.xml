@@ -19,7 +19,7 @@
     <string name="video_selected">Выбрано</string>
 
     <!-- Message shown when picture-in-picture can't start because the user turned it off in Android's settings. -->
-<string name="video_pip_off">Режим «Картинка в картинке» отключён для Yuno в настройках.</string>
+<string name="video_pip_off">Режим «Картинка в картинке» отключён для GYTube в настройках.</string>
 
     <!-- Quality: automatic. Also the start of the quality pill on the video ("Auto · 720p"): small pill, keep short. -->
     <string name="video_quality_auto">Авто</string>

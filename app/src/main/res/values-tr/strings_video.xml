@@ -18,7 +18,7 @@
     <string name="video_selected">Seçili</string>
 
     <!-- Message shown when picture-in-picture can't start because the user turned it off in Android's settings. -->
-<string name="video_pip_off">Pencere içinde pencere, Ayarlar\'da Yuno için kapatılmış.</string>
+<string name="video_pip_off">Pencere içinde pencere, Ayarlar\'da GYTube için kapatılmış.</string>
 
     <!-- Quality: automatic. Also the start of the quality pill on the video ("Auto · 720p"): small pill, keep short. -->
     <string name="video_quality_auto">Otomatik</string>

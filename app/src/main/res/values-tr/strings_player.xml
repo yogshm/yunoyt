@@ -52,7 +52,7 @@
 <string name="player_error_bot_check">YouTube, bot olmadığınızı doğrulamanızı istiyor.</string>
     <string name="player_error_bot_check_hint">Uçak modunu açıp kapatmak genellikle sorunu çözer.</string>
     <string name="player_error_private">Bu video gizli.</string>
-    <string name="player_error_members_only">Bu video yalnızca kanal üyelerine özel. Yuno henüz üyelere özel videoları oynatamıyor.</string>
+    <string name="player_error_members_only">Bu video yalnızca kanal üyelerine özel. GYTube henüz üyelere özel videoları oynatamıyor.</string>
     <string name="player_error_unavailable">Bu video kullanılamıyor.</string>
     <string name="player_error_rate_limited">YouTube şu anda istekleri sınırlıyor. Bir dakika sonra tekrar deneyin.</string>
     <string name="player_error_offline">YouTube\'a ulaşılamadı. Bağlantınızı kontrol edin.</string>

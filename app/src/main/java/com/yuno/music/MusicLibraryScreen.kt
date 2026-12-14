@@ -235,7 +235,7 @@ fun MusicLibraryScreen(
                     Spacer(Modifier.height(8.dp))
                     if (recentTracks.isEmpty()) {
                         Text(
-                            text = "Songs you play in Yuno Music appear here for instant replay.",
+                            text = "Songs you play in GYTube Music appear here for instant replay.",
                             color = c.onSurfaceVariant,
                             fontSize = 13.sp,
                             modifier = Modifier.padding(horizontal = 16.dp),

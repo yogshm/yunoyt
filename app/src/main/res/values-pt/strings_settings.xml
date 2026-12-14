@@ -26,7 +26,7 @@
         <item quantity="other">%1$s canais com o sino ativado</item>
     </plurals>
     <string name="settings_bells_none">Nenhum sino ativado ainda</string>
-<string name="settings_bells_empty">Ative o sino no botão Inscrever-se de um canal e o Yuno avisa sobre cada vídeo novo.</string>
+<string name="settings_bells_empty">Ative o sino no botão Inscrever-se de um canal e o GYTube avisa sobre cada vídeo novo.</string>
     <string name="settings_bell_line">Cada vídeo novo</string>
     <string name="settings_system_notifications">Configurações de notificação do Android</string>
     <string name="settings_system_notifications_line">Som, vibração, Não perturbe</string>
@@ -40,7 +40,7 @@
     <string name="settings_source_line">Relate um problema ou peça um recurso</string>
 <string name="settings_crash_title">Relatório de falhas</string>
     <string name="settings_crash_saved">Salvo da última falha. Compartilhe e cole numa issue do GitHub</string>
-    <string name="settings_crash_none">Nenhuma falha salva. Compartilha como o Android fechou o Yuno da última vez, para uma issue do GitHub</string>
+    <string name="settings_crash_none">Nenhuma falha salva. Compartilha como o Android fechou o GYTube da última vez, para uma issue do GitHub</string>
     <string name="settings_crash_tile">Relatório de falhas salvo</string>
     <string name="settings_crash_share">Compartilhar relatório de falhas</string>
     <string name="settings_no_app">Nenhum app deste celular consegue abrir isso</string>

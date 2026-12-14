@@ -346,7 +346,7 @@ private fun UpNextDrawerTab(state: PlayerState) {
                                     )
                                 } else Modifier,
                             )
-                            .clickable { state.playQueueAt(idx) }
+                            .clickable { state.jumpToQueueIndex(idx) }
                             .background(if (isCurrent) Color.White.copy(alpha = 0.14f) else Color.Transparent)
                             .padding(horizontal = 14.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -494,7 +494,7 @@ private fun RelatedDrawerTab(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable { state.playMusicQueue(related.songs, startIndex = idx, shuffle = false) }
+                                .clickable { state.playMusicTrack(track, startRadio = true) }
                                 .padding(horizontal = 16.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {

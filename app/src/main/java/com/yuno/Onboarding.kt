@@ -243,7 +243,7 @@ private fun WelcomeStep() {
     BrandMark(size = 72.dp)
     Spacer(Modifier.height(28.dp))
     Text(
-        "Welcome to Yuno",
+        "Welcome to GYTube",
         fontFamily = RoundedHeavy,
         fontWeight = FontWeight.ExtraBold,
         fontSize = 32.sp,

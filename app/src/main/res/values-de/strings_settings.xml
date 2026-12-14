@@ -25,7 +25,7 @@
         <item quantity="other">%1$s Kanäle mit aktivierter Glocke</item>
     </plurals>
     <string name="settings_bells_none">Noch keine Glocke aktiviert</string>
-<string name="settings_bells_empty">Aktiviere die Glocke am Abonnieren-Button eines Kanals, und Yuno meldet dir jedes neue Video.</string>
+<string name="settings_bells_empty">Aktiviere die Glocke am Abonnieren-Button eines Kanals, und GYTube meldet dir jedes neue Video.</string>
     <string name="settings_bell_line">Jedes neue Video</string>
     <string name="settings_system_notifications">Android-Benachrichtigungseinstellungen</string>
     <string name="settings_system_notifications_line">Ton, Vibration, Bitte nicht stören</string>
@@ -39,7 +39,7 @@
     <string name="settings_source_line">Ein Problem melden oder eine Funktion wünschen</string>
 <string name="settings_crash_title">Absturzbericht</string>
     <string name="settings_crash_saved">Vom letzten Absturz gespeichert. Teile ihn und füge ihn in ein GitHub-Issue ein</string>
-    <string name="settings_crash_none">Kein Absturz gespeichert. Teilt, wie Android Yuno zuletzt beendet hat, für ein GitHub-Issue</string>
+    <string name="settings_crash_none">Kein Absturz gespeichert. Teilt, wie Android GYTube zuletzt beendet hat, für ein GitHub-Issue</string>
     <string name="settings_crash_tile">Absturzbericht gespeichert</string>
     <string name="settings_crash_share">Absturzbericht teilen</string>
     <string name="settings_no_app">Keine App auf diesem Telefon kann das öffnen</string>

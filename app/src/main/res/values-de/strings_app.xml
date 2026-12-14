@@ -30,7 +30,7 @@
     <!-- Notification channel name (Android Settings › Notifications). -->
     <string name="app_update_channel">App-Updates</string>
     <!-- Notification after the app updated itself, %1$s is the version ("0.5.79"). -->
-<string name="app_updated_title">Yuno auf %1$s aktualisiert</string>
+<string name="app_updated_title">GYTube auf %1$s aktualisiert</string>
     <string name="app_updated_text">Zum Öffnen tippen</string>
 
     <!-- The Subscribe button (player and channel page). Short: shares a row with the bell key. -->
@@ -47,9 +47,9 @@
     <string name="app_bell_off_message_unnamed">Benachrichtigungen für diesen Kanal aus</string>
     <string name="app_bell_failed">Die Glocke konnte nicht geändert werden.</string>
     <!-- Notifications were refused when asked (Android 13+). -->
-<string name="app_bell_allow_notifications">Erlaube Benachrichtigungen von Yuno, um die Glocke zu nutzen.</string>
+<string name="app_bell_allow_notifications">Erlaube Benachrichtigungen von GYTube, um die Glocke zu nutzen.</string>
     <!-- Notifications are off in Android's settings; the settings page opens next. -->
-    <string name="app_bell_turn_on_notifications">Aktiviere Benachrichtigungen von Yuno, um die Glocke zu nutzen.</string>
+    <string name="app_bell_turn_on_notifications">Aktiviere Benachrichtigungen von GYTube, um die Glocke zu nutzen.</string>
 
     <!-- Notification channel for new videos from channels with the bell on (Android Settings › Notifications). -->
     <string name="app_new_videos_channel">Neue Videos</string>

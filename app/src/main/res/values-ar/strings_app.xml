@@ -30,7 +30,7 @@
     <!-- Notification channel name (Android Settings › Notifications). -->
     <string name="app_update_channel">تحديثات التطبيق</string>
     <!-- Notification after the app updated itself, %1$s is the version ("0.5.79"). -->
-<string name="app_updated_title">تم تحديث Yuno إلى الإصدار %1$s</string>
+<string name="app_updated_title">تم تحديث GYTube إلى الإصدار %1$s</string>
     <string name="app_updated_text">انقر للفتح</string>
 
     <!-- The Subscribe button (player and channel page). Short: shares a row with the bell key. -->
@@ -47,9 +47,9 @@
     <string name="app_bell_off_message_unnamed">تم إيقاف الإشعارات من هذه القناة</string>
     <string name="app_bell_failed">تعذّر تغيير الجرس.</string>
     <!-- Notifications were refused when asked (Android 13+). -->
-<string name="app_bell_allow_notifications">اسمح بإشعارات Yuno لاستخدام الجرس.</string>
+<string name="app_bell_allow_notifications">اسمح بإشعارات GYTube لاستخدام الجرس.</string>
     <!-- Notifications are off in Android's settings; the settings page opens next. -->
-    <string name="app_bell_turn_on_notifications">فعِّل إشعارات Yuno لاستخدام الجرس.</string>
+    <string name="app_bell_turn_on_notifications">فعِّل إشعارات GYTube لاستخدام الجرس.</string>
 
     <!-- Notification channel for new videos from channels with the bell on (Android Settings › Notifications). -->
     <string name="app_new_videos_channel">فيديوهات جديدة</string>

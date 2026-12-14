@@ -48,6 +48,8 @@ class YunoApplication : Application(), ImageLoaderFactory {
         CaptionTranslator.refresh()
         SearchHistory.init(this)
         ResumeStore.init(this)
+        WatchHistorySettings.init(this)
+        WatchHistory.init(this)
         SavedSession.init(this)
         Account.init(this)
         Bells.init(this)

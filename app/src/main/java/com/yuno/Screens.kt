@@ -1,15 +1,23 @@
 package com.yuno
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.contentColorFor
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.layout.Box
@@ -228,38 +236,107 @@ fun LibraryScreen(
     onSearch: () -> Unit,
     onSignIn: () -> Unit,
     onAccount: () -> Unit,
+    onOpenHistory: () -> Unit = {},
+    onOpenShorts: ((VideoItem) -> Unit)? = null,
+    player: PlayerState? = null,
     scrollToTop: Int = 0,
     pullState: BarPullRefreshState? = null,
 ) {
     val signedIn = Account.signedIn
-    val localHistory = WatchHistory.videos
+    val localEntries = WatchHistory.entries
+    val resumePositions = ResumeStore.positions
+    val historyState = lib.watchHistory
+
     LaunchedEffect(signedIn) {
         if (signedIn) {
-            lib.history.ensureLoaded()
+            historyState.ensureLoaded()
             if (lib.playlists.isEmpty()) lib.loadPlaylists()
             if (lib.channels.isEmpty()) lib.loadChannels()
         }
     }
+    LaunchedEffect(signedIn, player?.current?.id, player?.expanded) {
+        if (signedIn && player?.expanded != true) {
+            historyState.refreshIfNeededOnReturn()
+        }
+    }
+
+    val shelfEntries = remember(
+        historyState.cloudSections,
+        localEntries,
+        resumePositions.toMap(),
+        signedIn,
+        historyState.removedIds.size,
+    ) {
+        historyState.shelfEntries(localEntries, resumePositions)
+    }
+
+    val openHistoryEntry: (HistoryEntry) -> Unit = { entry ->
+        if (entry.type == HistoryEntryType.SHORT && onOpenShorts != null) {
+            onOpenShorts(entry.video)
+        } else if (player != null) {
+            player.openWithHistoryResume(
+                item = entry.video,
+                watchedPercent = entry.watchedPercent,
+                isMusic = entry.type == HistoryEntryType.MUSIC,
+            )
+        } else {
+            onOpen(entry.video)
+        }
+    }
+
     val listState = lib.libraryScroll
     val libraryList: @Composable () -> Unit = {
         LazyColumn(
             state = rememberScrollToTop(scrollToTop, listState),
             contentPadding = contentPadding.withTop(pageContentTop()),
         ) {
-            item(key = "page-title") { LargePageTitle("Library", fontSize = LargePageTitleCompactFontSize) }
-            item(key = "historyTitle") { SectionTitle("History") }
+            item(key = "page-title") { LargePageTitle("You", fontSize = LargePageTitleCompactFontSize) }
+            item(key = "historyTitle") {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = PageGutter, end = PageGutter, top = 14.dp, bottom = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "History",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 19.sp,
+                    )
+                    val c = MaterialTheme.colorScheme
+                    Text(
+                        text = "View all",
+                        color = c.onBackground,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(c.surfaceContainerHigh)
+                            .border(0.6.dp, c.outlineVariant.copy(alpha = 0.5f), RoundedCornerShape(50))
+                            .clickable(onClick = onOpenHistory)
+                            .padding(horizontal = 14.dp, vertical = 6.dp),
+                    )
+                }
+            }
             item(key = "history") {
-                val history = if (signedIn) lib.history.videos else localHistory
                 when {
-                    history.isNotEmpty() -> LazyRow(
+                    shelfEntries.isNotEmpty() -> LazyRow(
                         contentPadding = PaddingValues(horizontal = PageGutter),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        items(history.take(20), key = { "h-" + it.id }, contentType = { "historyCard" }) { video -> HistoryCard(video) { onOpen(video) } }
+                        items(
+                            shelfEntries,
+                            key = { "h-" + it.video.id },
+                            contentType = { "historyCard" },
+                        ) { entry ->
+                            HistoryCard(entry) { openHistoryEntry(entry) }
+                        }
                     }
-                    signedIn && lib.history.loading -> HistorySkeletons()
+                    signedIn && historyState.loading -> HistorySkeletons()
                     else -> Text(
-                        if (signedIn) lib.history.error ?: "Nothing watched yet."
+                        if (signedIn) historyState.error ?: "Nothing watched yet."
                         else "Videos you watch on this phone show up here.",
                         color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 14.sp,
                         modifier = Modifier.padding(horizontal = PageGutter),
@@ -294,39 +371,126 @@ fun LibraryScreen(
             }
         }
     }
+    val bannerOverlay: @Composable () -> Unit = {
+        AnimatedVisibility(
+            visible = historyState.bannerMessage != null,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(bottom = contentPadding.calculateBottomPadding() + 18.dp),
+        ) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(Color(0xE6222226))
+                        .border(0.6.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(20.dp))
+                        .padding(horizontal = 16.dp, vertical = 9.dp),
+                ) {
+                    Text(
+                        text = historyState.bannerMessage.orEmpty(),
+                        color = Color.White,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+            }
+        }
+    }
     if (!signedIn) {
         Box(Modifier.fillMaxSize()) {
             libraryList()
             PageTopFade(listState)
+            bannerOverlay()
         }
         return
     }
     BarPullRefresh(
-        refreshing = lib.history.refreshing,
-        onRefresh = { lib.history.refresh(); lib.loadPlaylists() },
+        refreshing = historyState.refreshing,
+        onRefresh = { historyState.refresh(); lib.loadPlaylists() },
         state = pullState,
     ) {
         Box(Modifier.fillMaxSize()) {
             libraryList()
             PageTopFade(listState)
+            bannerOverlay()
         }
     }
 }
 
 @Composable
-private fun HistoryCard(video: VideoItem, onClick: () -> Unit) {
+private fun HistoryCard(entry: HistoryEntry, onClick: () -> Unit) {
+    val video = entry.video
+    val c = MaterialTheme.colorScheme
     val menu = LocalVideoMenu.current
-    val anchor = rememberVideoAnchor(FeedVideoThumbRadius.dp)
-    Column(Modifier.width(168.dp).prefetchOnPress(video.id).pressable(pressedScale = 0.97f, lift = true, onLongClick = { menu(video) }, onClick = { anchor.play(onClick) })) {
-        Box(Modifier.videoAnchor(anchor)) {
-            Thumbnail(video.thumbnail, Modifier.fillMaxWidth().aspectRatio(16f / 9f), radius = FeedVideoThumbRadius, videoId = video.id)
-            DurationPill(video.durationSec, Modifier.align(Alignment.BottomEnd).padding(6.dp), small = true, live = video.live)
+    val anchor = rememberVideoAnchor(10.dp)
+    Column(
+        Modifier
+            .width(156.dp)
+            .prefetchOnPress(video.id)
+            .pressable(
+                pressedScale = 0.97f,
+                lift = true,
+                onLongClick = { menu(video) },
+                onClick = { anchor.play(onClick) },
+            ),
+    ) {
+        Box(
+            Modifier
+                .videoAnchor(anchor)
+                .clip(RoundedCornerShape(10.dp)),
+        ) {
+            Thumbnail(
+                video.thumbnail,
+                Modifier.fillMaxWidth().aspectRatio(16f / 9f),
+                radius = 10,
+                videoId = video.id,
+            )
+            DurationPill(
+                video.durationSec,
+                Modifier.align(Alignment.BottomEnd).padding(end = 6.dp, bottom = 7.dp),
+                small = true,
+                live = video.live,
+            )
+            HistoryProgressBar(
+                progress = entry.watchedPercent,
+                modifier = Modifier.align(Alignment.BottomCenter),
+            )
         }
-        Spacer(Modifier.height(7.dp))
-        FadingTitle(
-            text = video.title,
-            style = TextStyle(fontSize = 13.sp, fontWeight = FontWeight.Bold, lineHeight = 16.sp),
-        )
+        Spacer(Modifier.height(6.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.Top,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                FadingTitle(
+                    text = video.title,
+                    style = TextStyle(fontSize = 13.sp, fontWeight = FontWeight.Bold, lineHeight = 16.sp),
+                )
+                if (video.channel.isNotBlank()) {
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = video.channel,
+                        color = c.onSurfaceVariant,
+                        fontSize = 11.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            IconButton(
+                onClick = { menu(video) },
+                modifier = Modifier.size(26.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.MoreVert,
+                    contentDescription = "More options",
+                    tint = c.onSurfaceVariant,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
     }
 }
 

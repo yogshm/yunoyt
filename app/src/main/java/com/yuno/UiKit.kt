@@ -129,14 +129,43 @@ internal val TopBarContentGap = 12.dp
 
 @Composable
 fun BrandMark(modifier: Modifier = Modifier, size: Dp = 40.dp) {
-    val ink = MaterialTheme.colorScheme.onBackground
-    Image(
-        painter = painterResource(R.drawable.brand_mark),
-        contentDescription = "Yuno",
-        modifier = modifier.size(size),
-        contentScale = ContentScale.Fit,
-        colorFilter = ColorFilter.tint(ink, BlendMode.SrcIn),
-    )
+    androidx.compose.foundation.Canvas(
+        modifier = modifier
+            .width(size * 1.32f)
+            .height(size),
+    ) {
+        val w = this.size.width
+        val h = this.size.height
+        drawRoundRect(
+            brush = Brush.linearGradient(
+                colors = listOf(Color(0xFFFF2A55), Color(0xFFE60C35), Color(0xFFC90226)),
+                start = Offset(0f, 0f),
+                end = Offset(w, h),
+            ),
+            cornerRadius = androidx.compose.ui.geometry.CornerRadius(h * 0.30f, h * 0.30f),
+        )
+        val play = androidx.compose.ui.graphics.Path().apply {
+            moveTo(w * 0.22f, h * 0.25f)
+            lineTo(w * 0.54f, h * 0.50f)
+            lineTo(w * 0.22f, h * 0.75f)
+            close()
+        }
+        drawPath(play, color = Color.White)
+        val barW = w * 0.085f
+        val r = androidx.compose.ui.geometry.CornerRadius(barW * 0.5f, barW * 0.5f)
+        drawRoundRect(
+            color = Color.White,
+            topLeft = Offset(w * 0.61f, h * 0.26f),
+            size = androidx.compose.ui.geometry.Size(barW, h * 0.48f),
+            cornerRadius = r,
+        )
+        drawRoundRect(
+            color = Color.White,
+            topLeft = Offset(w * 0.74f, h * 0.34f),
+            size = androidx.compose.ui.geometry.Size(barW, h * 0.32f),
+            cornerRadius = r,
+        )
+    }
 }
 
 @Composable

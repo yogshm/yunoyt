@@ -24,8 +24,9 @@ import org.json.JSONObject
  */
 object ResumeStore {
     private const val MAX_ENTRIES = 500
-    /** Closer than this to either end isn't worth resuming. */
-    private const val EDGE_MS = 10_000L
+    /** Closer than this to start/end edge. */
+    private const val START_EDGE_MS = 5_000L
+    private const val END_EDGE_MS = 10_000L
 
     private var prefs: SharedPreferences? = null
     /** id → (positionMs, durationMs), also observable by the UI. */
@@ -41,10 +42,15 @@ object ResumeStore {
         }
     }
 
-    /** Where to start [id], or 0. */
-    fun startPosition(id: String): Long = positions[id]?.first ?: 0L
+    /** Where to start [id], or 0 if not started or >95% watched. */
+    fun startPosition(id: String): Long {
+        val (pos, dur) = positions[id] ?: return 0L
+        if (pos < START_EDGE_MS) return 0L
+        if (dur > 0 && (pos >= (dur * 0.95f).toLong() || pos >= dur - END_EDGE_MS)) return 0L
+        return pos
+    }
 
-    /** 0..1 watched, or null if never started / finished. For thumbnail bars. */
+    /** 0..1 watched, or null if never started. For thumbnail progress bars. */
     fun progress(id: String): Float? {
         val (pos, dur) = positions[id] ?: return null
         return if (dur > 0) (pos.toFloat() / dur).coerceIn(0f, 1f) else null
@@ -52,14 +58,30 @@ object ResumeStore {
 
     fun save(id: String, positionMs: Long, durationMs: Long) {
         if (id.isBlank() || durationMs <= 0 || durationMs == C.TIME_UNSET) return
-        if (positionMs < EDGE_MS || positionMs > durationMs - EDGE_MS) {
-            // Barely started or essentially finished: nothing to resume.
+        if (positionMs < START_EDGE_MS) {
             if (positions.remove(id) != null) prefs?.edit()?.remove(id)?.apply()
             return
         }
-        positions[id] = positionMs to durationMs
-        prefs?.edit()?.putString(id, "$positionMs,$durationMs")?.apply()
+        val storedPos = if (positionMs == Long.MAX_VALUE ||
+            positionMs >= (durationMs * 0.95f).toLong() ||
+            positionMs > durationMs - END_EDGE_MS
+        ) {
+            durationMs
+        } else {
+            positionMs
+        }
+        positions[id] = storedPos to durationMs
+        prefs?.edit()?.putString(id, "$storedPos,$durationMs")?.apply()
         if (positions.size > MAX_ENTRIES) trim()
+    }
+
+    fun remove(id: String) {
+        if (positions.remove(id) != null) prefs?.edit()?.remove(id)?.apply()
+    }
+
+    fun clear() {
+        positions.clear()
+        prefs?.edit()?.clear()?.apply()
     }
 
     private fun trim() {
@@ -72,44 +94,151 @@ object ResumeStore {
 }
 
 /**
- * Local watch history for Library when signed out (and a backup while signed in).
- * Newest first; rewatching moves a video to the front. Written from [PlayerState].
+ * Local watch history for Library/You when signed out, recent-10-min live merge when signed in,
+ * and instant date-grouped rendering. Newest first; rewatching moves an entry to the front.
  */
 object WatchHistory {
-    private const val MAX = 100
+    private const val MAX = 250
     private const val KEY = "items"
 
     private var prefs: SharedPreferences? = null
-    /** Newest first; observable so Library updates as videos play. */
+    /** Newest first; observable so Library / History updates as videos play. */
     var videos by mutableStateOf<List<VideoItem>>(emptyList())
+        private set
+
+    var entries by mutableStateOf<List<HistoryEntry>>(emptyList())
         private set
 
     fun init(context: Context) {
         val p = context.getSharedPreferences("watch_history", Context.MODE_PRIVATE).also { prefs = it }
-        videos = load(p)
+        val loaded = loadEntries(p)
+        entries = loaded
+        videos = loaded.map { it.video }
     }
 
     fun recentIds(limit: Int = 15): Set<String> =
         videos.take(limit).mapTo(LinkedHashSet()) { it.id }
 
-    fun record(item: VideoItem) {
-        if (item.id.isBlank()) return
-        val next = buildList {
-            add(item)
-            videos.filter { it.id != item.id }.forEach { add(it) }
-        }.take(MAX)
-        videos = next
-        persist(next)
+    fun recentWithin(windowMs: Long): List<HistoryEntry> {
+        val cutoff = System.currentTimeMillis() - windowMs
+        return entries.filter { it.watchedAtMs >= cutoff }
     }
 
-    private fun load(p: SharedPreferences): List<VideoItem> {
+    fun record(
+        item: VideoItem,
+        isShort: Boolean? = null,
+        isMusic: Boolean? = null,
+    ) {
+        if (item.id.isBlank() || WatchHistorySettings.paused) return
+        val existing = entries.firstOrNull { it.video.id == item.id }
+        val resolvedType = when {
+            isShort == true -> HistoryEntryType.SHORT
+            isMusic == true -> HistoryEntryType.MUSIC
+            isShort == false && isMusic == false -> HistoryEntryType.VIDEO
+            existing != null -> existing.type
+            else -> HistoryEntryType.VIDEO
+        }
+        val mergedVideo = if (existing != null) {
+            item.copy(
+                title = item.title.ifBlank { existing.video.title },
+                channel = item.channel.ifBlank { existing.video.channel },
+                channelUrl = item.channelUrl ?: existing.video.channelUrl,
+                thumbnail = item.thumbnail ?: existing.video.thumbnail,
+                avatar = item.avatar ?: existing.video.avatar,
+                durationSec = if (item.durationSec > 0) item.durationSec else existing.video.durationSec,
+                views = if (item.views >= 0) item.views else existing.video.views,
+                uploaded = item.uploaded ?: existing.video.uploaded,
+            )
+        } else item
+        val entry = HistoryEntry(
+            video = mergedVideo,
+            watchedPercent = ResumeStore.progress(item.id) ?: existing?.watchedPercent,
+            removeToken = existing?.removeToken,
+            type = resolvedType,
+            watchedAtMs = System.currentTimeMillis(),
+        )
+        val nextEntries = buildList {
+            add(entry)
+            entries.filter { it.video.id != item.id }.forEach { add(it) }
+        }.take(MAX)
+        entries = nextEntries
+        videos = nextEntries.map { it.video }
+        persistEntries(nextEntries)
+    }
+
+    fun remove(videoId: String) {
+        val next = entries.filter { it.video.id != videoId }
+        if (next.size == entries.size) return
+        entries = next
+        videos = next.map { it.video }
+        persistEntries(next)
+    }
+
+    fun clear() {
+        entries = emptyList()
+        videos = emptyList()
+        prefs?.edit()?.remove(KEY)?.apply()
+    }
+
+    fun groupedSections(
+        query: String? = null,
+        filter: HistoryFilter = HistoryFilter.ALL,
+    ): List<HistorySection> {
+        val q = query?.trim()?.lowercase().orEmpty()
+        val filtered = entries.filter { e ->
+            val matchesFilter = when (filter) {
+                HistoryFilter.ALL -> true
+                HistoryFilter.VIDEOS -> e.type == HistoryEntryType.VIDEO
+                HistoryFilter.SHORTS -> e.type == HistoryEntryType.SHORT
+                HistoryFilter.MUSIC -> e.type == HistoryEntryType.MUSIC
+            }
+            val matchesQuery = q.isEmpty() ||
+                e.video.title.lowercase().contains(q) ||
+                e.video.channel.lowercase().contains(q)
+            matchesFilter && matchesQuery
+        }.map { e ->
+            val localProg = ResumeStore.progress(e.video.id)
+            if (localProg != null) e.copy(watchedPercent = localProg) else e
+        }
+        if (filtered.isEmpty()) return emptyList()
+
+        val cal = java.util.Calendar.getInstance()
+        val todayYear = cal.get(java.util.Calendar.YEAR)
+        val todayDay = cal.get(java.util.Calendar.DAY_OF_YEAR)
+        val yesterdayCal = (cal.clone() as java.util.Calendar).apply { add(java.util.Calendar.DAY_OF_YEAR, -1) }
+        val yYear = yesterdayCal.get(java.util.Calendar.YEAR)
+        val yDay = yesterdayCal.get(java.util.Calendar.DAY_OF_YEAR)
+        val sameYearFmt = java.text.SimpleDateFormat("MMM d", java.util.Locale.US)
+        val otherYearFmt = java.text.SimpleDateFormat("MMM d, yyyy", java.util.Locale.US)
+
+        fun labelFor(ts: Long): String {
+            if (ts <= 0L) return "Recent"
+            val c = java.util.Calendar.getInstance().apply { timeInMillis = ts }
+            val yr = c.get(java.util.Calendar.YEAR)
+            val dy = c.get(java.util.Calendar.DAY_OF_YEAR)
+            return when {
+                yr == todayYear && dy == todayDay -> "Today"
+                yr == yYear && dy == yDay -> "Yesterday"
+                yr == todayYear -> sameYearFmt.format(java.util.Date(ts))
+                else -> otherYearFmt.format(java.util.Date(ts))
+            }
+        }
+
+        val grouped = LinkedHashMap<String, MutableList<HistoryEntry>>()
+        filtered.forEach { e ->
+            grouped.getOrPut(labelFor(e.watchedAtMs)) { mutableListOf() }.add(e)
+        }
+        return grouped.map { (header, items) -> HistorySection(dateHeader = header, entries = items) }
+    }
+
+    private fun loadEntries(p: SharedPreferences): List<HistoryEntry> {
         val raw = p.getString(KEY, null) ?: return emptyList()
         return try {
             val array = JSONArray(raw)
             (0 until array.length()).mapNotNull { i ->
                 val o = array.optJSONObject(i) ?: return@mapNotNull null
                 val id = o.optString("id").ifBlank { return@mapNotNull null }
-                VideoItem(
+                val video = VideoItem(
                     id = id,
                     title = o.optString("title"),
                     channel = o.optString("channel"),
@@ -120,6 +249,20 @@ object WatchHistory {
                     views = o.optLong("views", -1),
                     uploaded = o.optString("uploaded").ifBlank { null },
                 )
+                val isShort = o.optBoolean("isShort", false)
+                val isMusic = o.optBoolean("isMusic", false)
+                val type = when {
+                    isShort -> HistoryEntryType.SHORT
+                    isMusic -> HistoryEntryType.MUSIC
+                    else -> HistoryEntryType.VIDEO
+                }
+                HistoryEntry(
+                    video = video,
+                    watchedPercent = ResumeStore.progress(id),
+                    removeToken = null,
+                    type = type,
+                    watchedAtMs = o.optLong("watchedAtMs", 0L),
+                )
             }
         } catch (e: JSONException) {
             Log.w("Yuno", "watch history unreadable, dropped", e)
@@ -128,11 +271,12 @@ object WatchHistory {
         }
     }
 
-    private fun persist(items: List<VideoItem>) {
+    private fun persistEntries(items: List<HistoryEntry>) {
         val edit = prefs?.edit() ?: return
         if (items.isEmpty()) { edit.remove(KEY).apply(); return }
         val array = JSONArray()
-        items.forEach {
+        items.forEach { e ->
+            val it = e.video
             array.put(
                 JSONObject()
                     .put("id", it.id)
@@ -143,7 +287,10 @@ object WatchHistory {
                     .put("avatar", it.avatar.orEmpty())
                     .put("duration", it.durationSec)
                     .put("views", it.views)
-                    .put("uploaded", it.uploaded.orEmpty()),
+                    .put("uploaded", it.uploaded.orEmpty())
+                    .put("watchedAtMs", e.watchedAtMs)
+                    .put("isShort", e.type == HistoryEntryType.SHORT)
+                    .put("isMusic", e.type == HistoryEntryType.MUSIC),
             )
         }
         edit.putString(KEY, array.toString()).apply()

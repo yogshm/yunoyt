@@ -49,45 +49,51 @@ object MusicSeamlessEngine {
         if (vid == null || !PlayerAudioEngine.isMusicMode) return
 
         lookaheadJob = scope.launch {
-            if (MusicAudioSettings.normalizeVolume) {
-                val hadCached = MusicLoudnessCache.cachedDb(vid) != null
-                if (!hadCached) {
-                    val db = YouTubeMusicApi.ensureTrackLoudnessDb(vid)
-                    if (db != null && activeId == vid && PlayerAudioEngine.isMusicMode) {
-                        withContext(Dispatchers.Main) {
-                            com.yuno.PlayerAudioEngine.onMusicAudioConfigChanged?.invoke()
+            try {
+                if (MusicAudioSettings.normalizeVolume) {
+                    val hadCached = MusicLoudnessCache.cachedDb(vid) != null
+                    if (!hadCached) {
+                        val db = YouTubeMusicApi.ensureTrackLoudnessDb(vid)
+                        if (db != null && activeId == vid && PlayerAudioEngine.isMusicMode) {
+                            withContext(Dispatchers.Main) {
+                                com.yuno.PlayerAudioEngine.onMusicAudioConfigChanged?.invoke()
+                            }
                         }
                     }
                 }
-            }
-            delay(LOOKAHEAD_DELAY_MS)
-            if (!PlayerAudioEngine.isMusicMode || activeId != vid) return@launch
+                delay(LOOKAHEAD_DELAY_MS)
+                if (!PlayerAudioEngine.isMusicMode || activeId != vid) return@launch
 
-            var upcoming = QueueManager.peekUpcoming(2)
-            if (upcoming.isEmpty() && AutoplayEnabled.on) {
-                val radio = YouTubeMusicApi.startRadio(vid).filter { it.videoId != vid }
-                if (radio.isNotEmpty()) {
-                    QueueManager.appendUpcoming(radio.map { it.toQueueItem() })
-                    upcoming = QueueManager.peekUpcoming(2)
-                }
-            }
-            if (upcoming.isEmpty() || activeId != vid || !PlayerAudioEngine.isMusicMode) return@launch
-
-            upcoming.forEach { item ->
-                if (activeId != vid || !PlayerAudioEngine.isMusicMode) return@launch
-                prewarmArtwork(app, item)
-                if (StreamCache.get(item.videoId) == null && BotCheck.waiting == null) {
-                    runCatching {
-                        BotCheck.withoutWaiting(item.videoId) { StreamCache.getOrLoad(item.videoId) }
-                    }.onFailure { e ->
-                        Log.w(TAG, "Lookahead stream pre-resolve skipped for ${item.videoId}", e)
+                var upcoming = QueueManager.peekUpcoming(2)
+                if (upcoming.isEmpty() && AutoplayEnabled.on) {
+                    val radio = runCatching { YouTubeMusicApi.startRadio(vid) }.getOrDefault(emptyList())
+                        .filter { it.videoId != vid }
+                    if (radio.isNotEmpty()) {
+                        QueueManager.appendUpcoming(radio.map { it.toQueueItem() })
+                        upcoming = QueueManager.peekUpcoming(2)
                     }
                 }
-                withContext(Dispatchers.Main) {
-                    if (activeId == vid && PlayerAudioEngine.isMusicMode) {
-                        onLookaheadReady?.invoke(vid)
+                if (upcoming.isEmpty() || activeId != vid || !PlayerAudioEngine.isMusicMode) return@launch
+
+                upcoming.forEach { item ->
+                    if (activeId != vid || !PlayerAudioEngine.isMusicMode) return@launch
+                    prewarmArtwork(app, item)
+                    if (StreamCache.get(item.videoId) == null && BotCheck.waiting == null) {
+                        runCatching {
+                            BotCheck.withoutWaiting(item.videoId) { StreamCache.getOrLoad(item.videoId) }
+                        }.onFailure { e ->
+                            Log.w(TAG, "Lookahead stream pre-resolve skipped for ${item.videoId}", e)
+                        }
+                    }
+                    withContext(Dispatchers.Main) {
+                        if (activeId == vid && PlayerAudioEngine.isMusicMode) {
+                            onLookaheadReady?.invoke(vid)
+                        }
                     }
                 }
+            } catch (t: Throwable) {
+                if (t is kotlinx.coroutines.CancellationException) throw t
+                Log.w(TAG, "Lookahead failed safely for $vid", t)
             }
         }
     }

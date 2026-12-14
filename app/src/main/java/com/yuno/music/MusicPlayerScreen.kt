@@ -528,7 +528,8 @@ fun MusicPlayerScreen(
                     ) {
                         Spacer(Modifier.weight(0.55f))
                         // Interactive Swipe-to-Skip 1200×1200 Square Album Art with adjacent peek
-                        val artDragX = remember(item.id) { Animatable(0f) }
+                        val artDragX = remember { Animatable(0f) }
+                        LaunchedEffect(item.id) { artDragX.snapTo(0f) }
                         var artWidthPx by remember { mutableFloatStateOf(1f) }
                         val nextPeekItem = remember(state.queueItems, state.queueIndex, item.id) { QueueManager.peekNext() }
                         val prevPeekItem = remember(state.queueItems, state.queueIndex, state.hasPrevious, item.id) { QueueManager.peekPrevious() }
@@ -557,19 +558,19 @@ fun MusicPlayerScreen(
                                         val threshold = artWidthPx * 0.28f
                                         val cur = artDragX.value
                                         when {
-                                            (cur < -threshold || velocity < -950f) && (state.hasNext || nextPeekItem != null) -> {
+                                            cur < -threshold || velocity < -950f -> {
                                                 view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                                                 scope.launch {
                                                     artDragX.animateTo(-artWidthPx * 1.12f, tween(130))
-                                                    state.playNextUp()
+                                                    state.skipToNextSong()
                                                     artDragX.snapTo(0f)
                                                 }
                                             }
-                                            (cur > threshold || velocity > 950f) && (state.hasPrevious || prevPeekItem != null) -> {
+                                            cur > threshold || velocity > 950f -> {
                                                 view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                                                 scope.launch {
                                                     artDragX.animateTo(artWidthPx * 1.12f, tween(130))
-                                                    state.playPrevious()
+                                                    state.skipToPreviousSong(fromSwipeGesture = true)
                                                     artDragX.snapTo(0f)
                                                 }
                                             }
@@ -831,7 +832,7 @@ fun MusicPlayerScreen(
                             .size(52.dp)
                             .pressScale(0.86f) {
                                 view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                                state.playPrevious()
+                                state.skipToPreviousSong(fromSwipeGesture = false)
                             },
                         contentAlignment = Alignment.Center,
                     ) {
@@ -876,7 +877,7 @@ fun MusicPlayerScreen(
                             .size(52.dp)
                             .pressScale(0.86f) {
                                 view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                                state.playNextUp()
+                                state.skipToNextSong()
                             },
                         contentAlignment = Alignment.Center,
                     ) {

@@ -25,7 +25,7 @@
         <item quantity="other">Zili açık %1$s kanal</item>
     </plurals>
     <string name="settings_bells_none">Henüz açık zil yok</string>
-<string name="settings_bells_empty">Bir kanalın Abone ol düğmesindeki zili aç, Yuno her yeni videosunu sana haber versin.</string>
+<string name="settings_bells_empty">Bir kanalın Abone ol düğmesindeki zili aç, GYTube her yeni videosunu sana haber versin.</string>
     <string name="settings_bell_line">Her yeni video</string>
     <string name="settings_system_notifications">Android bildirim ayarları</string>
     <string name="settings_system_notifications_line">Ses, titreşim, Rahatsız Etmeyin</string>
@@ -39,7 +39,7 @@
     <string name="settings_source_line">Bir sorun bildir ya da özellik iste</string>
 <string name="settings_crash_title">Çökme raporu</string>
     <string name="settings_crash_saved">Son çökmeden kaydedildi. Paylaşın ve bir GitHub issue\'suna yapıştırın</string>
-    <string name="settings_crash_none">Kayıtlı çökme yok. Android\'in Yuno\'yi son kez nasıl kapattığını paylaşır, bir GitHub issue\'su için</string>
+    <string name="settings_crash_none">Kayıtlı çökme yok. Android\'in GYTube\'yi son kez nasıl kapattığını paylaşır, bir GitHub issue\'su için</string>
     <string name="settings_crash_tile">Çökme raporu kaydedildi</string>
     <string name="settings_crash_share">Çökme raporunu paylaş</string>
     <string name="settings_no_app">Bu telefondaki hiçbir uygulama bunu açamıyor</string>

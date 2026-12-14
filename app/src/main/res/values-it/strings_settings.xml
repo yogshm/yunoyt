@@ -26,7 +26,7 @@
         <item quantity="other">%1$s canali con la campanella attiva</item>
     </plurals>
     <string name="settings_bells_none">Ancora nessuna campanella attiva</string>
-<string name="settings_bells_empty">Attiva la campanella sul pulsante Iscriviti di un canale e Yuno ti avvisa di ogni suo nuovo video.</string>
+<string name="settings_bells_empty">Attiva la campanella sul pulsante Iscriviti di un canale e GYTube ti avvisa di ogni suo nuovo video.</string>
     <string name="settings_bell_line">Ogni nuovo video</string>
     <string name="settings_system_notifications">Impostazioni di notifica di Android</string>
     <string name="settings_system_notifications_line">Suono, vibrazione, Non disturbare</string>
@@ -40,7 +40,7 @@
     <string name="settings_source_line">Segnala un problema o chiedi una funzione</string>
 <string name="settings_crash_title">Rapporto sugli arresti</string>
     <string name="settings_crash_saved">Salvato dall\'ultimo arresto anomalo. Condividilo e incollalo in una issue su GitHub</string>
-    <string name="settings_crash_none">Nessun arresto salvato. Condivide come Android ha chiuso Yuno l\'ultima volta, per una issue su GitHub</string>
+    <string name="settings_crash_none">Nessun arresto salvato. Condivide come Android ha chiuso GYTube l\'ultima volta, per una issue su GitHub</string>
     <string name="settings_crash_tile">Rapporto sugli arresti salvato</string>
     <string name="settings_crash_share">Condividi il rapporto sugli arresti</string>
     <string name="settings_no_app">Nessuna app di questo telefono può aprirlo</string>

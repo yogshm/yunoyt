@@ -119,8 +119,8 @@ fun MusicMiniPlayer(
 
     val latestExpand by rememberUpdatedState(onExpand)
     val latestDismiss by rememberUpdatedState(onDismiss)
-    val latestNext by rememberUpdatedState(state::playNextUp)
-    val latestPrev by rememberUpdatedState(state::playPrevious)
+    val latestNext by rememberUpdatedState { state.skipToNextSong() }
+    val latestPrev by rememberUpdatedState { state.skipToPreviousSong(fromSwipeGesture = true) }
 
     val progress = if (state.durationMs > 0L) {
         (state.positionMs.toFloat() / state.durationMs.toFloat()).coerceIn(0f, 1f)
@@ -304,7 +304,7 @@ fun MusicMiniPlayer(
                     .size(40.dp)
                     .miniPressScale {
                         view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                        state.playNextUp()
+                        state.skipToNextSong()
                     },
                 contentAlignment = Alignment.Center,
             ) {

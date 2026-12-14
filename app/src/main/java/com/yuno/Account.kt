@@ -8,13 +8,16 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
 import kotlin.random.Random
 
 @Immutable
@@ -29,6 +32,36 @@ data class PlaylistChoice(val id: String, val title: String, val contains: Boole
 
 @Immutable
 data class ChannelRef(val id: String, val name: String, val avatar: String?)
+
+enum class HistoryEntryType { VIDEO, SHORT, MUSIC }
+
+enum class HistoryFilter(val label: String) {
+    ALL("All"),
+    VIDEOS("Videos"),
+    SHORTS("Shorts"),
+    MUSIC("Music"),
+}
+
+@Immutable
+data class HistoryEntry(
+    val video: VideoItem,
+    val watchedPercent: Float? = null,
+    val removeToken: String? = null,
+    val type: HistoryEntryType = HistoryEntryType.VIDEO,
+    val watchedAtMs: Long = 0L,
+)
+
+@Immutable
+data class HistorySection(
+    val dateHeader: String,
+    val entries: List<HistoryEntry>,
+)
+
+@Immutable
+data class HistoryPage(
+    val sections: List<HistorySection>,
+    val continuation: String? = null,
+)
 
 /**
  * One page of a feed plus the token for the next page, if any. [chips]: the category chips
@@ -383,6 +416,53 @@ object InnerTube {
     private const val BASE = "https://www.youtube.com/youtubei/v1/"
     private val JSON_TYPE = "application/json".toMediaType()
 
+    /** Isolated authenticated OkHttpClient for Watch History (`FEhistory`, `feedback`, `stats/playback`, `stats/watchtime`) — never touches Net.kt. */
+    private val historyHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectionPool(ConnectionPool(4, 3, TimeUnit.MINUTES))
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private fun postAuthenticatedHistory(endpoint: String, body: JSONObject): JSONObject {
+        val auth = Account.authorization() ?: throw NotSignedInException()
+        val cookie = Account.cookieHeader()
+        body.put(
+            "context",
+            JSONObject().put(
+                "client",
+                JSONObject()
+                    .put("clientName", "WEB")
+                    .put("clientVersion", Account.clientVersion())
+                    .put("hl", "en")
+                    .put("gl", "US")
+                    .apply { Account.visitorData()?.let { put("visitorData", it) } },
+            ),
+        )
+        val request = Request.Builder()
+            .url("$BASE$endpoint?prettyPrint=false")
+            .post(body.toString().toRequestBody(JSON_TYPE))
+            .header("User-Agent", Net.USER_AGENT)
+            .header("Cookie", cookie)
+            .header("Authorization", auth)
+            .header("Origin", Account.ORIGIN)
+            .header("X-Origin", Account.ORIGIN)
+            .header("Referer", Account.ORIGIN + "/")
+            .header("X-Goog-AuthUser", "0")
+            .header("X-Youtube-Client-Name", "1")
+            .header("X-Youtube-Client-Version", Account.clientVersion())
+            .apply { Account.visitorData()?.let { header("X-Goog-Visitor-Id", it) } }
+            .build()
+        historyHttpClient.newCall(request).execute().use { r ->
+            Account.absorbSetCookies(r.headers("Set-Cookie"))
+            val text = r.body?.string().orEmpty()
+            if (!r.isSuccessful) throw YouTubeRefusedException(r.code)
+            return JSONObject(text)
+        }
+    }
+
     /** Signed in when there's a session, otherwise anonymous (public pages like channels). */
     internal fun postAny(endpoint: String, body: JSONObject): JSONObject =
         if (Account.signedIn) post(endpoint, body) else post(endpoint, body, anonymous = true)
@@ -598,7 +678,38 @@ object InnerTube {
         val body = if (next != null) JSONObject().put("continuation", next) else JSONObject().put("browseId", "FEsubscriptions")
         parseSubscriptionsFeed(post("browse", body))
     }
-    suspend fun history(next: String? = null) = browse("FEhistory", next)
+    /**
+     * Fetches date-grouped YouTube Watch History (`FEhistory`) with support for search [query]
+     * and infinite-scroll [continuation] via [InnerTube]'s isolated authenticated client.
+     */
+    suspend fun fetchHistory(query: String? = null, continuation: String? = null): HistoryPage = withContext(Dispatchers.IO) {
+        val body = when {
+            !continuation.isNullOrBlank() -> JSONObject().put("continuation", continuation)
+            !query.isNullOrBlank() -> JSONObject().put("browseId", "FEhistory").put("query", query.trim())
+            else -> JSONObject().put("browseId", "FEhistory")
+        }
+        parseHistoryPage(postAuthenticatedHistory("browse", body))
+    }
+
+    suspend fun fetchHistoryContinuation(token: String): HistoryPage = fetchHistory(continuation = token)
+
+    /** Removes a single item from the signed-in YouTube Watch History via `youtubei/v1/feedback`. */
+    suspend fun removeFromWatchHistory(feedbackToken: String): Boolean = withContext(Dispatchers.IO) {
+        if (feedbackToken.isBlank() || !Account.signedIn) return@withContext false
+        val answer = postAuthenticatedHistory(
+            "feedback",
+            JSONObject()
+                .put("feedbackTokens", JSONArray().put(feedbackToken))
+                .put("isFeedbackTokenUnencrypted", false)
+                .put("shouldMerge", false),
+        )
+        answer.optJSONArray("feedbackResponses")?.optJSONObject(0)?.optBoolean("isProcessed", true) ?: true
+    }
+
+    suspend fun history(next: String? = null): FeedPage {
+        val page = fetchHistory(continuation = next)
+        return FeedPage(page.sections.flatMap { s -> s.entries.map { it.video } }, page.continuation)
+    }
 
     /**
      * One page of search. Filters and sorting ride in [params] (Flow's `videoSearch`); paging rides
@@ -1504,54 +1615,89 @@ object InnerTube {
         answer.optString("playlistId").ifBlank { throw IOException("YouTube didn't create the playlist") }
     }
 
-    /** One video being watched: the tracking URL for its watch-time pings. */
-    class WatchSession(val videoId: String, val watchtimeUrl: String, val cpn: String)
+    /** One video being watched: the tracking URLs for playback & watch-time pings. */
+    class WatchSession(
+        val videoId: String,
+        val watchtimeUrl: String,
+        val cpn: String,
+        val playbackUrl: String? = null,
+    )
 
     /**
-     * Starts watching [videoId] on the account, as the web player does: fetch the signed-in
-     * player response and ping its playback URL, which puts the video in watch history.
-     * Returns the session for [pingWatchtime], or null if YouTube gave no tracking URLs.
+     * Resolves signed-in `playbackTracking` (`videostatsPlaybackUrl` + `videostatsWatchtimeUrl`)
+     * over the isolated authenticated client without blocking or altering [Net].
      */
-    fun startWatch(videoId: String): WatchSession? {
-        val tracking = post("player", JSONObject().put("videoId", videoId)).optJSONObject("playbackTracking") ?: return null
+    fun resolveWatchSession(videoId: String): WatchSession? {
+        if (!Account.signedIn || videoId.isBlank()) return null
+        val tracking = postAuthenticatedHistory("player", JSONObject().put("videoId", videoId))
+            .optJSONObject("playbackTracking") ?: return null
         val cpn = (1..16).map { CPN_ALPHABET[Random.nextInt(CPN_ALPHABET.length)] }.joinToString("")
-        tracking.optJSONObject("videostatsPlaybackUrl")?.optString("baseUrl")?.ifBlank { null }?.let { base ->
-            ping(base, "ver=2&cpn=$cpn")
-        }
+        val playbackUrl = tracking.optJSONObject("videostatsPlaybackUrl")?.optString("baseUrl")?.ifBlank { null }
         val watchtime = tracking.optJSONObject("videostatsWatchtimeUrl")?.optString("baseUrl")?.ifBlank { null } ?: return null
-        return WatchSession(videoId, watchtime, cpn)
+        return WatchSession(videoId = videoId, watchtimeUrl = watchtime, cpn = cpn, playbackUrl = playbackUrl)
+    }
+
+    /** Fires `stats/playback` once actual playback passes the >2s start threshold. */
+    fun pingPlaybackStart(session: WatchSession) {
+        val base = session.playbackUrl ?: return
+        val query = "ver=2&cpn=${session.cpn}&c=WEB&cver=${Account.clientVersion()}&hl=en_US&cr=US&el=detailpage"
+        ping(base, query)
+    }
+
+    /** Convenience wrapper for legacy callers: resolves and immediately fires `stats/playback`. */
+    fun startWatch(videoId: String): WatchSession? {
+        val s = resolveWatchSession(videoId) ?: return null
+        pingPlaybackStart(s)
+        return s
     }
 
     /**
      * Reports what was played since the last ping: the stretches of the video ([starts] →
-     * [ends], seconds), where playback is now ([positionSec]) and how long the session has
-     * run ([elapsedSec]). The same parameters the web player sends; YouTube's
-     * recommendations are built on this watch time.
+     * [ends], seconds), where playback is now ([positionSec]), total duration ([durationSec])
+     * and how long the session has run ([elapsedSec]).
      */
-    fun pingWatchtime(session: WatchSession, positionSec: Double, starts: List<Double>, ends: List<Double>, playing: Boolean, elapsedSec: Double, final: Boolean) {
+    fun pingWatchtime(
+        session: WatchSession,
+        positionSec: Double,
+        starts: List<Double>,
+        ends: List<Double>,
+        playing: Boolean,
+        elapsedSec: Double,
+        final: Boolean,
+        durationSec: Double = 0.0,
+    ) {
         fun f(x: Double) = String.format(java.util.Locale.US, "%.3f", x)
         val rt = f(elapsedSec)
         val query = buildString {
             append("ver=2&cpn=").append(session.cpn)
             append("&cmt=").append(f(positionSec))
+            if (durationSec > 0.0) append("&len=").append(f(durationSec))
             append("&st=").append(starts.joinToString(",") { f(it) })
             append("&et=").append(ends.joinToString(",") { f(it) })
             append("&state=").append(if (playing) "playing" else "paused")
             append("&rt=").append(rt).append("&rtn=").append(rt).append("&rti=").append(elapsedSec.toInt())
             append("&lact=").append(Random.nextInt(800, 4000))
             append("&volume=100&muted=0&fs=0&hl=en_US&cr=US&c=WEB&cver=").append(Account.clientVersion())
+            append("&el=detailpage")
             if (final) append("&final=1")
         }
         ping(session.watchtimeUrl, query)
     }
 
     private fun ping(base: String, query: String) {
+        val auth = Account.authorization()
         val request = Request.Builder().url(base + (if ('?' in base) "&" else "?") + query)
             .header("User-Agent", Net.USER_AGENT)
             .header("Cookie", Account.cookieHeader())
+            .apply { if (auth != null) header("Authorization", auth) }
+            .header("Origin", Account.ORIGIN)
+            .header("X-Origin", Account.ORIGIN)
             .header("Referer", Account.ORIGIN + "/")
+            .header("X-Goog-AuthUser", "0")
+            .header("X-Youtube-Client-Name", "1")
+            .header("X-Youtube-Client-Version", Account.clientVersion())
             .build()
-        Net.client.newCall(request).execute().use { r ->
+        historyHttpClient.newCall(request).execute().use { r ->
             Account.absorbSetCookies(r.headers("Set-Cookie"))
             if (!r.isSuccessful) throw IOException("stats ping ${r.code}")
         }
@@ -2175,6 +2321,320 @@ object InnerTube {
         walk { key, obj -> if (token == null && key == "continuationCommand") token = obj.optString("token").ifBlank { null } }
         return token
     }
+
+    // ── Watch History (FEhistory) parser ──────────────────────────────────────
+
+    internal fun parseHistoryPage(root: JSONObject): HistoryPage {
+        val sections = mutableListOf<HistorySection>()
+        val seenIds = HashSet<String>()
+        var nextToken: String? = null
+
+        val sectionContainers = mutableListOf<JSONObject>()
+        val contents = root.optJSONObject("contents")
+        val twoColTabs = contents?.optJSONObject("twoColumnBrowseResultsRenderer")?.optJSONArray("tabs")
+        val singleColTabs = contents?.optJSONObject("singleColumnBrowseResultsRenderer")?.optJSONArray("tabs")
+        val tabs = twoColTabs ?: singleColTabs
+        if (tabs != null) {
+            var activeTabContent: JSONObject? = null
+            for (i in 0 until tabs.length()) {
+                val tab = tabs.optJSONObject(i)?.optJSONObject("tabRenderer") ?: continue
+                if (tab.optBoolean("selected", false)) {
+                    activeTabContent = tab.optJSONObject("content")
+                    break
+                }
+                if (activeTabContent == null && tab.has("content")) {
+                    activeTabContent = tab.optJSONObject("content")
+                }
+            }
+            activeTabContent?.optJSONObject("sectionListRenderer")?.optJSONArray("contents")?.let { arr ->
+                for (i in 0 until arr.length()) arr.optJSONObject(i)?.let(sectionContainers::add)
+            }
+        }
+        if (sectionContainers.isEmpty()) {
+            contents?.optJSONObject("sectionListRenderer")?.optJSONArray("contents")?.let { arr ->
+                for (i in 0 until arr.length()) arr.optJSONObject(i)?.let(sectionContainers::add)
+            }
+        }
+        val received = root.optJSONArray("onResponseReceivedActions")
+            ?: root.optJSONArray("onResponseReceivedEndpoints")
+        if (received != null) {
+            for (i in 0 until received.length()) {
+                val action = received.optJSONObject(i) ?: continue
+                val items = action.optJSONObject("appendContinuationItemsAction")?.optJSONArray("continuationItems")
+                    ?: action.optJSONObject("reloadContinuationItemsCommand")?.optJSONArray("continuationItems")
+                    ?: continue
+                for (j in 0 until items.length()) items.optJSONObject(j)?.let(sectionContainers::add)
+            }
+        }
+
+        val pendingNoHeaderEntries = mutableListOf<HistoryEntry>()
+        sectionContainers.forEach { container ->
+            container.historyContinuationToken()?.let { if (nextToken == null) nextToken = it }
+            val sectionObj = container.optJSONObject("itemSectionRenderer")
+            if (sectionObj == null) {
+                parseHistoryNode(container, seenIds, onToken = { if (nextToken == null) nextToken = it })
+                    .takeIf { it.isNotEmpty() }
+                    ?.let(pendingNoHeaderEntries::addAll)
+                return@forEach
+            }
+            val rawHeader = sectionObj.optJSONObject("header")
+                ?.optJSONObject("itemSectionHeaderRenderer")
+                ?.let { h -> h.text("title") ?: h.optJSONObject("title")?.collectStrings("text")?.firstOrNull() }
+                ?.trim()
+                .orEmpty()
+            val arr = sectionObj.optJSONArray("contents") ?: return@forEach
+            val parsedEntries = mutableListOf<HistoryEntry>()
+            for (i in 0 until arr.length()) {
+                val node = arr.optJSONObject(i) ?: continue
+                runCatching {
+                    parsedEntries += parseHistoryNode(node, seenIds) { tok ->
+                        if (nextToken == null) nextToken = tok
+                    }
+                }
+            }
+            if (parsedEntries.isNotEmpty()) {
+                if (rawHeader.isBlank() && sections.isNotEmpty()) {
+                    val last = sections.removeAt(sections.lastIndex)
+                    sections += last.copy(entries = last.entries + parsedEntries)
+                } else {
+                    sections += HistorySection(
+                        dateHeader = rawHeader.ifBlank { "Recent" },
+                        entries = parsedEntries,
+                    )
+                }
+            }
+        }
+
+        if (pendingNoHeaderEntries.isNotEmpty()) {
+            if (sections.isNotEmpty()) {
+                val last = sections.removeAt(sections.lastIndex)
+                sections += last.copy(entries = last.entries + pendingNoHeaderEntries)
+            } else {
+                sections += HistorySection(dateHeader = "", entries = pendingNoHeaderEntries)
+            }
+        }
+
+        // Clean fallback continuation scan if sections omitted outer continuation wrapper
+        if (nextToken == null) {
+            root.walk { key, obj ->
+                if (nextToken == null && (key == "continuationItemRenderer" || key == "continuationItemViewModel")) {
+                    nextToken = obj.optJSONObject("continuationEndpoint")
+                        ?.optJSONObject("continuationCommand")
+                        ?.optString("token")
+                        ?.ifBlank { null }
+                        ?: obj.collectStrings("token").firstOrNull()
+                }
+            }
+        }
+        return HistoryPage(sections = sections, continuation = nextToken)
+    }
+
+    private fun JSONObject.historyContinuationToken(): String? =
+        optJSONObject("continuationItemRenderer")
+            ?.optJSONObject("continuationEndpoint")
+            ?.optJSONObject("continuationCommand")
+            ?.optString("token")
+            ?.ifBlank { null }
+            ?: optJSONObject("continuationItemViewModel")?.collectStrings("token")?.firstOrNull()
+
+    private fun parseHistoryNode(
+        node: JSONObject,
+        seenIds: MutableSet<String>,
+        onToken: (String) -> Unit,
+    ): List<HistoryEntry> {
+        node.historyContinuationToken()?.let { onToken(it); return emptyList() }
+        val out = mutableListOf<HistoryEntry>()
+
+        fun addUnique(entry: HistoryEntry?) {
+            if (entry != null && seenIds.add(entry.video.id)) out += entry
+        }
+
+        node.optJSONObject("reelShelfRenderer")?.let { shelf ->
+            val items = shelf.optJSONArray("items") ?: shelf.optJSONArray("contents")
+            if (items != null) {
+                for (i in 0 until items.length()) {
+                    val sObj = items.optJSONObject(i) ?: continue
+                    val target = sObj.optJSONObject("shortsLockupViewModel")
+                        ?: sObj.optJSONObject("reelItemRenderer")
+                        ?: sObj
+                    parseHistoryShort(target)?.let(::addUnique)
+                }
+            }
+            return out
+        }
+
+        (node.optJSONObject("gridShelfViewModel") ?: node.optJSONObject("richShelfRenderer"))?.let { shelf ->
+            shelf.walk { key, obj ->
+                when (key) {
+                    "shortsLockupViewModel", "reelItemRenderer" -> parseHistoryShort(obj)?.let(::addUnique)
+                    "lockupViewModel" -> parseHistoryLockup(obj)?.let(::addUnique)
+                    "videoRenderer", "compactVideoRenderer", "gridVideoRenderer" -> parseHistoryLegacyVideo(obj)?.let(::addUnique)
+                }
+            }
+            return out
+        }
+
+        (node.optJSONObject("shortsLockupViewModel") ?: node.optJSONObject("reelItemRenderer"))?.let { sObj ->
+            parseHistoryShort(sObj)?.let(::addUnique)
+            return out
+        }
+
+        (node.optJSONObject("videoRenderer")
+            ?: node.optJSONObject("compactVideoRenderer")
+            ?: node.optJSONObject("gridVideoRenderer"))?.let { vObj ->
+            parseHistoryLegacyVideo(vObj)?.let(::addUnique)
+            return out
+        }
+
+        node.optJSONObject("lockupViewModel")?.let { lObj ->
+            parseHistoryLockup(lObj)?.let(::addUnique)
+            return out
+        }
+
+        // Handle wrapper nodes such as richItemRenderer / elementRenderer safely.
+        val nestedContent = node.optJSONObject("richItemRenderer")?.optJSONObject("content") ?: node
+        nestedContent.walk { key, obj ->
+            when (key) {
+                "shortsLockupViewModel", "reelItemRenderer" -> parseHistoryShort(obj)?.let(::addUnique)
+                "lockupViewModel" -> parseHistoryLockup(obj)?.let(::addUnique)
+                "videoRenderer", "compactVideoRenderer", "gridVideoRenderer" -> parseHistoryLegacyVideo(obj)?.let(::addUnique)
+            }
+        }
+        return out
+    }
+
+    private fun parseHistoryLegacyVideo(obj: JSONObject): HistoryEntry? {
+        if (isMembersOnly(obj) || isMovie(obj)) return null
+        val item = parseVideoRenderer(obj) ?: return null
+        val pct = extractLegacyResumePercent(obj)
+        val removeToken = extractHistoryRemoveToken(obj)
+        val url = obj.optJSONObject("navigationEndpoint")
+            ?.optJSONObject("commandMetadata")
+            ?.optJSONObject("webCommandMetadata")
+            ?.optString("url")
+            .orEmpty()
+        val isShort = obj.optJSONObject("navigationEndpoint")?.has("reelWatchEndpoint") == true ||
+            url.contains("/shorts/")
+        val isMusic = item.channel.endsWith(" - Topic")
+        val type = when {
+            isShort -> HistoryEntryType.SHORT
+            isMusic -> HistoryEntryType.MUSIC
+            else -> HistoryEntryType.VIDEO
+        }
+        return HistoryEntry(video = item, watchedPercent = pct, removeToken = removeToken, type = type)
+    }
+
+    private fun parseHistoryLockup(obj: JSONObject): HistoryEntry? {
+        val ct = obj.optString("contentType")
+        val id = obj.optString("contentId")
+        val isVideoOrShort = ct == "LOCKUP_CONTENT_TYPE_VIDEO" ||
+            ct == "LOCKUP_CONTENT_TYPE_SHORT" ||
+            (ct.isEmpty() && id.length == 11)
+        if (!isVideoOrShort || isMembersOnly(obj) || isMovie(obj)) return null
+        val base = parseLockup(obj) ?: return null
+        val thumbFromModel = obj.optJSONObject("contentImage")
+            ?.optJSONObject("thumbnailViewModel")
+            ?.optJSONObject("image")
+            ?.optJSONArray("sources")
+            ?.widestSourceUrl()
+            ?.let(::absoluteUrl)
+        val item = if (!thumbFromModel.isNullOrBlank() && base.thumbnail.isNullOrBlank()) {
+            base.copy(thumbnail = thumbFromModel)
+        } else {
+            base
+        }
+        val pct = extractLockupResumePercent(obj) ?: extractLegacyResumePercent(obj)
+        val removeToken = extractHistoryRemoveToken(obj)
+        val hasReelTap = obj.findObject("reelWatchEndpoint") != null ||
+            obj.collectStrings("url").any { it.contains("/shorts/") }
+        val isShort = ct == "LOCKUP_CONTENT_TYPE_SHORT" || hasReelTap
+        val isMusic = item.channel.endsWith(" - Topic")
+        val type = when {
+            isShort -> HistoryEntryType.SHORT
+            isMusic -> HistoryEntryType.MUSIC
+            else -> HistoryEntryType.VIDEO
+        }
+        return HistoryEntry(video = item, watchedPercent = pct, removeToken = removeToken, type = type)
+    }
+
+    private fun parseHistoryShort(obj: JSONObject): HistoryEntry? {
+        val item = parseShortLockup(obj) ?: return null
+        val removeToken = extractHistoryRemoveToken(obj)
+        return HistoryEntry(
+            video = item,
+            watchedPercent = null,
+            removeToken = removeToken,
+            type = HistoryEntryType.SHORT,
+        )
+    }
+
+    private fun extractLegacyResumePercent(obj: JSONObject): Float? {
+        val overlays = obj.optJSONArray("thumbnailOverlays") ?: return null
+        for (i in 0 until overlays.length()) {
+            val resume = overlays.optJSONObject(i)?.optJSONObject("thumbnailOverlayResumePlaybackRenderer") ?: continue
+            val pct = resume.optDouble("percentDurationWatched", -1.0)
+            if (pct >= 0.0) return (pct / 100.0).toFloat().coerceIn(0f, 1f)
+        }
+        return null
+    }
+
+    private fun extractLockupResumePercent(obj: JSONObject): Float? {
+        var found: Float? = null
+        (obj.optJSONObject("contentImage") ?: obj).walk { key, node ->
+            if (found == null && key == "thumbnailOverlayProgressBarViewModel") {
+                val pct = node.optDouble("startPercent", -1.0)
+                if (pct >= 0.0) found = (pct / 100.0).toFloat().coerceIn(0f, 1f)
+            }
+        }
+        return found
+    }
+
+    /** Finds `removeFromWatchHistory` feedbackToken from topLevelButtons, overflow menus, or buttonViewModels. */
+    private fun extractHistoryRemoveToken(obj: JSONObject): String? {
+        var token: String? = null
+        obj.walk { key, item ->
+            if (token != null) return@walk
+            when (key) {
+                "buttonRenderer" -> {
+                    val icon = item.optJSONObject("icon")?.optString("iconType").orEmpty()
+                    val tooltip = item.optString("tooltip").ifBlank {
+                        item.optJSONObject("accessibility")?.optString("label").orEmpty()
+                    }
+                    val fb = item.optJSONObject("serviceEndpoint")?.optJSONObject("feedbackEndpoint")?.optString("feedbackToken")?.ifBlank { null }
+                    if (fb != null && (icon in HISTORY_DELETE_ICONS || tooltip.contains("history", ignoreCase = true) || tooltip.contains("remove", ignoreCase = true))) {
+                        token = fb
+                    }
+                }
+                "buttonViewModel" -> {
+                    val icon = item.optString("iconName")
+                    val acc = item.optString("accessibilityText").ifBlank { item.optString("title") }
+                    val fb = item.optJSONObject("onTap")?.findObject("feedbackEndpoint")?.optString("feedbackToken")?.ifBlank { null }
+                    if (fb != null && (icon in HISTORY_DELETE_ICONS || acc.contains("history", ignoreCase = true) || acc.contains("remove", ignoreCase = true))) {
+                        token = fb
+                    }
+                }
+                "menuServiceItemRenderer" -> {
+                    val label = item.text("text").orEmpty()
+                    val icon = item.optJSONObject("icon")?.optString("iconType").orEmpty()
+                    val fb = item.optJSONObject("serviceEndpoint")?.optJSONObject("feedbackEndpoint")?.optString("feedbackToken")?.ifBlank { null }
+                    if (fb != null && (icon in HISTORY_DELETE_ICONS || label.contains("watch history", ignoreCase = true) || label.contains("remove from history", ignoreCase = true))) {
+                        token = fb
+                    }
+                }
+                "listItemViewModel" -> {
+                    val label = item.optJSONObject("title")?.optString("content").orEmpty()
+                    val icon = item.optJSONObject("leadingImage")?.collectStrings("imageName")?.firstOrNull().orEmpty()
+                    val fb = item.optJSONObject("rendererContext")?.findObject("feedbackEndpoint")?.optString("feedbackToken")?.ifBlank { null }
+                    if (fb != null && (icon in HISTORY_DELETE_ICONS || label.contains("watch history", ignoreCase = true) || label.contains("remove from history", ignoreCase = true))) {
+                        token = fb
+                    }
+                }
+            }
+        }
+        return token
+    }
+
+    private val HISTORY_DELETE_ICONS = setOf("DELETE", "TRASH", "CLOSE", "REMOVE_FROM_HISTORY")
 }
 
 // ── JSON helpers ───────────────────────────────────────────────────────────────

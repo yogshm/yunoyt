@@ -59,6 +59,7 @@ import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PlaylistPlay
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DoNotDisturbOn
 import androidx.compose.material.icons.rounded.RemoveCircleOutline
 import androidx.compose.material.icons.rounded.WatchLater
@@ -118,7 +119,12 @@ import com.yuno.icons.SfIcons
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun VideoOptionsSheet(video: VideoItem, player: PlayerState, onDismiss: () -> Unit) {
+fun VideoOptionsSheet(
+    video: VideoItem,
+    player: PlayerState,
+    onDismiss: () -> Unit,
+    onRemoveFromHistory: ((VideoItem) -> Unit)? = null,
+) {
     val c = MaterialTheme.colorScheme
     val context = LocalContext.current
     ModalBottomSheet(
@@ -152,6 +158,12 @@ fun VideoOptionsSheet(video: VideoItem, player: PlayerState, onDismiss: () -> Un
         OptionRow(Icons.Rounded.Share, stringResource(R.string.ui_share)) {
             shareLink(context, "https://youtu.be/${video.id}", video.title)
             onDismiss()
+        }
+        onRemoveFromHistory?.let { remove ->
+            OptionRow(Icons.Rounded.DeleteOutline, "Remove from watch history") {
+                remove(video)
+                onDismiss()
+            }
         }
         video.feedback?.notInterested?.let {
             OptionRow(Icons.Rounded.DoNotDisturbOn, stringResource(R.string.ui_not_interested)) { player.notInterested(video); onDismiss() }

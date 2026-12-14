@@ -38,7 +38,7 @@
         <item quantity="other">%1$s channels with the bell on</item>
     </plurals>
     <string name="settings_bells_none">No bells on yet</string>
-<string name="settings_bells_empty">Ring the bell on a channel\'s Subscribe button and Yuno tells you about each of its new videos.</string>
+<string name="settings_bells_empty">Ring the bell on a channel\'s Subscribe button and GYTube tells you about each of its new videos.</string>
     <string name="settings_bell_line">Every new video</string>
     <string name="settings_system_notifications">Android notification settings</string>
     <string name="settings_system_notifications_line">Sound, vibration, Do Not Disturb</string>
@@ -55,7 +55,7 @@
 <!-- Settings › About: the crash report (GitHub #55), shared to paste into an issue. -->
     <string name="settings_crash_title">Crash report</string>
     <string name="settings_crash_saved">Saved from the last crash. Share it and paste it into a GitHub issue</string>
-    <string name="settings_crash_none">No crash saved. Shares how Android last closed Yuno, for a GitHub issue</string>
+    <string name="settings_crash_none">No crash saved. Shares how Android last closed GYTube, for a GitHub issue</string>
     <string name="settings_crash_tile">Crash report saved</string>
     <string name="settings_crash_share">Share crash report</string>
     <string name="settings_no_app">No app on this phone can open that</string>

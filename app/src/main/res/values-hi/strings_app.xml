@@ -31,7 +31,7 @@
     <!-- Notification channel name (Android Settings › Notifications). -->
     <string name="app_update_channel">ऐप अपडेट</string>
     <!-- Notification after the app updated itself, %1$s is the version ("0.5.79"). -->
-<string name="app_updated_title">Yuno को %1$s पर अपडेट किया गया</string>
+<string name="app_updated_title">GYTube को %1$s पर अपडेट किया गया</string>
     <string name="app_updated_text">खोलने के लिए टैप करें</string>
 
     <!-- The Subscribe button (player and channel page). Short: shares a row with the bell key. -->
@@ -48,9 +48,9 @@
     <string name="app_bell_off_message_unnamed">इस चैनल की सूचनाएं बंद हैं</string>
     <string name="app_bell_failed">घंटी की सेटिंग नहीं बदली जा सकी.</string>
     <!-- Notifications were refused when asked (Android 13+). -->
-<string name="app_bell_allow_notifications">घंटी इस्तेमाल करने के लिए Yuno की सूचनाओं को अनुमति दें.</string>
+<string name="app_bell_allow_notifications">घंटी इस्तेमाल करने के लिए GYTube की सूचनाओं को अनुमति दें.</string>
     <!-- Notifications are off in Android's settings; the settings page opens next. -->
-    <string name="app_bell_turn_on_notifications">घंटी इस्तेमाल करने के लिए Yuno की सूचनाएं चालू करें.</string>
+    <string name="app_bell_turn_on_notifications">घंटी इस्तेमाल करने के लिए GYTube की सूचनाएं चालू करें.</string>
 
     <!-- Notification channel for new videos from channels with the bell on (Android Settings › Notifications). -->
     <string name="app_new_videos_channel">नए वीडियो</string>

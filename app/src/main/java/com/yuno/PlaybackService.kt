@@ -72,6 +72,12 @@ class PlaybackService : MediaSessionService() {
 
     override fun onCreate() {
         super.onCreate()
+        setMediaNotificationProvider(
+            androidx.media3.session.DefaultMediaNotificationProvider.Builder(this)
+                .setChannelName(R.string.gytube_playback_channel)
+                .build()
+                .apply { setSmallIcon(R.drawable.ic_stat_yuno) },
+        )
         val bandwidthMeter = DefaultBandwidthMeter.Builder(this)
             .setInitialBitrateEstimate(C.NETWORK_TYPE_WIFI, 10_000_000L)
             .setInitialBitrateEstimate(C.NETWORK_TYPE_5G_NSA, 10_000_000L)
@@ -175,7 +181,12 @@ class PlaybackService : MediaSessionService() {
             sleepTimer = it
             SleepTimer.onChanged = { it.sync() }
         }
-        val preloader = QueuePreloader(this, activeDeckProvider, resolver).also {
+        val preloader = QueuePreloader(
+            context = this,
+            getPlayer = activeDeckProvider,
+            io = resolver,
+            cancelCrossfade = { crossfadeController?.cancelForImmediateJump() },
+        ).also {
             queuePreloader = it
         }
         lateinit var crossfade: com.yuno.music.MusicCrossfadeController
@@ -258,6 +269,12 @@ class PlaybackService : MediaSessionService() {
         PlayerAudioEngine.onMusicModeChanged = { isMusic ->
             mainHandler.post { crossfade.onMusicModeChanged(isMusic) }
         }
+        PlayerAudioEngine.onMusicCrossfadeTo = { item ->
+            crossfade.crossfadeToResolved(item)
+        }
+        PlayerAudioEngine.onMusicCancelCrossfade = {
+            crossfade.cancelForImmediateJump()
+        }
         val forwarder = AutoplayForwardingPlayer(player, preloader, crossfade)
         sessionPlayer = forwarder
         AutoplayEnabled.onChanged = { sessionPlayer?.notifyCommandsChanged() }
@@ -302,6 +319,8 @@ class PlaybackService : MediaSessionService() {
         PlayerAudioEngine.onBoostChanged = null
         PlayerAudioEngine.onMusicAudioConfigChanged = null
         PlayerAudioEngine.onMusicModeChanged = null
+        PlayerAudioEngine.onMusicCrossfadeTo = null
+        PlayerAudioEngine.onMusicCancelCrossfade = null
         PlayerAudioEngine.setUltraBoostMb(0)
         com.yuno.music.MusicSeamlessEngine.onLookaheadReady = null
         SleepTimer.onChanged = null
@@ -660,108 +679,46 @@ private class StreamRecoverer(
 @OptIn(UnstableApi::class)
 private class WatchTimeReporter(private val getPlayer: () -> ExoPlayer) : Player.Listener {
     private val player: ExoPlayer get() = getPlayer()
-    private val main = Handler(Looper.getMainLooper())
-    private val io = Executors.newSingleThreadExecutor()
-    private var videoId: String? = null
-    private var session: InnerTube.WatchSession? = null
-    private var startedAt = 0L
-    /** Stretches played since the last ping, in seconds of the video. */
-    private val starts = ArrayList<Double>()
-    private val ends = ArrayList<Double>()
-    /** Where the stretch being played began (ms); null while not playing. */
-    private var stretchFrom: Long? = null
-    private var pings = 0
-    private val tick = Runnable { onTick() }
+    private val reporter = HistorySyncReporter().apply {
+        attachPositionProviders(
+            positionMs = { player.currentPosition.coerceAtLeast(0L) },
+            durationMs = { player.duration.takeIf { it > 0 && it != C.TIME_UNSET } ?: 0L },
+        )
+    }
 
     override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
         val id = mediaItem?.mediaId?.ifBlank { null }
-        // Fresh links for the same video (StreamRecoverer) are the same viewing.
-        if (id == videoId) return
-        finish()
-        videoId = id
-        if (id == null || !Account.signedIn) return
-        startedAt = android.os.SystemClock.elapsedRealtime()
-        if (player.isPlaying) startStretch()
-        io.execute {
-            val started = runCatching { InnerTube.startWatch(id) }
-                .onFailure { Log.w("Yuno", "watch start for $id", it) }.getOrNull()
-            main.post { if (videoId == id) session = started }
-        }
+        val dur = player.duration.takeIf { it > 0 && it != C.TIME_UNSET } ?: 0L
+        reporter.onTrackStarted(id, dur, player.isPlaying, player.currentPosition)
     }
 
     override fun onIsPlayingChanged(isPlaying: Boolean) {
-        if (videoId == null || !Account.signedIn) return
-        if (isPlaying) {
-            startStretch()
-        } else {
-            endStretch(player.currentPosition)
-            send(playing = false, final = false)
-        }
+        val dur = player.duration.takeIf { it > 0 && it != C.TIME_UNSET } ?: 0L
+        reporter.onPlayingChanged(isPlaying, player.currentPosition, dur)
     }
 
-    override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
-        if (stretchFrom == null) return
-        endStretch(oldPosition.positionMs)
-        // A seek within the video starts a new stretch; moving to another video waits for it.
-        if (oldPosition.mediaItemIndex == newPosition.mediaItemIndex && player.isPlaying) stretchFrom = newPosition.positionMs
+    override fun onPositionDiscontinuity(
+        oldPosition: Player.PositionInfo,
+        newPosition: Player.PositionInfo,
+        reason: Int,
+    ) {
+        val sameItem = oldPosition.mediaItemIndex == newPosition.mediaItemIndex &&
+            oldPosition.mediaItem?.mediaId == newPosition.mediaItem?.mediaId
+        reporter.onPositionDiscontinuity(oldPosition.positionMs, newPosition.positionMs, sameItem)
+    }
+
+    override fun onPlaybackStateChanged(playbackState: Int) {
+        if (playbackState == Player.STATE_ENDED) {
+            val dur = player.duration.takeIf { it > 0 && it != C.TIME_UNSET } ?: 0L
+            val pos = if (dur > 0L) dur else player.currentPosition.coerceAtLeast(0L)
+            reporter.finishCurrent(pos, dur)
+        }
     }
 
     /** The video is over for this session (moved on, closed, service ending): last ping. */
     fun finish() {
-        main.removeCallbacks(tick)
-        if (stretchFrom != null && player.currentMediaItem?.mediaId == videoId) endStretch(player.currentPosition)
-        stretchFrom = null
-        send(playing = false, final = true)
-        videoId = null
-        session = null
-        starts.clear(); ends.clear()
-        pings = 0
-    }
-
-    private fun startStretch() {
-        stretchFrom = player.currentPosition
-        schedule()
-    }
-
-    private fun endStretch(atMs: Long) {
-        val from = stretchFrom ?: return
-        stretchFrom = null
-        main.removeCallbacks(tick)
-        if (atMs > from + 250) { starts += from / 1000.0; ends += atMs / 1000.0 }
-    }
-
-    private fun schedule() {
-        main.removeCallbacks(tick)
-        main.postDelayed(tick, PING_DELAYS_MS.getOrElse(pings) { PING_DELAYS_MS.last() })
-    }
-
-    private fun onTick() {
-        if (!player.isPlaying) return
-        val now = player.currentPosition
-        endStretch(now)
-        stretchFrom = now
-        send(playing = true, final = false)
-        schedule()
-    }
-
-    /** Sends what has been played since the last ping (kept for later until the session exists). */
-    private fun send(playing: Boolean, final: Boolean) {
-        val s = session ?: return
-        if (starts.isEmpty() && !final) return
-        pings++
-        val position = player.currentPosition / 1000.0
-        val elapsed = (android.os.SystemClock.elapsedRealtime() - startedAt) / 1000.0
-        val st = starts.toList()
-        val et = ends.toList()
-        starts.clear(); ends.clear()
-        io.execute {
-            runCatching { InnerTube.pingWatchtime(s, position, st, et, playing, elapsed, final) }
-                .onFailure { Log.w("Yuno", "watch time for ${s.videoId}", it) }
-        }
-    }
-
-    private companion object {
-        val PING_DELAYS_MS = longArrayOf(10_000, 10_000, 10_000, 40_000).toList()
+        val dur = player.duration.takeIf { it > 0 && it != C.TIME_UNSET } ?: 0L
+        reporter.finishCurrent(player.currentPosition.coerceAtLeast(0L), dur)
     }
 }
 
@@ -1232,6 +1189,7 @@ private class QueuePreloader(
     context: Context,
     private val getPlayer: () -> ExoPlayer,
     private val io: java.util.concurrent.Executor,
+    private val cancelCrossfade: () -> Unit = {},
 ) : Player.Listener {
     private val appContext = context.applicationContext
     private val player: ExoPlayer get() = getPlayer()
@@ -1239,6 +1197,8 @@ private class QueuePreloader(
     private var lastPrefetchedId: String? = null
     private var lastAutoplayResolvedForId: String? = null
     private var advancingForId: String? = null
+    @Volatile
+    private var skipGeneration = 0L
 
     private fun prefetchSingleNext(videoId: String) {
         if (!PlayerAudioEngine.isMusicMode &&
@@ -1315,10 +1275,39 @@ private class QueuePreloader(
             return
         }
         if (player.hasNextMediaItem()) return
+        if (PlayerAudioEngine.isMusicMode) {
+            if (PlayerAudioEngine.onMusicSkipNext?.invoke() == true) return
+            triggerAutoplayAdvance(onlyIfEnded = true)
+            return
+        }
         if (!AutoplayEnabled.on || player.isCurrentMediaItemLive) return
         // Foreground Portrait/Fullscreen uses the interactive 5s "Up Next" countdown card instead.
         if (AutoplayEngine.isForegroundExpandedPlayer) return
         triggerAutoplayAdvance(onlyIfEnded = true)
+    }
+
+    private fun playResolvedItem(item: MediaItem) {
+        val targetId = item.mediaId
+        cancelCrossfade()
+        val gen = ++skipGeneration
+        if (StreamCache.get(targetId) != null || com.yuno.engine.SabrCache.get(targetId) != null) {
+            player.setMediaItem(item, 0L)
+            player.prepare()
+            player.play()
+            return
+        }
+        player.pause()
+        io.execute {
+            runCatching { BotCheck.withoutWaiting(targetId) { StreamCache.getOrLoad(targetId) } }
+            main.post {
+                if (gen != skipGeneration) return@post
+                if (StreamCache.get(targetId) == null && com.yuno.engine.SabrCache.get(targetId) == null) return@post
+                cancelCrossfade()
+                player.setMediaItem(item, 0L)
+                player.prepare()
+                player.play()
+            }
+        }
     }
 
     fun advanceQueueItem(): Boolean {
@@ -1335,13 +1324,11 @@ private class QueuePreloader(
                     .setArtist(next.channelName)
                     .setArtworkUri(next.thumbnailUrl?.toUri())
                     .setDurationMs(next.durationSec.takeIf { it > 0 }?.times(1000))
-                    .setMediaType(MediaMetadata.MEDIA_TYPE_VIDEO)
+                    .setMediaType(if (PlayerAudioEngine.isMusicMode) MediaMetadata.MEDIA_TYPE_MUSIC else MediaMetadata.MEDIA_TYPE_VIDEO)
                     .build(),
             )
             .build()
-        player.setMediaItem(item, 0L)
-        player.prepare()
-        player.play()
+        playResolvedItem(item)
         return true
     }
 
@@ -1356,13 +1343,11 @@ private class QueuePreloader(
                     .setArtist(prev.channelName)
                     .setArtworkUri(prev.thumbnailUrl?.toUri())
                     .setDurationMs(prev.durationSec.takeIf { it > 0 }?.times(1000))
-                    .setMediaType(MediaMetadata.MEDIA_TYPE_VIDEO)
+                    .setMediaType(if (PlayerAudioEngine.isMusicMode) MediaMetadata.MEDIA_TYPE_MUSIC else MediaMetadata.MEDIA_TYPE_VIDEO)
                     .build(),
             )
             .build()
-        player.setMediaItem(item, 0L)
-        player.prepare()
-        player.play()
+        playResolvedItem(item)
         return true
     }
 
@@ -1370,8 +1355,9 @@ private class QueuePreloader(
         val currentId = player.currentMediaItem?.mediaId?.ifBlank { null } ?: return
         if (advancingForId == currentId) return
         advancingForId = currentId
+        val isMusic = PlayerAudioEngine.isMusicMode
         io.execute {
-            val musicRadioNext = if (PlayerAudioEngine.isMusicMode) {
+            val musicRadioNext = if (isMusic) {
                 val radio = com.yuno.music.YouTubeMusicApi.startRadioBlocking(currentId)
                 val played = AutoplayEngine.sessionPlayedSnapshot
                 val fresh = radio.filter { it.videoId != currentId && it.videoId !in played }
@@ -1382,13 +1368,16 @@ private class QueuePreloader(
                 fresh.firstOrNull()?.toVideoItem()
             } else null
             val next = musicRadioNext ?: AutoplayEngine.resolveNextBlocking(currentId)
+            if (next != null && StreamCache.get(next.id) == null) {
+                runCatching { BotCheck.withoutWaiting(next.id) { StreamCache.getOrLoad(next.id) } }
+            }
             main.post {
                 if (advancingForId == currentId) advancingForId = null
                 if (next == null) return@post
                 if (player.currentMediaItem?.mediaId != currentId) return@post
-                if (onlyIfEnded && (player.playbackState != Player.STATE_ENDED || AutoplayEngine.isForegroundExpandedPlayer)) return@post
+                if (onlyIfEnded && (player.playbackState != Player.STATE_ENDED || (!isMusic && AutoplayEngine.isForegroundExpandedPlayer))) return@post
                 if (AutoplayEngine.wasStoppedBySleepTimer(currentId)) return@post
-                if (!AutoplayEnabled.on && onlyIfEnded) return@post
+                if (!isMusic && !AutoplayEnabled.on && onlyIfEnded) return@post
                 if (musicRadioNext != null && QueueManager.hasNext()) {
                     advanceQueueItem()
                     return@post
@@ -1404,13 +1393,11 @@ private class QueuePreloader(
                             .setArtist(next.channel)
                             .setArtworkUri(next.thumbnail?.toUri())
                             .setDurationMs(next.durationSec.takeIf { it > 0 }?.times(1000))
-                            .setMediaType(MediaMetadata.MEDIA_TYPE_VIDEO)
+                            .setMediaType(if (isMusic) MediaMetadata.MEDIA_TYPE_MUSIC else MediaMetadata.MEDIA_TYPE_VIDEO)
                             .build(),
                     )
                     .build()
-                player.setMediaItem(item, 0L)
-                player.prepare()
-                player.play()
+                playResolvedItem(item)
             }
         }
     }
@@ -1455,8 +1442,9 @@ private class AutoplayForwardingPlayer(
 
     override fun getAvailableCommands(): Player.Commands {
         val base = super.getAvailableCommands()
-        val addNext = QueueManager.hasNext() || (!super.hasNextMediaItem() && canAutoplayNext())
-        val addPrev = QueueManager.hasPrevious() || (!super.hasPreviousMediaItem() && AutoplayEngine.hasPreviousItem)
+        val musicAlways = PlayerAudioEngine.isMusicMode && delegate.mediaItemCount > 0
+        val addNext = musicAlways || QueueManager.hasNext() || (!super.hasNextMediaItem() && canAutoplayNext())
+        val addPrev = musicAlways || QueueManager.hasPrevious() || (!super.hasPreviousMediaItem() && AutoplayEngine.hasPreviousItem)
         if (!addNext && !addPrev) return base
         return base.buildUpon().apply {
             if (addNext) {
@@ -1471,12 +1459,13 @@ private class AutoplayForwardingPlayer(
     }
 
     override fun isCommandAvailable(command: Int): Boolean {
-        if ((QueueManager.hasNext() || (!super.hasNextMediaItem() && canAutoplayNext())) &&
+        val musicAlways = PlayerAudioEngine.isMusicMode && delegate.mediaItemCount > 0
+        if ((musicAlways || QueueManager.hasNext() || (!super.hasNextMediaItem() && canAutoplayNext())) &&
             (command == Player.COMMAND_SEEK_TO_NEXT || command == Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
         ) {
             return true
         }
-        if ((QueueManager.hasPrevious() || (!super.hasPreviousMediaItem() && AutoplayEngine.hasPreviousItem)) &&
+        if ((musicAlways || QueueManager.hasPrevious() || (!super.hasPreviousMediaItem() && AutoplayEngine.hasPreviousItem)) &&
             (command == Player.COMMAND_SEEK_TO_PREVIOUS || command == Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
         ) {
             return true
@@ -1484,31 +1473,47 @@ private class AutoplayForwardingPlayer(
         return super.isCommandAvailable(command)
     }
 
-    override fun hasNextMediaItem(): Boolean = QueueManager.hasNext() || super.hasNextMediaItem() || canAutoplayNext()
+    override fun hasNextMediaItem(): Boolean =
+        (PlayerAudioEngine.isMusicMode && delegate.mediaItemCount > 0) ||
+            QueueManager.hasNext() || super.hasNextMediaItem() || canAutoplayNext()
 
-    override fun hasPreviousMediaItem(): Boolean = QueueManager.hasPrevious() || super.hasPreviousMediaItem() || AutoplayEngine.hasPreviousItem
+    override fun hasPreviousMediaItem(): Boolean =
+        (PlayerAudioEngine.isMusicMode && delegate.mediaItemCount > 0) ||
+            QueueManager.hasPrevious() || super.hasPreviousMediaItem() || AutoplayEngine.hasPreviousItem
 
     override fun seekToNext() {
+        if (PlayerAudioEngine.isMusicMode && PlayerAudioEngine.onMusicSkipNext?.invoke() == true) return
         if (crossfade?.tryManualSkipCrossfade() == true) return
         if (QueueManager.hasNext()) preloader.advanceQueueItem()
         else if (super.hasNextMediaItem()) super.seekToNext()
-        else if (canAutoplayNext()) preloader.triggerAutoplayAdvance(onlyIfEnded = false)
+        else if (canAutoplayNext() || PlayerAudioEngine.isMusicMode) preloader.triggerAutoplayAdvance(onlyIfEnded = false)
     }
 
     override fun seekToNextMediaItem() {
+        if (PlayerAudioEngine.isMusicMode && PlayerAudioEngine.onMusicSkipNext?.invoke() == true) return
         if (crossfade?.tryManualSkipCrossfade() == true) return
         if (QueueManager.hasNext()) preloader.advanceQueueItem()
         else if (super.hasNextMediaItem()) super.seekToNextMediaItem()
-        else if (canAutoplayNext()) preloader.triggerAutoplayAdvance(onlyIfEnded = false)
+        else if (canAutoplayNext() || PlayerAudioEngine.isMusicMode) preloader.triggerAutoplayAdvance(onlyIfEnded = false)
     }
 
     override fun seekToPrevious() {
+        if (PlayerAudioEngine.isMusicMode && PlayerAudioEngine.onMusicSkipPrevious?.invoke(false) == true) return
+        if (PlayerAudioEngine.isMusicMode && delegate.currentPosition > 3_500L) {
+            delegate.seekTo(0L)
+            return
+        }
         if (QueueManager.hasPrevious()) preloader.stepQueuePrevious()
         else if (super.hasPreviousMediaItem()) super.seekToPrevious()
         else AutoplayEngine.skipPreviousCallback?.let { cb -> main.post(cb) }
     }
 
     override fun seekToPreviousMediaItem() {
+        if (PlayerAudioEngine.isMusicMode && PlayerAudioEngine.onMusicSkipPrevious?.invoke(false) == true) return
+        if (PlayerAudioEngine.isMusicMode && delegate.currentPosition > 3_500L) {
+            delegate.seekTo(0L)
+            return
+        }
         if (QueueManager.hasPrevious()) preloader.stepQueuePrevious()
         else if (super.hasPreviousMediaItem()) super.seekToPreviousMediaItem()
         else AutoplayEngine.skipPreviousCallback?.let { cb -> main.post(cb) }

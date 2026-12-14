@@ -26,7 +26,7 @@
         <item quantity="other">%1$s canales con la campana activada</item>
     </plurals>
     <string name="settings_bells_none">Aún no hay campanas activadas</string>
-<string name="settings_bells_empty">Activa la campana en el botón Suscribirse de un canal y Yuno te avisará de cada vídeo nuevo.</string>
+<string name="settings_bells_empty">Activa la campana en el botón Suscribirse de un canal y GYTube te avisará de cada vídeo nuevo.</string>
     <string name="settings_bell_line">Cada vídeo nuevo</string>
     <string name="settings_system_notifications">Ajustes de notificaciones de Android</string>
     <string name="settings_system_notifications_line">Sonido, vibración, No molestar</string>
@@ -40,7 +40,7 @@
     <string name="settings_source_line">Informa de un problema o pide una función</string>
 <string name="settings_crash_title">Informe de errores</string>
     <string name="settings_crash_saved">Guardado del último cierre inesperado. Compártelo y pégalo en un issue de GitHub</string>
-    <string name="settings_crash_none">No hay ningún error guardado. Comparte cómo cerró Android Yuno la última vez, para un issue de GitHub</string>
+    <string name="settings_crash_none">No hay ningún error guardado. Comparte cómo cerró Android GYTube la última vez, para un issue de GitHub</string>
     <string name="settings_crash_tile">Informe de errores guardado</string>
     <string name="settings_crash_share">Compartir informe de errores</string>
     <string name="settings_no_app">Ninguna app de este teléfono puede abrirlo</string>

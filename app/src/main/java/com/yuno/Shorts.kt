@@ -784,7 +784,8 @@ class ShortsState(context: Context, private val scope: CoroutineScope) {
         val duration = now?.exo?.duration ?: 0L
         progress = scrub ?: if (now != null && duration > 0) (now.exo.currentPosition.toFloat() / duration).coerceIn(0f, 1f) else 0f
         accountFor(curId)
-        if (playing) joinHistory(curId)
+        val playedMs = now?.exo?.currentPosition ?: 0L
+        if (playing && playedMs >= 2_000L) joinHistory(curId, playedMs, duration)
     }
 
     /**
@@ -947,12 +948,15 @@ class ShortsState(context: Context, private val scope: CoroutineScope) {
         }
     }
 
-    /** Watched Shorts join the account's history, as on YouTube (the start ping; no watch time). */
-    private fun joinHistory(id: String) {
-        if (!Account.signedIn || !watched.add(id)) return
-        scope.launch(Dispatchers.IO) {
-            runCatching { InnerTube.startWatch(id) }.onFailure { Log.w(TAG, "shorts: history for $id", it) }
+    /** Watched Shorts join local & account Watch History once played past 2s. */
+    private fun joinHistory(id: String, playedMs: Long, durationMs: Long) {
+        if (!watched.add(id)) return
+        val item = current?.takeIf { it.id == id } ?: items.firstOrNull { it.id == id }
+        if (item != null) {
+            WatchHistory.record(item, isShort = true, isMusic = false)
         }
+        if (!Account.signedIn || WatchHistorySettings.paused) return
+        HistorySyncReporter.reportShortPlay(id, playedMs, durationMs)
     }
 
     fun toggleLike() {

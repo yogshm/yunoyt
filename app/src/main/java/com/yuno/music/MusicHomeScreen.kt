@@ -280,9 +280,8 @@ fun MusicHomeScreen(
                             selectedChip = next
                             loadHome(next)
                         },
-                        onPlayTrack = { track, shelfTracks, idx ->
-                            if (shelfTracks.size > 1) player.playMusicQueue(shelfTracks, startIndex = idx)
-                            else player.playMusicTrack(track)
+                        onPlayTrack = { track, _, _ ->
+                            player.playMusicTrack(track, startRadio = true)
                         },
                         onOpenItem = ::openShelfItem,
                         onMenuTrack = { menuTrack = it },
@@ -382,23 +381,10 @@ private fun MusicTopHeader(
                     modifier = Modifier.weight(1f).padding(start = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(26.dp)
-                            .clip(CircleShape)
-                            .background(Color(0xFFFF0033)),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.MusicNote,
-                            contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(16.dp),
-                        )
-                    }
+                    com.yuno.BrandMark(size = 21.dp)
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = "Yuno Music",
+                        text = "GYTube Music",
                         fontSize = 19.sp,
                         fontWeight = FontWeight.Bold,
                         color = c.onSurface,

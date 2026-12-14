@@ -30,7 +30,7 @@
     <!-- Notification channel name (Android Settings › Notifications). -->
     <string name="app_update_channel">アプリの更新</string>
     <!-- Notification after the app updated itself, %1$s is the version ("0.5.79"). -->
-<string name="app_updated_title">Yuno を %1$s に更新しました</string>
+<string name="app_updated_title">GYTube を %1$s に更新しました</string>
     <string name="app_updated_text">タップして開く</string>
 
     <!-- The Subscribe button (player and channel page). Short: shares a row with the bell key. -->
@@ -47,9 +47,9 @@
     <string name="app_bell_off_message_unnamed">このチャンネルの通知をオフにしました</string>
     <string name="app_bell_failed">通知設定を変更できませんでした。</string>
     <!-- Notifications were refused when asked (Android 13+). -->
-<string name="app_bell_allow_notifications">ベルを使うには Yuno の通知を許可してください。</string>
+<string name="app_bell_allow_notifications">ベルを使うには GYTube の通知を許可してください。</string>
     <!-- Notifications are off in Android's settings; the settings page opens next. -->
-    <string name="app_bell_turn_on_notifications">ベルを使うには Yuno の通知をオンにしてください。</string>
+    <string name="app_bell_turn_on_notifications">ベルを使うには GYTube の通知をオンにしてください。</string>
 
     <!-- Notification channel for new videos from channels with the bell on (Android Settings › Notifications). -->
     <string name="app_new_videos_channel">新しい動画</string>

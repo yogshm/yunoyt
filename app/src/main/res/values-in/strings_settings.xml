@@ -24,7 +24,7 @@
         <item quantity="other">%1$s channel dengan lonceng aktif</item>
     </plurals>
     <string name="settings_bells_none">Belum ada lonceng yang aktif</string>
-<string name="settings_bells_empty">Aktifkan lonceng di tombol Subscribe sebuah channel, dan Yuno akan memberi tahu setiap video barunya.</string>
+<string name="settings_bells_empty">Aktifkan lonceng di tombol Subscribe sebuah channel, dan GYTube akan memberi tahu setiap video barunya.</string>
     <string name="settings_bell_line">Setiap video baru</string>
     <string name="settings_system_notifications">Setelan notifikasi Android</string>
     <string name="settings_system_notifications_line">Suara, getar, Jangan Ganggu</string>
@@ -38,7 +38,7 @@
     <string name="settings_source_line">Laporkan masalah atau minta fitur</string>
 <string name="settings_crash_title">Laporan error</string>
     <string name="settings_crash_saved">Disimpan dari error terakhir. Bagikan lalu tempel di issue GitHub</string>
-    <string name="settings_crash_none">Tidak ada error tersimpan. Membagikan cara Android terakhir menutup Yuno, untuk issue GitHub</string>
+    <string name="settings_crash_none">Tidak ada error tersimpan. Membagikan cara Android terakhir menutup GYTube, untuk issue GitHub</string>
     <string name="settings_crash_tile">Laporan error tersimpan</string>
     <string name="settings_crash_share">Bagikan laporan error</string>
     <string name="settings_no_app">Tidak ada aplikasi di ponsel ini yang bisa membukanya</string>

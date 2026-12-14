@@ -475,7 +475,7 @@ private fun SettingsGroupScope.DefaultLinksRowContent(player: PlayerState) {
     }
     val title = "Open YouTube links by default"
     val subtitle = when (linkStatus) {
-        true -> "Enabled — YouTube & youtu.be links open in Yuno"
+        true -> "Enabled — YouTube & youtu.be links open in GYTube"
         false -> "Needs setup — tap to enable in Open by default"
         null -> "Tap to configure supported web links in App info"
     }
@@ -764,7 +764,7 @@ private fun AboutBody(player: PlayerState, search: SettingsSearch) {
     val scope = rememberCoroutineScope()
     val shareTitle = stringResource(R.string.settings_crash_share)
     SearchableSettingsGroup(search, header = stringResource(R.string.settings_about)) {
-        val versionTitle = stringResource(R.string.settings_version, BuildConfig.VERSION_NAME)
+        val versionTitle = "GYTube " + stringResource(R.string.settings_version, BuildConfig.VERSION_NAME)
         row(versionTitle, updateStatus(), "update") {
             SettingsRow(icon = Icons.Rounded.SystemUpdateAlt, title = versionTitle, subtitle = updateStatus(), onClick = {
                 if (AppUpdate.available != null) whatsNew = true else AppUpdate.checkNow()
@@ -777,7 +777,7 @@ private fun AboutBody(player: PlayerState, search: SettingsSearch) {
                 scope.launch {
                     val text = withContext(Dispatchers.IO) { CrashLog.report(context) }
                     val send = Intent(Intent.ACTION_SEND).setType("text/plain")
-                        .putExtra(Intent.EXTRA_SUBJECT, "Yuno crash report")
+                        .putExtra(Intent.EXTRA_SUBJECT, "GYTube crash report")
                         .putExtra(Intent.EXTRA_TEXT, text)
                     context.openOrSay(Intent.createChooser(send, shareTitle)) { player.actionMessage = it }
                     CrashLog.markShared()

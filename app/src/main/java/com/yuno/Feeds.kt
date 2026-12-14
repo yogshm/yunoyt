@@ -274,6 +274,7 @@ class LibraryData(scope: CoroutineScope, context: Context) {
     val libraryScroll = LazyListState()
     val subscriptions = FeedState(scope, prefetchTop = 2) { InnerTube.subscriptionsFeed(it) }
     val history = FeedState(scope) { InnerTube.history(it) }
+    val watchHistory = HistoryFeedState(scope)
     private val prefs = context.getSharedPreferences(CHANNELS_PREFS, Context.MODE_PRIVATE)
     var channels by mutableStateOf(readChannels())
         private set
@@ -323,7 +324,7 @@ class LibraryData(scope: CoroutineScope, context: Context) {
     fun playlistFeed(id: String) = FeedState(scope) { InnerTube.playlist(id, it) }
 
     fun reset() {
-        home.reset(); subscriptions.reset(); history.reset()
+        home.reset(); subscriptions.reset(); history.reset(); watchHistory.reset()
         categories.values.forEach { it.reset() }
         categories.clear()
         activeHomeChipToken = null

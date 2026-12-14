@@ -193,7 +193,21 @@ fun topBarHeight(): Dp =
 fun topChipsHeaderHeight(): Dp =
     WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 52.dp + 44.dp + 1.dp
 
-/** Crisp YouTube-style red play badge + bold "Yuno" brand mark for Row 1 of the Home header. */
+/** Reusable crisp GYTube vector emblem (crimson rounded pill + white Play triangle & dual equalizer bars). */
+@Composable
+fun GYTubeLogoMark(
+    size: Dp = 24.dp,
+    modifier: Modifier = Modifier,
+) {
+    Image(
+        painter = painterResource(R.drawable.ic_launcher_foreground),
+        contentDescription = "GYTube",
+        modifier = modifier.size(size),
+        contentScale = ContentScale.Fit,
+    )
+}
+
+/** Crisp GYTube play-wave badge + bold "GYTube" wordmark for Row 1 of the Home header. */
 @Composable
 fun YunoLogoBadge(modifier: Modifier = Modifier) {
     val c = MaterialTheme.colorScheme
@@ -201,24 +215,53 @@ fun YunoLogoBadge(modifier: Modifier = Modifier) {
         modifier = modifier,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(
-            Modifier
-                .width(28.dp)
-                .height(20.dp)
-                .clip(RoundedCornerShape(6.dp))
-                .background(YouTubeRed),
-            contentAlignment = Alignment.Center,
+        androidx.compose.foundation.Canvas(
+            modifier = Modifier
+                .width(30.dp)
+                .height(22.dp),
         ) {
-            Icon(
-                androidx.compose.material.icons.Icons.Rounded.PlayArrow,
-                contentDescription = null,
-                tint = Color.White,
-                modifier = Modifier.size(16.dp),
+            val w = this.size.width
+            val h = this.size.height
+            drawRoundRect(
+                brush = Brush.linearGradient(
+                    colors = listOf(Color(0xFFFF2A55), Color(0xFFE60C35), Color(0xFFC90226)),
+                    start = Offset(0f, 0f),
+                    end = Offset(w, h),
+                ),
+                cornerRadius = androidx.compose.ui.geometry.CornerRadius(h * 0.30f, h * 0.30f),
+            )
+            // White Play triangle
+            val play = androidx.compose.ui.graphics.Path().apply {
+                moveTo(w * 0.22f, h * 0.25f)
+                lineTo(w * 0.54f, h * 0.50f)
+                lineTo(w * 0.22f, h * 0.75f)
+                close()
+            }
+            drawPath(play, color = Color.White)
+            // Two minimal white vertical equalizer bars
+            val barW = w * 0.085f
+            val r = androidx.compose.ui.geometry.CornerRadius(barW * 0.5f, barW * 0.5f)
+            drawRoundRect(
+                color = Color.White,
+                topLeft = Offset(w * 0.61f, h * 0.26f),
+                size = androidx.compose.ui.geometry.Size(barW, h * 0.48f),
+                cornerRadius = r,
+            )
+            drawRoundRect(
+                color = Color.White,
+                topLeft = Offset(w * 0.74f, h * 0.34f),
+                size = androidx.compose.ui.geometry.Size(barW, h * 0.32f),
+                cornerRadius = r,
             )
         }
         Spacer(Modifier.width(7.dp))
         Text(
-            "Yuno",
+            androidx.compose.ui.text.buildAnnotatedString {
+                pushStyle(androidx.compose.ui.text.SpanStyle(color = Color(0xFFFF2A55)))
+                append("GY")
+                pop()
+                append("Tube")
+            },
             color = c.onBackground,
             fontFamily = RoundedHeavy,
             fontWeight = FontWeight.ExtraBold,
@@ -295,13 +338,7 @@ fun LargePageBrandMark(
             .aspectRatio(WordmarkAspect)
             .pullScale(pull?.markScale() ?: 1f),
     ) {
-        Image(
-            painter = painterResource(R.drawable.wordmark),
-            contentDescription = "Yuno",
-            modifier = Modifier.fillMaxSize(),
-            contentScale = ContentScale.Fit,
-            colorFilter = ColorFilter.tint(ink, BlendMode.SrcIn),
-        )
+        YunoLogoBadge()
     }
 }
 

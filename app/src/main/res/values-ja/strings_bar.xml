@@ -49,7 +49,7 @@
     <string name="bar_transcript">文字起こし</string>
 
     <!-- Message when the phone's settings don't allow picture-in-picture for the app. -->
-<string name="bar_pip_off">設定で Yuno のピクチャー イン ピクチャーがオフになっています。</string>
+<string name="bar_pip_off">設定で GYTube のピクチャー イン ピクチャーがオフになっています。</string>
 
     <!-- Pill above the scrub preview: let go here to not jump. Short. -->
     <string name="bar_cancel">キャンセル</string>

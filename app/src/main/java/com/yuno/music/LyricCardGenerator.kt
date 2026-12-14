@@ -231,7 +231,7 @@ object LyricCardGenerator {
             textAlign = Paint.Align.RIGHT
             letterSpacing = 0.04f
         }
-        canvas.drawText("Yuno Music", CARD_W - pad, CARD_H - 64f, wmPaint)
+        canvas.drawText("GYTube Music", CARD_W - pad, CARD_H - 64f, wmPaint)
 
         return out
     }
