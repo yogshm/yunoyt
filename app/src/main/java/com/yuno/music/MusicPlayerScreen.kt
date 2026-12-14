@@ -59,6 +59,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
+import androidx.compose.material.icons.rounded.Album
 import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Equalizer
 import androidx.compose.material.icons.rounded.Favorite
@@ -68,6 +69,7 @@ import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Radio
 import androidx.compose.material.icons.rounded.Repeat
@@ -436,6 +438,46 @@ fun MusicPlayerScreen(
                                 },
                             )
                             DropdownMenuItem(
+                                text = { Text("Go to album") },
+                                leadingIcon = { Icon(Icons.Rounded.Album, null) },
+                                onClick = {
+                                    menuOpen = false
+                                    val queueMatch = state.queueItems.getOrNull(state.queueIndex)
+                                        ?.takeIf { it.videoId == item.id }
+                                        ?: state.queueItems.firstOrNull { it.videoId == item.id }
+                                    val musicTrack = item.toMusicTrack(queueMatch)
+                                    launchOpenSongAlbum(
+                                        scope = scope,
+                                        track = musicTrack,
+                                        onStatusToast = { msg -> playlistToast = msg },
+                                        onReady = { col ->
+                                            MusicNavBridge.pendingCollection = col
+                                            onCollapse()
+                                        },
+                                    )
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Go to artist") },
+                                leadingIcon = { Icon(Icons.Rounded.Person, null) },
+                                onClick = {
+                                    menuOpen = false
+                                    val queueMatch = state.queueItems.getOrNull(state.queueIndex)
+                                        ?.takeIf { it.videoId == item.id }
+                                        ?: state.queueItems.firstOrNull { it.videoId == item.id }
+                                    val musicTrack = item.toMusicTrack(queueMatch)
+                                    launchOpenSongArtist(
+                                        scope = scope,
+                                        track = musicTrack,
+                                        onStatusToast = { msg -> playlistToast = msg },
+                                        onReady = { artist ->
+                                            MusicNavBridge.pendingArtist = artist
+                                            onCollapse()
+                                        },
+                                    )
+                                },
+                            )
+                            DropdownMenuItem(
                                 text = { Text("Start Radio") },
                                 leadingIcon = { Icon(Icons.Rounded.Radio, null) },
                                 onClick = {
@@ -798,6 +840,24 @@ fun MusicPlayerScreen(
                                     color = Color.White.copy(alpha = 0.72f),
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .clickable {
+                                            val queueMatch = state.queueItems.getOrNull(state.queueIndex)
+                                                ?.takeIf { it.videoId == item.id }
+                                                ?: state.queueItems.firstOrNull { it.videoId == item.id }
+                                            val musicTrack = item.toMusicTrack(queueMatch)
+                                            launchOpenSongArtist(
+                                                scope = scope,
+                                                track = musicTrack,
+                                                onStatusToast = { msg -> playlistToast = msg },
+                                                onReady = { artist ->
+                                                    MusicNavBridge.pendingArtist = artist
+                                                    onCollapse()
+                                                },
+                                            )
+                                        }
+                                        .padding(vertical = 2.dp),
                                 )
                             }
                             Spacer(Modifier.width(12.dp))

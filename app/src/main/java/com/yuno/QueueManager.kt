@@ -16,6 +16,9 @@ data class QueueItem(
     val durationSec: Long = 0L,
     val channelUrl: String? = null,
     val live: Boolean = false,
+    val albumId: String? = null,
+    val albumName: String? = null,
+    val artistId: String? = null,
     val uid: Long = QueueManager.nextUid(),
 ) {
     fun toVideoItem(): VideoItem = VideoItem(

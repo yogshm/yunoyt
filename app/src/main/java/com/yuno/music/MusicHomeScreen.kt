@@ -1,9 +1,11 @@
 package com.yuno.music
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -178,10 +180,16 @@ fun MusicHomeScreen(
     }
 
     fun openCollection(item: MusicCollectionItem) {
+        val top = navStack.lastOrNull() as? MusicNavRoute.Collection
+        if (top != null && top.item.browseId != null && top.item.browseId == item.browseId) return
+        searchMode = false
         navStack = navStack + MusicNavRoute.Collection(item)
     }
 
     fun openArtist(item: MusicArtistItem) {
+        val top = navStack.lastOrNull() as? MusicNavRoute.Artist
+        if (top != null && top.item.browseId == item.browseId) return
+        searchMode = false
         navStack = navStack + MusicNavRoute.Artist(item)
     }
 
@@ -383,9 +391,17 @@ fun MusicHomeScreen(
         }
     }
 
+    val currentOpenAlbumId = (currentNav as? MusicNavRoute.Collection)
+        ?.item
+        ?.let { col ->
+            val bid = col.browseId?.takeIf { it.isNotBlank() }
+            if (bid != null && (bid.startsWith("MPRE") || col.type == MusicCollectionType.ALBUM)) bid else null
+        }
+
     menuTrack?.let { track ->
         MusicTrackOptionsSheet(
             track = track,
+            currentOpenAlbumId = currentOpenAlbumId,
             onDismiss = { menuTrack = null },
             onPlayNext = {
                 player.playNext(track.toVideoItem())
@@ -401,6 +417,24 @@ fun MusicHomeScreen(
                 playlistPickerIds = listOf(track.videoId)
                 playlistPickerLabel = track.title
                 menuTrack = null
+            },
+            onGoToAlbum = {
+                menuTrack = null
+                launchOpenSongAlbum(
+                    scope = scope,
+                    track = track,
+                    onStatusToast = { msg -> actionToast = msg },
+                    onReady = ::openCollection,
+                )
+            },
+            onGoToArtist = {
+                menuTrack = null
+                launchOpenSongArtist(
+                    scope = scope,
+                    track = track,
+                    onStatusToast = { msg -> actionToast = msg },
+                    onReady = ::openArtist,
+                )
             },
             onStartRadio = {
                 player.playMusicTrack(track, startRadio = true)
@@ -632,6 +666,7 @@ private fun MusicHomeFeedContent(
                         AlbumCarouselShelf(
                             shelf = shelf,
                             onOpenItem = onOpenItem,
+                            onMenuTrack = onMenuTrack,
                         )
                     }
                 }
@@ -682,10 +717,12 @@ private fun QuickPicksGridShelf(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun AlbumCarouselShelf(
     shelf: MusicShelf,
     onOpenItem: (MusicShelfItem) -> Unit,
+    onMenuTrack: (MusicTrack) -> Unit,
 ) {
     val c = MaterialTheme.colorScheme
     Column(modifier = Modifier.fillMaxWidth()) {
@@ -704,20 +741,45 @@ private fun AlbumCarouselShelf(
                 items = shelf.items,
                 key = { idx, item -> "${idx}_${item.id}" },
             ) { _, item ->
+                val shelfTrack = if (!item.isArtist && item.toCollectionItem() == null) item.toTrack() else null
                 Column(
                     modifier = Modifier
                         .width(150.dp)
-                        .clickable { onOpenItem(item) },
+                        .combinedClickable(
+                            onClick = { onOpenItem(item) },
+                            onLongClick = shelfTrack?.let { tr -> { onMenuTrack(tr) } },
+                        ),
                 ) {
-                    AsyncImage(
-                        model = item.thumbnailUrl,
-                        contentDescription = item.title,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .size(150.dp)
-                            .clip(if (item.isArtist) CircleShape else RoundedCornerShape(12.dp))
-                            .background(c.surfaceContainerHigh),
-                    )
+                    Box(modifier = Modifier.size(150.dp)) {
+                        AsyncImage(
+                            model = item.thumbnailUrl,
+                            contentDescription = item.title,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .clip(if (item.isArtist) CircleShape else RoundedCornerShape(12.dp))
+                                .background(c.surfaceContainerHigh),
+                        )
+                        if (shelfTrack != null) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(6.dp)
+                                    .size(28.dp)
+                                    .clip(CircleShape)
+                                    .background(Color.Black.copy(alpha = 0.52f))
+                                    .clickable { onMenuTrack(shelfTrack) },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.MoreVert,
+                                    contentDescription = "Song options",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        }
+                    }
                     Spacer(Modifier.height(8.dp))
                     Text(
                         text = item.title,
@@ -797,52 +859,6 @@ private fun MusicTrackRow(
                 tint = c.onSurfaceVariant,
                 modifier = Modifier.size(20.dp),
             )
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun MusicTrackOptionsSheet(
-    track: MusicTrack,
-    onDismiss: () -> Unit,
-    onPlayNext: () -> Unit,
-    onAddToQueue: () -> Unit,
-    onAddToPlaylist: () -> Unit,
-    onStartRadio: () -> Unit,
-    onOpenAsVideo: () -> Unit,
-) {
-    val c = MaterialTheme.colorScheme
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        containerColor = c.surfaceContainerHigh,
-        contentColor = c.onSurface,
-        dragHandle = null,
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 18.dp, vertical = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 8.dp)) {
-                AsyncImage(
-                    model = YouTubeMusicApi.upgradeArtworkUrl(track.thumbnailUrl, 320),
-                    contentDescription = track.title,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.size(48.dp).clip(RoundedCornerShape(8.dp)),
-                )
-                Spacer(Modifier.width(12.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(track.title, fontSize = 15.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(track.artist, fontSize = 12.sp, color = c.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-            }
-            TrackMenuActionRow(Icons.AutoMirrored.Rounded.QueueMusic, "Play next in queue", onPlayNext)
-            TrackMenuActionRow(Icons.AutoMirrored.Rounded.PlaylistAdd, "Add to queue", onAddToQueue)
-            TrackMenuActionRow(Icons.Rounded.LibraryMusic, "Add to playlist", onAddToPlaylist)
-            TrackMenuActionRow(Icons.Rounded.Radio, "Start radio", onStartRadio)
-            TrackMenuActionRow(Icons.Rounded.OndemandVideo, "Open as Video", onOpenAsVideo)
         }
     }
 }

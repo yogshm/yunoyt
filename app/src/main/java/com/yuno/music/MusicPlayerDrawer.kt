@@ -40,6 +40,7 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Equalizer
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Radio
@@ -60,6 +61,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -76,9 +78,11 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import com.yuno.PlaybackMode
 import com.yuno.PlayerState
 import com.yuno.QueueItem
 import com.yuno.QueueManager
+import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
 enum class MusicDrawerTab(val title: String) {
@@ -111,10 +115,21 @@ internal fun MusicPlayerExpandedDrawer(
     val item = state.current ?: return
     val view = LocalView.current
     val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
     var headerDragY by remember { mutableFloatStateOf(0f) }
+    var menuTrack by remember { mutableStateOf<MusicTrack?>(null) }
+    var actionToast by remember { mutableStateOf<String?>(null) }
 
+    LaunchedEffect(actionToast) {
+        if (actionToast != null) {
+            delay(2300L)
+            actionToast = null
+        }
+    }
+
+    Box(modifier = modifier.fillMaxSize()) {
     Column(
-        modifier = modifier
+        modifier = Modifier
             .fillMaxSize()
             .background(
                 Brush.verticalGradient(
@@ -238,6 +253,7 @@ internal fun MusicPlayerExpandedDrawer(
                 MusicDrawerTab.UP_NEXT -> UpNextDrawerTab(
                     state = state,
                     onOpenAddToPlaylist = onOpenAddToPlaylist,
+                    onMenuTrack = { menuTrack = it },
                 )
                 MusicDrawerTab.LYRICS -> AppleLyricsView(
                     videoId = item.id,
@@ -258,14 +274,97 @@ internal fun MusicPlayerExpandedDrawer(
                     state = state,
                     onOpenCollection = { col ->
                         MusicNavBridge.pendingCollection = col
+                        onCollapseDrawer()
                         onCollapsePlayerAndNavigate()
                     },
                     onOpenArtist = { artist ->
                         MusicNavBridge.pendingArtist = artist
+                        onCollapseDrawer()
                         onCollapsePlayerAndNavigate()
                     },
+                    onMenuTrack = { menuTrack = it },
                 )
             }
+        }
+    }
+
+        if (actionToast != null) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp, vertical = 22.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color(0xEE18181D))
+                    .border(0.6.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(14.dp))
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+            ) {
+                Text(
+                    text = actionToast.orEmpty(),
+                    color = Color.White,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+            }
+        }
+
+        menuTrack?.let { selectedTrack ->
+            MusicTrackOptionsSheet(
+                track = selectedTrack,
+                containerColor = Color(0xFF1A1A22),
+                contentColor = Color.White,
+                onDismiss = { menuTrack = null },
+                onPlayNext = {
+                    state.playNext(selectedTrack.toVideoItem())
+                    actionToast = "Playing next: ${selectedTrack.title}"
+                    menuTrack = null
+                },
+                onAddToQueue = {
+                    state.addToQueue(selectedTrack.toVideoItem())
+                    actionToast = "Added to queue: ${selectedTrack.title}"
+                    menuTrack = null
+                },
+                onAddToPlaylist = {
+                    menuTrack = null
+                    onOpenAddToPlaylist(listOf(selectedTrack.videoId), selectedTrack.title)
+                },
+                onGoToAlbum = {
+                    menuTrack = null
+                    launchOpenSongAlbum(
+                        scope = scope,
+                        track = selectedTrack,
+                        onStatusToast = { msg -> actionToast = msg },
+                        onReady = { col ->
+                            MusicNavBridge.pendingCollection = col
+                            onCollapseDrawer()
+                            onCollapsePlayerAndNavigate()
+                        },
+                    )
+                },
+                onGoToArtist = {
+                    menuTrack = null
+                    launchOpenSongArtist(
+                        scope = scope,
+                        track = selectedTrack,
+                        onStatusToast = { msg -> actionToast = msg },
+                        onReady = { artist ->
+                            MusicNavBridge.pendingArtist = artist
+                            onCollapseDrawer()
+                            onCollapsePlayerAndNavigate()
+                        },
+                    )
+                },
+                onStartRadio = {
+                    state.playMusicTrack(selectedTrack, startRadio = true)
+                    menuTrack = null
+                },
+                onOpenAsVideo = {
+                    menuTrack = null
+                    state.switchPlaybackMode(PlaybackMode.VIDEO)
+                    state.open(selectedTrack.toVideoItem())
+                    onCollapseDrawer()
+                },
+            )
         }
     }
 }
@@ -281,6 +380,7 @@ private data class QueueUndoState(
 private fun UpNextDrawerTab(
     state: PlayerState,
     onOpenAddToPlaylist: (List<String>, String?) -> Unit,
+    onMenuTrack: (MusicTrack) -> Unit,
 ) {
     val items = state.queueItems
     val curIdx = state.queueIndex
@@ -671,6 +771,12 @@ private fun UpNextDrawerTab(
                                             Icon(Icons.Rounded.Close, "Remove", tint = Color.White.copy(alpha = 0.65f), modifier = Modifier.size(16.dp))
                                         }
                                     }
+                                    IconButton(
+                                        onClick = { onMenuTrack(entry.toMusicTrack()) },
+                                        modifier = Modifier.size(30.dp),
+                                    ) {
+                                        Icon(Icons.Rounded.MoreVert, "Song options", tint = Color.White.copy(alpha = 0.72f), modifier = Modifier.size(18.dp))
+                                    }
                                 }
                             }
                         }
@@ -763,6 +869,7 @@ private fun RelatedDrawerTab(
     state: PlayerState,
     onOpenCollection: (MusicCollectionItem) -> Unit,
     onOpenArtist: (MusicArtistItem) -> Unit,
+    onMenuTrack: (MusicTrack) -> Unit,
 ) {
     var data by remember(videoId) { mutableStateOf<MusicRelatedData?>(null) }
     var loading by remember(videoId) { mutableStateOf(true) }
@@ -823,8 +930,8 @@ private fun RelatedDrawerTab(
                                 Text(track.title, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text(track.artist, color = Color.White.copy(alpha = 0.65f), fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
-                            IconButton(onClick = { state.addToQueue(track.toVideoItem()) }) {
-                                Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, "Add to queue", tint = Color.White.copy(alpha = 0.78f), modifier = Modifier.size(20.dp))
+                            IconButton(onClick = { onMenuTrack(track) }) {
+                                Icon(Icons.Rounded.MoreVert, "Song options", tint = Color.White.copy(alpha = 0.78f), modifier = Modifier.size(20.dp))
                             }
                         }
                     }

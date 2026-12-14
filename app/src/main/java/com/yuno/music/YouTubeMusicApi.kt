@@ -17,6 +17,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 @Immutable
@@ -43,6 +44,9 @@ data class MusicTrack(
         durationSec = durationSec,
         channelUrl = artistId?.let { "https://music.youtube.com/channel/$it" },
         live = false,
+        albumId = albumId,
+        albumName = album,
+        artistId = artistId,
     )
 
     fun toVideoItem(): VideoItem = VideoItem(
@@ -103,6 +107,9 @@ data class MusicShelfItem(
     val isPlaylist: Boolean = false,
     val isVideo: Boolean = false,
     val collectionType: MusicCollectionType? = null,
+    val artistId: String? = null,
+    val albumName: String? = null,
+    val albumId: String? = null,
 ) {
     fun toTrack(): MusicTrack? {
         val vid = videoId ?: return null
@@ -110,6 +117,9 @@ data class MusicShelfItem(
             videoId = vid,
             title = title,
             artist = subtitle.substringBefore(" • ").ifBlank { subtitle },
+            artistId = artistId,
+            album = albumName,
+            albumId = albumId,
             thumbnailUrl = thumbnailUrl,
             isVideo = isVideo,
         )
@@ -259,6 +269,15 @@ data class UserPlaylistSummary(
     val privacyStatus: String = "PRIVATE",
 )
 
+@Immutable
+data class ResolvedSongMeta(
+    val videoId: String,
+    val albumId: String? = null,
+    val albumName: String? = null,
+    val artistId: String? = null,
+    val artistName: String? = null,
+)
+
 enum class MusicSearchScope(val label: String) {
     YOUTUBE_MUSIC("YouTube Music"),
     YOUR_LIBRARY("Your Library"),
@@ -307,6 +326,96 @@ object YouTubeMusicApi {
 
     @Volatile
     private var cachedWebRemixVersion: String = DEFAULT_WEB_REMIX_VERSION
+
+    private val songMetaCache = ConcurrentHashMap<String, ResolvedSongMeta>()
+
+    private fun cacheSongMeta(
+        videoId: String,
+        albumId: String?,
+        albumName: String?,
+        artistId: String?,
+        artistName: String?,
+    ) {
+        if (videoId.isBlank()) return
+        if (albumId.isNullOrBlank() && artistId.isNullOrBlank()) return
+        songMetaCache.compute(videoId) { _, prev ->
+            ResolvedSongMeta(
+                videoId = videoId,
+                albumId = albumId?.takeIf { it.isNotBlank() } ?: prev?.albumId,
+                albumName = albumName?.takeIf { it.isNotBlank() } ?: prev?.albumName,
+                artistId = artistId?.takeIf { it.isNotBlank() } ?: prev?.artistId,
+                artistName = artistName?.takeIf { it.isNotBlank() } ?: prev?.artistName,
+            )
+        }
+    }
+
+    /**
+     * On-demand resolver for tracks whose home/mix cards omit `albumId` (`MPREb_...`) or `artistId` (`UC...`).
+     * Calls YouTube Music `WEB_REMIX` `/next` (`enablePersistentPlaylistPanel = true`) using our isolated
+     * OkHttp client and caches the result per `videoId`.
+     */
+    suspend fun resolveSongAlbumAndArtist(videoId: String): ResolvedSongMeta? = withContext(Dispatchers.IO) {
+        val cleanId = videoId.trim()
+        if (cleanId.isEmpty()) return@withContext null
+        val cached = songMetaCache[cleanId]
+        if (cached != null && !cached.albumId.isNullOrBlank() && !cached.artistId.isNullOrBlank()) {
+            return@withContext cached
+        }
+
+        val nextResp = runCatching {
+            postMusic(
+                endpoint = "next",
+                body = JSONObject().apply {
+                    put("videoId", cleanId)
+                    put("enablePersistentPlaylistPanel", true)
+                    put("isAudioOnly", true)
+                },
+            )
+        }.getOrNull() ?: return@withContext cached
+
+        val panels = mutableListOf<JSONObject>()
+        collectObjectsByKey(nextResp, "playlistPanelVideoRenderer", panels)
+        val matchedPanel = panels.firstOrNull { it.optString("videoId") == cleanId }
+            ?: panels.firstOrNull()
+
+        var albumId: String? = cached?.albumId
+        var albumName: String? = cached?.albumName
+        var artistId: String? = cached?.artistId
+        var artistName: String? = cached?.artistName
+
+        if (matchedPanel != null) {
+            val (byArtId, byArtName, byAlbId, byAlbName) = extractIdsFromRuns(
+                matchedPanel.optJSONObject("longBylineText")?.optJSONArray("runs"),
+                matchedPanel.optJSONObject("shortBylineText")?.optJSONArray("runs"),
+            )
+            if (artistId == null) artistId = byArtId
+            if (artistName == null) artistName = byArtName
+            if (albumId == null) albumId = byAlbId
+            if (albumName == null) albumName = byAlbName
+
+            val (mAlbId, mAlbName, mArtId) = extractAlbumAndArtistFromMenu(matchedPanel.optJSONObject("menu"))
+            if (albumId == null) albumId = mAlbId
+            if (albumName == null) albumName = mAlbName
+            if (artistId == null) artistId = mArtId
+        }
+
+        if (albumId == null || artistId == null) {
+            val (rootAlbId, rootAlbName, rootArtId) = extractAlbumAndArtistFromMenu(nextResp)
+            if (albumId == null) albumId = rootAlbId
+            if (albumName == null) albumName = rootAlbName
+            if (artistId == null) artistId = rootArtId
+        }
+
+        val resolved = ResolvedSongMeta(
+            videoId = cleanId,
+            albumId = albumId,
+            albumName = albumName,
+            artistId = artistId,
+            artistName = artistName,
+        )
+        songMetaCache[cleanId] = resolved
+        resolved
+    }
 
     @Volatile
     private var cachedVersionAtMs: Long = 0L
@@ -657,13 +766,27 @@ object YouTubeMusicApi {
             resolvedPage.thumbnailUrl ?: thumbHint ?: resolvedPage.tracks.firstOrNull()?.thumbnailUrl,
             1200,
         ).takeIf { it.isNotBlank() }
+        val finalTitle = resolvedPage.title.takeUnless { it == "Collection" && titleHint.isNotBlank() } ?: titleHint.ifBlank { "Collection" }
+        val albumBrowseId = browseTarget?.takeIf { resolvedType == MusicCollectionType.ALBUM && it.startsWith("MPRE") }
+        val finalTracks = if (albumBrowseId != null) {
+            resolvedPage.tracks.map { tr ->
+                val enriched = tr.copy(
+                    albumId = tr.albumId ?: albumBrowseId,
+                    album = tr.album ?: finalTitle,
+                )
+                cacheSongMeta(enriched.videoId, enriched.albumId, enriched.album, enriched.artistId, enriched.artist)
+                enriched
+            }
+        } else {
+            resolvedPage.tracks
+        }
         MusicCollectionPage(
-            title = resolvedPage.title.takeUnless { it == "Collection" && titleHint.isNotBlank() } ?: titleHint.ifBlank { "Collection" },
+            title = finalTitle,
             subtitle = resolvedPage.subtitle.ifBlank { subtitleHint },
             description = resolvedPage.description,
             thumbnailUrl = finalArt,
             type = resolvedType,
-            tracks = resolvedPage.tracks,
+            tracks = finalTracks,
             relatedShelves = resolvedPage.shelves,
             radioPlaylistId = resolvedPage.radioPlaylistId ?: rawPlaylist,
             radioVideoId = resolvedPage.radioVideoId,
@@ -1609,22 +1732,15 @@ object YouTubeMusicApi {
                 .ifBlank { "YouTube Music" }
             val durText = item.optJSONObject("lengthText").runsText().takeIf { DURATION_REGEX.matches(it) }
             val thumb = item.optJSONObject("thumbnail")?.optJSONArray("thumbnails")?.bestThumb()
-            var artistId: String? = null
-            var albumId: String? = null
-            var albumName: String? = null
-            if (bylineRuns != null) {
-                for (i in 0 until bylineRuns.length()) {
-                    val run = bylineRuns.optJSONObject(i) ?: continue
-                    val txt = run.optString("text").trim()
-                    val ep = run.optJSONObject("navigationEndpoint")?.optJSONObject("browseEndpoint") ?: continue
-                    val bid = ep.optString("browseId").takeIf { it.isNotBlank() } ?: continue
-                    if (bid.startsWith("UC") && artistId == null) artistId = bid
-                    else if (bid.startsWith("MPRE") && albumId == null) {
-                        albumId = bid
-                        albumName = txt.takeIf { it.isNotBlank() }
-                    }
-                }
-            }
+            val (runArtistId, _, runAlbumId, runAlbumName) = extractIdsFromRuns(
+                bylineRuns,
+                item.optJSONObject("shortBylineText")?.optJSONArray("runs"),
+            )
+            val (menuAlbumId, menuAlbumName, menuArtistId) = extractAlbumAndArtistFromMenu(item.optJSONObject("menu"))
+            val artistId = runArtistId ?: menuArtistId
+            val albumId = runAlbumId ?: menuAlbumId
+            val albumName = runAlbumName ?: menuAlbumName
+            cacheSongMeta(vid, albumId, albumName, artistId, artist)
             out.putIfAbsent(
                 vid,
                 MusicTrack(
@@ -1811,6 +1927,17 @@ object YouTubeMusicApi {
         val isVideo = resolvedVideoId != null && !isAlbum && !isPlaylist && !isArtist &&
             subtitle.contains("views", ignoreCase = true)
 
+        val (subArtistId, _, subAlbumId, subAlbumName) = extractIdsFromRuns(
+            r.optJSONObject("subtitle")?.optJSONArray("runs"),
+        )
+        val (menuAlbumId, menuAlbumName, menuArtistId) = extractAlbumAndArtistFromMenu(r.optJSONObject("menu"))
+        val itemArtistId = subArtistId ?: menuArtistId
+        val itemAlbumId = subAlbumId ?: menuAlbumId
+        val itemAlbumName = subAlbumName ?: menuAlbumName
+        if (resolvedVideoId != null && !isAlbum && !isPlaylist && !isArtist) {
+            cacheSongMeta(resolvedVideoId, itemAlbumId, itemAlbumName, itemArtistId, subtitle.substringBefore(" • "))
+        }
+
         val finalId = resolvedBrowseId ?: playlistId ?: resolvedVideoId ?: title
         if (resolvedVideoId == null && resolvedBrowseId == null && playlistId == null) return null
 
@@ -1828,6 +1955,9 @@ object YouTubeMusicApi {
             isPlaylist = isPlaylist,
             isVideo = isVideo,
             collectionType = colType,
+            artistId = itemArtistId,
+            albumName = itemAlbumName,
+            albumId = itemAlbumId,
         )
     }
 
@@ -1901,9 +2031,13 @@ object YouTubeMusicApi {
         var albumName: String? = null
         val linkedArtists = mutableListOf<String>()
 
-        if (subtitleRuns != null) {
-            for (i in 0 until subtitleRuns.length()) {
-                val run = subtitleRuns.optJSONObject(i) ?: continue
+        for (cIdx in 0 until cols.length()) {
+            val colRuns = cols.optJSONObject(cIdx)
+                ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
+                ?.optJSONObject("text")
+                ?.optJSONArray("runs") ?: continue
+            for (i in 0 until colRuns.length()) {
+                val run = colRuns.optJSONObject(i) ?: continue
                 val txt = run.optString("text").trim()
                 val ep = run.optJSONObject("navigationEndpoint")?.optJSONObject("browseEndpoint") ?: continue
                 val bid = ep.optString("browseId").takeIf { it.isNotBlank() } ?: continue
@@ -1912,7 +2046,7 @@ object YouTubeMusicApi {
                     ?.optString("pageType").orEmpty()
                 if (pageType == "MUSIC_PAGE_TYPE_ARTIST" || bid.startsWith("UC")) {
                     if (artistId == null) artistId = bid
-                    if (txt.isNotBlank()) linkedArtists += txt
+                    if (cIdx > 0 && txt.isNotBlank() && txt !in linkedArtists) linkedArtists += txt
                 } else if (pageType == "MUSIC_PAGE_TYPE_ALBUM" || bid.startsWith("MPRE")) {
                     if (albumId == null) {
                         albumId = bid
@@ -1921,6 +2055,10 @@ object YouTubeMusicApi {
                 }
             }
         }
+        val (menuAlbumId, menuAlbumName, menuArtistId) = extractAlbumAndArtistFromMenu(r.optJSONObject("menu"))
+        if (albumId == null) albumId = menuAlbumId
+        if (albumName == null) albumName = menuAlbumName
+        if (artistId == null) artistId = menuArtistId
 
         val cleanArtist = linkedArtists.joinToString(", ").takeIf { it.isNotBlank() }
             ?: parts.firstOrNull {
@@ -1961,6 +2099,7 @@ object YouTubeMusicApi {
                 }
             }
 
+        cacheSongMeta(videoId, albumId, albumName, artistId, cleanArtist)
         return MusicTrack(
             videoId = videoId,
             title = title,
@@ -1975,6 +2114,75 @@ object YouTubeMusicApi {
             isExplicit = isExplicit,
             setVideoId = setVideoId,
         )
+    }
+
+    private data class RunBrowseIds(
+        val artistId: String? = null,
+        val artistName: String? = null,
+        val albumId: String? = null,
+        val albumName: String? = null,
+    )
+
+    private fun extractIdsFromRuns(vararg runArrays: JSONArray?): RunBrowseIds {
+        var artistId: String? = null
+        var artistName: String? = null
+        var albumId: String? = null
+        var albumName: String? = null
+        for (runs in runArrays) {
+            if (runs == null) continue
+            for (i in 0 until runs.length()) {
+                val run = runs.optJSONObject(i) ?: continue
+                val txt = run.optString("text").trim()
+                val ep = run.optJSONObject("navigationEndpoint")?.optJSONObject("browseEndpoint") ?: continue
+                val bid = ep.optString("browseId").takeIf { it.isNotBlank() } ?: continue
+                val pageType = ep.optJSONObject("browseEndpointContextSupportedConfigs")
+                    ?.optJSONObject("browseEndpointContextMusicConfig")
+                    ?.optString("pageType").orEmpty()
+                if (pageType == "MUSIC_PAGE_TYPE_ARTIST" || bid.startsWith("UC")) {
+                    if (artistId == null) {
+                        artistId = bid
+                        artistName = txt.takeIf { it.isNotBlank() }
+                    }
+                } else if (pageType == "MUSIC_PAGE_TYPE_ALBUM" || bid.startsWith("MPRE")) {
+                    if (albumId == null) {
+                        albumId = bid
+                        albumName = txt.takeIf { it.isNotBlank() }
+                    }
+                }
+            }
+        }
+        return RunBrowseIds(artistId = artistId, artistName = artistName, albumId = albumId, albumName = albumName)
+    }
+
+    private fun extractAlbumAndArtistFromMenu(menuRoot: JSONObject?): Triple<String?, String?, String?> {
+        if (menuRoot == null) return Triple(null, null, null)
+        val navItems = mutableListOf<JSONObject>()
+        collectObjectsByKey(menuRoot, "menuNavigationItemRenderer", navItems)
+        var albumId: String? = null
+        var albumName: String? = null
+        var artistId: String? = null
+        for (navItem in navItems) {
+            val ep = navItem.optJSONObject("navigationEndpoint")?.optJSONObject("browseEndpoint") ?: continue
+            val bid = ep.optString("browseId").takeIf { it.isNotBlank() } ?: continue
+            val pageType = ep.optJSONObject("browseEndpointContextSupportedConfigs")
+                ?.optJSONObject("browseEndpointContextMusicConfig")
+                ?.optString("pageType").orEmpty()
+            val iconType = navItem.optJSONObject("icon")?.optString("iconType").orEmpty()
+            val label = navItem.optJSONObject("text").runsText().trim()
+            if (pageType == "MUSIC_PAGE_TYPE_ALBUM" || bid.startsWith("MPRE") || iconType == "ALBUM") {
+                if (albumId == null) {
+                    albumId = bid
+                    albumName = label.takeIf {
+                        it.isNotBlank() &&
+                            !it.equals("Go to album", ignoreCase = true) &&
+                            !it.equals("View album", ignoreCase = true)
+                    }
+                }
+            } else if (pageType == "MUSIC_PAGE_TYPE_ARTIST" || bid.startsWith("UC") || iconType == "ARTIST") {
+                if (artistId == null) artistId = bid
+            }
+        }
+        return Triple(albumId, albumName, artistId)
     }
 
     private fun findLyricsBrowseId(nextResp: JSONObject): String? {

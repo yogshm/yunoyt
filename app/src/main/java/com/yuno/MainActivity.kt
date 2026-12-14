@@ -263,6 +263,16 @@ fun YunoApp() {
     val reduced = rememberReducedMotion()
     val playerDock = remember { PlayerDock() }
     var showNowPlaying by remember { mutableStateOf(false) }
+    LaunchedEffect(com.yuno.music.MusicNavBridge.pendingCollection, com.yuno.music.MusicNavBridge.pendingArtist) {
+        if (com.yuno.music.MusicNavBridge.pendingCollection != null ||
+            com.yuno.music.MusicNavBridge.pendingArtist != null
+        ) {
+            showNowPlaying = false
+            player.expanded = false
+            dropStack()
+            tab = Tab.Music
+        }
+    }
     val playerSheetMotion = remember {
         PlayerSheetMotion(
             scope = scope,
