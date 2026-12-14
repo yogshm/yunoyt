@@ -54,6 +54,11 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.yuno.Account
 import com.yuno.PlayerState
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.PushPin
+import androidx.compose.ui.platform.LocalContext
 import kotlinx.coroutines.launch
 
 /**
@@ -62,6 +67,7 @@ import kotlinx.coroutines.launch
  * - **Saved Playlists & Albums** horizontal square shelf (`MusicCollectionScreen`);
  * - **Recently Played** horizontal shelf backed by local `SharedPreferences` ([MusicHistoryStore]).
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun MusicLibraryScreen(
     player: PlayerState,
@@ -72,20 +78,33 @@ fun MusicLibraryScreen(
     modifier: Modifier = Modifier,
 ) {
     val c = MaterialTheme.colorScheme
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val signedIn = Account.signedIn
 
+    LaunchedEffect(Unit) { MusicPinnedPlaylists.initIfNeeded(context) }
+
     var libraryData by remember(signedIn) { mutableStateOf<MusicLibraryData?>(null) }
     var loading by remember(signedIn) { mutableStateOf(signedIn) }
+    var showCreateDialog by remember { mutableStateOf(false) }
+    var statusToast by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(signedIn) {
+    LaunchedEffect(signedIn, MusicLibrarySync.version) {
         if (signedIn) {
             loading = true
-            libraryData = runCatching { YouTubeMusicApi.fetchLibraryData() }.getOrNull()
+            libraryData = runCatching {
+                YouTubeMusicApi.fetchLibraryData(forceRefresh = MusicLibrarySync.version > 0)
+            }.getOrNull()
             loading = false
         } else {
             loading = false
         }
+    }
+
+    LaunchedEffect(statusToast) {
+        if (statusToast == null) return@LaunchedEffect
+        kotlinx.coroutines.delay(2_600L)
+        statusToast = null
     }
 
     val likedSongs = remember(signedIn, libraryData, MusicHistoryStore.localLikedTracks) {
@@ -95,7 +114,14 @@ fun MusicLibraryScreen(
             MusicHistoryStore.localLikedTracks
         }
     }
-    val collections = libraryData?.collections.orEmpty()
+    val pinnedSet = MusicPinnedPlaylists.pinnedIds
+    val collections = remember(libraryData, pinnedSet) {
+        val raw = libraryData?.collections.orEmpty()
+        raw.sortedByDescending { col ->
+            val pid = (col.playlistId ?: col.browseId?.removePrefix("VL")).orEmpty()
+            if (pid.isNotEmpty() && pid in pinnedSet) 1 else 0
+        }
+    }
     val recentTracks = MusicHistoryStore.recentTracks
 
     Column(
@@ -123,10 +149,29 @@ fun MusicLibraryScreen(
             Spacer(Modifier.weight(1f))
             if (loading) {
                 CircularProgressIndicator(
-                    modifier = Modifier.padding(end = 14.dp).size(18.dp),
+                    modifier = Modifier.padding(end = 10.dp).size(18.dp),
                     strokeWidth = 2.dp,
                     color = Color(0xFFFF0033),
                 )
+            }
+            Row(
+                modifier = Modifier
+                    .padding(end = 6.dp)
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(c.surfaceContainerHigh)
+                    .clickable {
+                        if (!signedIn) {
+                            statusToast = "Sign in to manage YouTube Music playlists & library"
+                        } else {
+                            showCreateDialog = true
+                        }
+                    }
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Icons.Rounded.Add, null, tint = c.onSurface, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("New playlist", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = c.onSurface)
             }
         }
 
@@ -305,36 +350,97 @@ fun MusicLibraryScreen(
                             horizontalArrangement = Arrangement.spacedBy(14.dp),
                         ) {
                             itemsIndexed(collections, key = { idx, item -> "lib_col_${idx}_${item.id}" }) { _, item ->
-                                Column(
-                                    modifier = Modifier
-                                        .width(148.dp)
-                                        .clickable { onOpenCollection(item) },
-                                ) {
-                                    AsyncImage(
-                                        model = YouTubeMusicApi.upgradeArtworkUrl(item.thumbnailUrl, 480),
-                                        contentDescription = item.title,
-                                        contentScale = ContentScale.Crop,
+                                val pid = (item.playlistId ?: item.browseId?.removePrefix("VL")).orEmpty()
+                                val isPinned = pid.isNotEmpty() && pid in pinnedSet
+                                var pinMenuOpen by remember { mutableStateOf(false) }
+                                Box {
+                                    Column(
                                         modifier = Modifier
-                                            .size(148.dp)
-                                            .clip(RoundedCornerShape(12.dp))
-                                            .background(c.surfaceContainerHigh),
-                                    )
-                                    Spacer(Modifier.height(6.dp))
-                                    Text(
-                                        text = item.title,
-                                        fontSize = 13.5.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = c.onSurface,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    if (item.subtitle.isNotBlank()) {
+                                            .width(148.dp)
+                                            .combinedClickable(
+                                                onClick = { onOpenCollection(item) },
+                                                onLongClick = { if (pid.isNotEmpty()) pinMenuOpen = true },
+                                            ),
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(148.dp)
+                                                .clip(RoundedCornerShape(12.dp))
+                                                .background(c.surfaceContainerHigh),
+                                        ) {
+                                            AsyncImage(
+                                                model = YouTubeMusicApi.upgradeArtworkUrl(item.thumbnailUrl, 480),
+                                                contentDescription = item.title,
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier.fillMaxSize(),
+                                            )
+                                            if (isPinned) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .align(Alignment.TopEnd)
+                                                        .padding(6.dp)
+                                                        .clip(RoundedCornerShape(10.dp))
+                                                        .background(Color.Black.copy(alpha = 0.65f))
+                                                        .padding(4.dp),
+                                                ) {
+                                                    Icon(
+                                                        Icons.Rounded.PushPin,
+                                                        contentDescription = "Pinned",
+                                                        tint = Color.White,
+                                                        modifier = Modifier.size(13.dp),
+                                                    )
+                                                }
+                                            }
+                                            if (pid.isNotEmpty()) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .align(Alignment.BottomEnd)
+                                                        .padding(4.dp)
+                                                        .clip(RoundedCornerShape(10.dp))
+                                                        .background(Color.Black.copy(alpha = 0.55f))
+                                                        .clickable { pinMenuOpen = true }
+                                                        .padding(4.dp),
+                                                ) {
+                                                    Icon(
+                                                        Icons.Rounded.MoreVert,
+                                                        contentDescription = "Options",
+                                                        tint = Color.White,
+                                                        modifier = Modifier.size(15.dp),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        Spacer(Modifier.height(6.dp))
                                         Text(
-                                            text = item.subtitle,
-                                            fontSize = 12.sp,
-                                            color = c.onSurfaceVariant,
-                                            maxLines = 1,
+                                            text = item.title,
+                                            fontSize = 13.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = c.onSurface,
+                                            maxLines = 2,
                                             overflow = TextOverflow.Ellipsis,
+                                        )
+                                        if (item.subtitle.isNotBlank()) {
+                                            Text(
+                                                text = item.subtitle,
+                                                fontSize = 12.sp,
+                                                color = c.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                    androidx.compose.material3.DropdownMenu(
+                                        expanded = pinMenuOpen,
+                                        onDismissRequest = { pinMenuOpen = false },
+                                    ) {
+                                        androidx.compose.material3.DropdownMenuItem(
+                                            text = { Text(if (isPinned) "Unpin from top" else "Pin to top") },
+                                            leadingIcon = { Icon(Icons.Rounded.PushPin, null) },
+                                            onClick = {
+                                                pinMenuOpen = false
+                                                val nowPinned = MusicPinnedPlaylists.toggle(context, pid)
+                                                statusToast = if (nowPinned) "Pinned to top" else "Unpinned"
+                                            },
                                         )
                                     }
                                 }
@@ -387,5 +493,35 @@ fun MusicLibraryScreen(
                 }
             }
         }
+        if (statusToast != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = bottomPadding + 14.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = statusToast.orEmpty(),
+                    color = Color.White,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(Color(0xEB1D1D22))
+                        .padding(horizontal = 14.dp, vertical = 7.dp),
+                )
+            }
+        }
+    }
+
+    if (showCreateDialog) {
+        CreateMusicPlaylistDialog(
+            onDismiss = { showCreateDialog = false },
+            onCreated = { _, title ->
+                showCreateDialog = false
+                statusToast = "Created \"$title\""
+            },
+            onMessage = { statusToast = it },
+        )
     }
 }

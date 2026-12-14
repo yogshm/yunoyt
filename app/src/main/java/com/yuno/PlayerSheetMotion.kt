@@ -77,6 +77,8 @@ class PlayerSheetMotion(
     private fun travel(): Float =
         dock.sheetTravel.takeIf { it > 0f } ?: android.content.res.Resources.getSystem().displayMetrics.heightPixels.toFloat()
 
+    internal fun currentTravelPx(): Float = travel()
+
     private fun sheetOffset(): Float = try {
         sheet?.requireOffset() ?: Float.NaN
     } catch (_: IllegalStateException) {
@@ -274,14 +276,21 @@ class PlayerSheetMotion(
         held = (held + delta).coerceIn(0f, travel())
     }
 
-    override fun release(velocity: Float) {
+    override fun release(velocity: Float) =
+        releaseWithThreshold(velocity, dismissFraction = 0.5f, minFlingVelocityPx = flingVelocity)
+
+    fun releaseWithThreshold(
+        velocity: Float,
+        dismissFraction: Float = 0.22f,
+        minFlingVelocityPx: Float = flingVelocity,
+    ) {
         if (!holding) return
         val travel = travel()
         val seconds = (System.nanoTime() - pullStartNanos) / 1e9f
         val average = if (seconds > 0f) (held - pullStartAt) / seconds else 0f
         val speed = if (abs(average) > abs(velocity)) average else velocity
-        val flick = abs(speed) >= flingVelocity
-        val open = if (flick) speed < 0f else held < travel / 2f
+        val flick = abs(speed) >= minFlingVelocityPx
+        val open = if (flick) speed < 0f else held < travel * dismissFraction
         if (!open) {
             isClosing = true
             quietWindow()

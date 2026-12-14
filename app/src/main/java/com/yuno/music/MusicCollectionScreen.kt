@@ -1,9 +1,16 @@
 package com.yuno.music
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -13,6 +20,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -24,21 +32,34 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Bookmark
+import androidx.compose.material.icons.rounded.BookmarkBorder
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.DragHandle
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Equalizer
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Shuffle
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -53,17 +74,22 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.yuno.Account
 import com.yuno.PlayerState
 import com.yuno.rememberArtworkPalette
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 /**
  * BitChord-inspired Collection / Mix / Album / Playlist / Station screen:
@@ -85,12 +111,32 @@ fun MusicCollectionScreen(
 ) {
     val c = MaterialTheme.colorScheme
     val context = LocalContext.current
+    val density = LocalDensity.current
     val scope = rememberCoroutineScope()
 
     var page by remember(request) { mutableStateOf<MusicCollectionPage?>(null) }
     var loading by remember(request) { mutableStateOf(true) }
     var error by remember(request) { mutableStateOf<String?>(null) }
     var loadingMore by remember(request) { mutableStateOf(false) }
+
+    var menuExpanded by remember { mutableStateOf(false) }
+    var reorderMode by remember(request) { mutableStateOf(false) }
+    var showRenameDialog by remember { mutableStateOf(false) }
+    var showDeleteDialog by remember { mutableStateOf(false) }
+    var deleting by remember { mutableStateOf(false) }
+    var statusBanner by remember { mutableStateOf<String?>(null) }
+    var undoRemovedTrack by remember { mutableStateOf<Pair<Int, MusicTrack>?>(null) }
+
+    fun showBanner(msg: String) {
+        statusBanner = msg
+    }
+
+    LaunchedEffect(statusBanner, undoRemovedTrack) {
+        if (statusBanner == null && undoRemovedTrack == null) return@LaunchedEffect
+        delay(4_000L)
+        statusBanner = null
+        undoRemovedTrack = null
+    }
 
     fun load() {
         scope.launch {
@@ -133,7 +179,7 @@ fun MusicCollectionScreen(
             .build()
     }
 
-    Column(
+    Box(
         modifier = modifier
             .fillMaxSize()
             .background(c.background)
@@ -147,6 +193,7 @@ fun MusicCollectionScreen(
                 )
             },
     ) {
+        Column(modifier = Modifier.fillMaxSize()) {
         // Clean Top Bar
         Row(
             modifier = Modifier
@@ -164,7 +211,57 @@ fun MusicCollectionScreen(
                 fontSize = 15.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = c.onSurface.copy(alpha = 0.85f),
+                modifier = Modifier.weight(1f),
             )
+            val ownedPid = page?.takeIf { it.isOwnedByUser }?.playlistId
+            if (ownedPid != null && Account.signedIn) {
+                if (reorderMode) {
+                    Text(
+                        text = "Done",
+                        color = c.primary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable { reorderMode = false }
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                    )
+                }
+                Box {
+                    IconButton(onClick = { menuExpanded = true }) {
+                        Icon(Icons.Rounded.MoreHoriz, "Playlist options", tint = c.onSurface)
+                    }
+                    DropdownMenu(
+                        expanded = menuExpanded,
+                        onDismissRequest = { menuExpanded = false },
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Rename playlist") },
+                            leadingIcon = { Icon(Icons.Rounded.Edit, null) },
+                            onClick = {
+                                menuExpanded = false
+                                showRenameDialog = true
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(if (reorderMode) "Exit reorder mode" else "Reorder songs") },
+                            leadingIcon = { Icon(Icons.Rounded.DragHandle, null) },
+                            onClick = {
+                                menuExpanded = false
+                                reorderMode = !reorderMode
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Delete playlist", color = Color(0xFFFF5A76)) },
+                            leadingIcon = { Icon(Icons.Rounded.Delete, null, tint = Color(0xFFFF5A76)) },
+                            onClick = {
+                                menuExpanded = false
+                                showDeleteDialog = true
+                            },
+                        )
+                    }
+                }
+            }
         }
 
         when {
@@ -248,9 +345,14 @@ fun MusicCollectionScreen(
                             Spacer(Modifier.height(16.dp))
 
                             if (tracks.isNotEmpty()) {
+                                val showSavePill = !data.isOwnedByUser &&
+                                    data.type != MusicCollectionType.MIX &&
+                                    data.type != MusicCollectionType.STATION &&
+                                    (data.playlistId != null || data.saveFeedbackToken != null || data.unsaveFeedbackToken != null)
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Button(
                                         onClick = { player.playMusicQueue(tracks, startIndex = 0, shuffle = false) },
@@ -278,6 +380,54 @@ fun MusicCollectionScreen(
                                         Spacer(Modifier.width(6.dp))
                                         Text("Shuffle", fontWeight = FontWeight.Bold, fontSize = 14.sp)
                                     }
+                                    if (showSavePill) {
+                                        val isSaved = data.isSavedInLibrary
+                                        Box(
+                                            modifier = Modifier
+                                                .size(44.dp)
+                                                .clip(CircleShape)
+                                                .background(
+                                                    if (isSaved) c.onSurface else c.surfaceContainerHigh,
+                                                )
+                                                .border(
+                                                    0.8.dp,
+                                                    c.outlineVariant.copy(alpha = 0.5f),
+                                                    CircleShape,
+                                                )
+                                                .clickable {
+                                                    if (!Account.signedIn) {
+                                                        showBanner("Sign in to manage YouTube Music playlists & library")
+                                                        return@clickable
+                                                    }
+                                                    val nextSaved = !isSaved
+                                                    page = data.copy(isSavedInLibrary = nextSaved)
+                                                    val fbTok = if (nextSaved) data.saveFeedbackToken else data.unsaveFeedbackToken
+                                                    scope.launch {
+                                                        runCatching {
+                                                            YouTubeMusicApi.toggleSaveCollectionToLibrary(
+                                                                playlistId = data.playlistId,
+                                                                save = nextSaved,
+                                                                feedbackToken = fbTok,
+                                                            )
+                                                        }.onSuccess {
+                                                            MusicLibrarySync.bump()
+                                                            showBanner(if (nextSaved) "Saved to Library" else "Removed from Library")
+                                                        }.onFailure {
+                                                            page = data.copy(isSavedInLibrary = isSaved)
+                                                            showBanner("Couldn't update Library")
+                                                        }
+                                                    }
+                                                },
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Icon(
+                                                imageVector = if (isSaved) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
+                                                contentDescription = if (isSaved) "Saved" else "Save to Library",
+                                                tint = if (isSaved) c.background else c.onSurface,
+                                                modifier = Modifier.size(20.dp),
+                                            )
+                                        }
+                                    }
                                 }
                             }
                             Spacer(Modifier.height(14.dp))
@@ -298,22 +448,107 @@ fun MusicCollectionScreen(
                             }
                         }
                     } else {
+                        val removeThresholdPx = with(density) { 88.dp.toPx() }
+                        val ownedPid = data.takeIf { it.isOwnedByUser }?.playlistId
+
+                        fun removeTrackAt(idx: Int, track: MusicTrack) {
+                            val pid = ownedPid ?: return
+                            val svid = track.setVideoId ?: return
+                            val updated = tracks.toMutableList().also { it.removeAt(idx) }
+                            page = data.copy(tracks = updated)
+                            undoRemovedTrack = idx to track
+                            statusBanner = "Removed from playlist"
+                            scope.launch {
+                                runCatching { YouTubeMusicApi.removeSongFromPlaylist(pid, track.videoId, svid) }
+                                    .onFailure {
+                                        page = data.copy(tracks = tracks)
+                                        undoRemovedTrack = null
+                                        showBanner("Couldn't remove song")
+                                    }
+                            }
+                        }
+
+                        fun moveOwnedTrack(fromIdx: Int, toIdx: Int) {
+                            val pid = ownedPid ?: return
+                            if (toIdx !in tracks.indices || fromIdx == toIdx) return
+                            val moving = tracks[fromIdx]
+                            val svid = moving.setVideoId ?: return
+                            val reordered = tracks.toMutableList().apply {
+                                val item = removeAt(fromIdx)
+                                add(toIdx, item)
+                            }
+                            page = data.copy(tracks = reordered)
+                            val beforeSvid = reordered.getOrNull(toIdx + 1)?.setVideoId
+                            val afterSvid = reordered.getOrNull(toIdx - 1)?.setVideoId
+                            scope.launch {
+                                runCatching {
+                                    YouTubeMusicApi.reorderPlaylistSong(
+                                        playlistId = pid,
+                                        setVideoId = svid,
+                                        movedBeforeSetVideoId = beforeSvid,
+                                        fallbackAfterSetVideoId = afterSvid,
+                                    )
+                                }
+                            }
+                        }
+
                         itemsIndexed(
                             items = tracks,
-                            key = { idx, t -> "${idx}_${t.videoId}" },
+                            key = { idx, t -> "${t.setVideoId ?: idx}_${t.videoId}" },
                             contentType = { _, _ -> "collection_track" },
                         ) { idx, track ->
                             val isPlaying = currentPlayingId == track.videoId
-                            Row(
+                            val canSwipeRemove = ownedPid != null && !track.setVideoId.isNullOrBlank() && !reorderMode
+                            var rowSwipeX by remember(track.setVideoId ?: track.videoId) { mutableFloatStateOf(0f) }
+
+                            Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable {
-                                        player.playMusicQueue(tracks, startIndex = idx, shuffle = false)
-                                    }
-                                    .background(if (isPlaying) c.primary.copy(alpha = 0.08f) else Color.Transparent)
-                                    .padding(horizontal = 16.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
+                                    .then(
+                                        if (canSwipeRemove) {
+                                            Modifier.background(if (rowSwipeX < -12f) Color(0xFF8C1D2D) else Color.Transparent)
+                                        } else Modifier,
+                                    ),
                             ) {
+                                if (canSwipeRemove && rowSwipeX < -12f) {
+                                    Row(
+                                        modifier = Modifier
+                                            .align(Alignment.CenterEnd)
+                                            .padding(end = 20.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Icon(Icons.Rounded.Delete, null, tint = Color.White, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Remove", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .offset { IntOffset(rowSwipeX.roundToInt(), 0) }
+                                        .then(
+                                            if (canSwipeRemove) {
+                                                Modifier.draggable(
+                                                    state = rememberDraggableState { d ->
+                                                        rowSwipeX = (rowSwipeX + d).coerceIn(-removeThresholdPx * 1.4f, 0f)
+                                                    },
+                                                    orientation = Orientation.Horizontal,
+                                                    onDragStopped = { v ->
+                                                        if (rowSwipeX < -removeThresholdPx || v < -850f) {
+                                                            removeTrackAt(idx, track)
+                                                        }
+                                                        rowSwipeX = 0f
+                                                    },
+                                                )
+                                            } else Modifier,
+                                        )
+                                        .background(if (isPlaying) c.primary.copy(alpha = 0.08f) else c.background)
+                                        .clickable(enabled = !reorderMode) {
+                                            player.playMusicQueue(tracks, startIndex = idx, shuffle = false)
+                                        }
+                                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
                                 if (isAlbum) {
                                     Box(
                                         modifier = Modifier.width(34.dp),
@@ -381,13 +616,32 @@ fun MusicCollectionScreen(
                                     )
                                 }
 
-                                IconButton(onClick = { onMenuTrack(track) }) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.MoreVert,
-                                        contentDescription = "Track options",
-                                        tint = c.onSurfaceVariant,
-                                        modifier = Modifier.size(20.dp),
-                                    )
+                                if (reorderMode && ownedPid != null && !track.setVideoId.isNullOrBlank()) {
+                                    if (idx > 0) {
+                                        IconButton(onClick = { moveOwnedTrack(idx, idx - 1) }, modifier = Modifier.size(32.dp)) {
+                                            Icon(Icons.Rounded.KeyboardArrowUp, "Move up", tint = c.onSurface, modifier = Modifier.size(20.dp))
+                                        }
+                                    }
+                                    if (idx < tracks.lastIndex) {
+                                        IconButton(onClick = { moveOwnedTrack(idx, idx + 1) }, modifier = Modifier.size(32.dp)) {
+                                            Icon(Icons.Rounded.KeyboardArrowDown, "Move down", tint = c.onSurface, modifier = Modifier.size(20.dp))
+                                        }
+                                    }
+                                } else {
+                                    if (canSwipeRemove) {
+                                        IconButton(onClick = { removeTrackAt(idx, track) }, modifier = Modifier.size(34.dp)) {
+                                            Icon(Icons.Rounded.Delete, "Remove from playlist", tint = c.onSurfaceVariant, modifier = Modifier.size(18.dp))
+                                        }
+                                    }
+                                    IconButton(onClick = { onMenuTrack(track) }) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.MoreVert,
+                                            contentDescription = "Track options",
+                                            tint = c.onSurfaceVariant,
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                    }
+                                }
                                 }
                             }
                         }
@@ -464,5 +718,110 @@ fun MusicCollectionScreen(
                 }
             }
         }
+        }
+
+        AnimatedVisibility(
+            visible = statusBanner != null,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = bottomPadding + 16.dp),
+        ) {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(22.dp))
+                    .background(Color(0xEB1D1D22))
+                    .border(0.6.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(22.dp))
+                    .padding(horizontal = 16.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = statusBanner.orEmpty(),
+                    color = Color.White,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+                val undo = undoRemovedTrack
+                val pid = page?.playlistId
+                if (undo != null && pid != null) {
+                    Spacer(Modifier.width(12.dp))
+                    Text(
+                        text = "UNDO",
+                        color = Color(0xFFFF4E78),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.clickable {
+                            val curPage = page ?: return@clickable
+                            val restored = curPage.tracks.toMutableList().apply {
+                                add(undo.first.coerceIn(0, size), undo.second)
+                            }
+                            page = curPage.copy(tracks = restored)
+                            undoRemovedTrack = null
+                            statusBanner = null
+                            scope.launch {
+                                runCatching { YouTubeMusicApi.addSongsToPlaylist(pid, listOf(undo.second.videoId)) }
+                            }
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    val curPage = page
+    val ownedPid = curPage?.takeIf { it.isOwnedByUser }?.playlistId
+    if (showRenameDialog && ownedPid != null) {
+        RenameMusicPlaylistDialog(
+            playlistId = ownedPid,
+            currentTitle = curPage.title,
+            onDismiss = { showRenameDialog = false },
+            onRenamed = { newTitle ->
+                showRenameDialog = false
+                page = curPage.copy(title = newTitle)
+                showBanner("Renamed to \"$newTitle\"")
+            },
+            onMessage = { showBanner(it) },
+        )
+    }
+
+    if (showDeleteDialog && ownedPid != null) {
+        AlertDialog(
+            onDismissRequest = { if (!deleting) showDeleteDialog = false },
+            containerColor = Color(0xFF1C1C22),
+            titleContentColor = Color.White,
+            textContentColor = Color.White,
+            title = { Text("Delete playlist?", fontWeight = FontWeight.Bold) },
+            text = { Text("Remove \"${curPage.title}\" from your YouTube Music account?") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (deleting) return@Button
+                        deleting = true
+                        scope.launch {
+                            runCatching { YouTubeMusicApi.deletePlaylist(ownedPid) }
+                                .onSuccess {
+                                    deleting = false
+                                    showDeleteDialog = false
+                                    onBack()
+                                }
+                                .onFailure { t ->
+                                    deleting = false
+                                    showBanner(t.message ?: "Couldn't delete playlist")
+                                }
+                        }
+                    },
+                    enabled = !deleting,
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFF375F), contentColor = Color.White),
+                ) {
+                    Text(if (deleting) "Deleting..." else "Delete", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteDialog = false }, enabled = !deleting) {
+                    Text("Cancel", color = Color.White.copy(alpha = 0.78f))
+                }
+            },
+        )
     }
 }

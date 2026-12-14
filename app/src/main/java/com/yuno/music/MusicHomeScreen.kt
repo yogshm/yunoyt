@@ -19,9 +19,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -95,6 +97,7 @@ fun MusicHomeScreen(
     isMusicMiniVisible: Boolean,
     onAccount: () -> Unit,
     onOpenAsVideo: (VideoItem) -> Unit,
+    scrollToTop: Int = 0,
     modifier: Modifier = Modifier,
 ) {
     val c = MaterialTheme.colorScheme
@@ -107,13 +110,19 @@ fun MusicHomeScreen(
     var selectedChip by remember { mutableStateOf<MusicMoodChip?>(null) }
 
     var searchMode by remember { mutableStateOf(false) }
+    var searchScope by remember { mutableStateOf(MusicSearchScope.YOUTUBE_MUSIC) }
     var searchQuery by remember { mutableStateOf("") }
     var searchFilter by remember { mutableStateOf(MusicSearchFilter.ALL) }
     var searchResult by remember { mutableStateOf<MusicSearchResult?>(null) }
     var loadingSearch by remember { mutableStateOf(false) }
+    var searchError by remember { mutableStateOf<String?>(null) }
 
     var navStack by remember { mutableStateOf<List<MusicNavRoute>>(emptyList()) }
     var menuTrack by remember { mutableStateOf<MusicTrack?>(null) }
+    var playlistPickerIds by remember { mutableStateOf<List<String>>(emptyList()) }
+    var playlistPickerLabel by remember { mutableStateOf<String?>(null) }
+    var actionToast by remember { mutableStateOf<String?>(null) }
+    val homeListState = rememberLazyListState()
 
     val extraMiniBottom = if (isMusicMiniVisible) 76.dp else 0.dp
     val listBottomPad = contentPadding.calculateBottomPadding() + extraMiniBottom
@@ -140,17 +149,29 @@ fun MusicHomeScreen(
         }
     }
 
-    fun runSearch(q: String = searchQuery, filter: MusicSearchFilter = searchFilter) {
+    fun runSearch(
+        q: String = searchQuery,
+        filter: MusicSearchFilter = searchFilter,
+        scopeMode: MusicSearchScope = searchScope,
+    ) {
         val clean = q.trim()
-        if (clean.isEmpty()) return
+        if (scopeMode == MusicSearchScope.YOUTUBE_MUSIC && clean.isEmpty()) return
         scope.launch {
             loadingSearch = true
-            runCatching { YouTubeMusicApi.searchMusic(clean, filter) }
+            searchError = null
+            runCatching {
+                if (scopeMode == MusicSearchScope.YOUR_LIBRARY) {
+                    YouTubeMusicApi.searchLibrary(clean, filter)
+                } else {
+                    YouTubeMusicApi.searchMusic(clean, filter)
+                }
+            }
                 .onSuccess { res ->
                     searchResult = res
                     loadingSearch = false
                 }
-                .onFailure {
+                .onFailure { err ->
+                    searchError = err.message ?: "Search failed"
                     loadingSearch = false
                 }
         }
@@ -175,6 +196,16 @@ fun MusicHomeScreen(
     LaunchedEffect(Unit) {
         if (homePage == null) loadHome(null)
     }
+    val initialScrollSignal = remember { scrollToTop }
+    LaunchedEffect(scrollToTop) {
+        if (scrollToTop != initialScrollSignal) {
+            when {
+                navStack.isNotEmpty() -> navStack = emptyList()
+                searchMode -> searchMode = false
+                else -> homeListState.animateScrollToItem(0)
+            }
+        }
+    }
     LaunchedEffect(MusicNavBridge.pendingCollection, MusicNavBridge.pendingArtist) {
         MusicNavBridge.pendingCollection?.let { item ->
             MusicNavBridge.pendingCollection = null
@@ -197,96 +228,157 @@ fun MusicHomeScreen(
         }
     }
 
-    when (currentNav) {
-        is MusicNavRoute.Collection -> {
-            MusicCollectionScreen(
-                request = currentNav.item,
-                player = player,
-                bottomPadding = listBottomPad,
-                onBack = { navStack = navStack.dropLast(1) },
-                onOpenCollection = ::openCollection,
-                onOpenArtist = ::openArtist,
-                onMenuTrack = { menuTrack = it },
-                modifier = modifier,
-            )
-        }
-        is MusicNavRoute.Artist -> {
-            MusicArtistScreen(
-                artist = currentNav.item,
-                player = player,
-                bottomPadding = listBottomPad,
-                onBack = { navStack = navStack.dropLast(1) },
-                onOpenCollection = ::openCollection,
-                onOpenArtist = ::openArtist,
-                onMenuTrack = { menuTrack = it },
-                modifier = modifier,
-            )
-        }
-        MusicNavRoute.Library -> {
-            MusicLibraryScreen(
-                player = player,
-                bottomPadding = listBottomPad,
-                onBack = { navStack = navStack.dropLast(1) },
-                onOpenCollection = ::openCollection,
-                onMenuTrack = { menuTrack = it },
-                modifier = modifier,
-            )
-        }
-        null -> {
-            Column(
-                modifier = modifier
-                    .fillMaxSize()
-                    .background(c.background),
-            ) {
-                MusicTopHeader(
-                    searchMode = searchMode,
-                    searchQuery = searchQuery,
-                    onQueryChange = { searchQuery = it },
-                    onSearchSubmit = { runSearch(searchQuery, searchFilter) },
-                    onBack = if (searchMode) { { searchMode = false } } else null,
-                    onOpenLibrary = { navStack = navStack + MusicNavRoute.Library },
-                    onOpenSearch = { searchMode = true },
-                    onAccount = onAccount,
+    Box(modifier = modifier.fillMaxSize()) {
+        when (currentNav) {
+            is MusicNavRoute.Collection -> {
+                MusicCollectionScreen(
+                    request = currentNav.item,
+                    player = player,
+                    bottomPadding = listBottomPad,
+                    onBack = { navStack = navStack.dropLast(1) },
+                    onOpenCollection = ::openCollection,
+                    onOpenArtist = ::openArtist,
+                    onMenuTrack = { menuTrack = it },
+                    modifier = Modifier.fillMaxSize(),
                 )
+            }
+            is MusicNavRoute.Artist -> {
+                MusicArtistScreen(
+                    artist = currentNav.item,
+                    player = player,
+                    bottomPadding = listBottomPad,
+                    onBack = { navStack = navStack.dropLast(1) },
+                    onOpenCollection = ::openCollection,
+                    onOpenArtist = ::openArtist,
+                    onMenuTrack = { menuTrack = it },
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+            MusicNavRoute.Library -> {
+                MusicLibraryScreen(
+                    player = player,
+                    bottomPadding = listBottomPad,
+                    onBack = { navStack = navStack.dropLast(1) },
+                    onOpenCollection = ::openCollection,
+                    onMenuTrack = { menuTrack = it },
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+            null -> {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(c.background),
+                ) {
+                    MusicTopHeader(
+                        searchMode = searchMode,
+                        searchQuery = searchQuery,
+                        onQueryChange = { q ->
+                            searchQuery = q
+                            if (searchScope == MusicSearchScope.YOUR_LIBRARY) {
+                                runSearch(q, searchFilter, MusicSearchScope.YOUR_LIBRARY)
+                            }
+                        },
+                        onSearchSubmit = { runSearch(searchQuery, searchFilter, searchScope) },
+                        onBack = if (searchMode) { { searchMode = false } } else null,
+                        onOpenLibrary = { navStack = navStack + MusicNavRoute.Library },
+                        onOpenSearch = {
+                            searchMode = true
+                            if (searchScope == MusicSearchScope.YOUR_LIBRARY) {
+                                runSearch(searchQuery, searchFilter, MusicSearchScope.YOUR_LIBRARY)
+                            }
+                        },
+                        onAccount = onAccount,
+                    )
 
-                if (searchMode) {
-                    MusicSearchContent(
-                        filter = searchFilter,
-                        result = searchResult,
-                        loading = loadingSearch,
-                        bottomPad = listBottomPad,
-                        onSelectFilter = { f ->
-                            searchFilter = f
-                            if (searchQuery.isNotBlank()) runSearch(searchQuery, f)
-                        },
-                        onPlayTrack = { player.playMusicTrack(it) },
-                        onOpenItem = ::openShelfItem,
-                        onMenuTrack = { menuTrack = it },
-                    )
-                } else {
-                    MusicHomeFeedContent(
-                        homePage = homePage,
-                        baseChips = baseChips,
-                        loading = loadingHome,
-                        error = homeError,
-                        selectedChip = selectedChip,
-                        bottomPad = listBottomPad,
-                        onRetry = { loadHome(selectedChip) },
-                        onSelectChip = { chip ->
-                            val isSame = selectedChip?.title == chip.title &&
-                                selectedChip?.browseId == chip.browseId &&
-                                selectedChip?.params == chip.params
-                            val next = if (isSame) null else chip
-                            selectedChip = next
-                            loadHome(next)
-                        },
-                        onPlayTrack = { track, _, _ ->
-                            player.playMusicTrack(track, startRadio = true)
-                        },
-                        onOpenItem = ::openShelfItem,
-                        onMenuTrack = { menuTrack = it },
-                    )
+                    if (searchMode) {
+                        MusicSearchScreen(
+                            scopeMode = searchScope,
+                            filter = searchFilter,
+                            query = searchQuery,
+                            result = searchResult,
+                            loading = loadingSearch,
+                            error = searchError,
+                            bottomPad = listBottomPad,
+                            onSelectScope = { nextScope ->
+                                searchScope = nextScope
+                                searchError = null
+                                if (nextScope == MusicSearchScope.YOUR_LIBRARY || searchQuery.isNotBlank()) {
+                                    runSearch(searchQuery, searchFilter, nextScope)
+                                } else {
+                                    searchResult = null
+                                }
+                            },
+                            onSelectFilter = { f ->
+                                searchFilter = f
+                                if (searchScope == MusicSearchScope.YOUR_LIBRARY || searchQuery.isNotBlank()) {
+                                    runSearch(searchQuery, f, searchScope)
+                                }
+                            },
+                            onPlayTrack = { player.playMusicTrack(it) },
+                            onPlayNext = {
+                                player.playNext(it.toVideoItem())
+                                actionToast = "Playing next: ${it.title}"
+                            },
+                            onAddToQueue = {
+                                player.addToQueue(it.toVideoItem())
+                                actionToast = "Added to queue: ${it.title}"
+                            },
+                            onOpenItem = ::openShelfItem,
+                            onMenuTrack = { menuTrack = it },
+                            onAccount = onAccount,
+                        )
+                    } else {
+                        MusicHomeFeedContent(
+                            homePage = homePage,
+                            baseChips = baseChips,
+                            loading = loadingHome,
+                            error = homeError,
+                            selectedChip = selectedChip,
+                            listState = homeListState,
+                            bottomPad = listBottomPad,
+                            onRetry = { loadHome(selectedChip) },
+                            onSelectChip = { chip ->
+                                val isSame = selectedChip?.title == chip.title &&
+                                    selectedChip?.browseId == chip.browseId &&
+                                    selectedChip?.params == chip.params
+                                val next = if (isSame) null else chip
+                                selectedChip = next
+                                loadHome(next)
+                            },
+                            onPlayTrack = { track, _, _ ->
+                                player.playMusicTrack(track, startRadio = true)
+                            },
+                            onOpenItem = ::openShelfItem,
+                            onMenuTrack = { menuTrack = it },
+                        )
+                    }
                 }
+            }
+        }
+
+        if (actionToast != null) {
+            LaunchedEffect(actionToast) {
+                kotlinx.coroutines.delay(2200L)
+                actionToast = null
+            }
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(start = 18.dp, end = 18.dp, bottom = listBottomPad + 16.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color(0xEE18181D))
+                    .border(0.6.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(14.dp))
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+            ) {
+                Text(
+                    text = actionToast.orEmpty(),
+                    color = Color.White,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }
@@ -297,10 +389,17 @@ fun MusicHomeScreen(
             onDismiss = { menuTrack = null },
             onPlayNext = {
                 player.playNext(track.toVideoItem())
+                actionToast = "Playing next: ${track.title}"
                 menuTrack = null
             },
             onAddToQueue = {
                 player.addToQueue(track.toVideoItem())
+                actionToast = "Added to queue: ${track.title}"
+                menuTrack = null
+            },
+            onAddToPlaylist = {
+                playlistPickerIds = listOf(track.videoId)
+                playlistPickerLabel = track.title
                 menuTrack = null
             },
             onStartRadio = {
@@ -312,6 +411,18 @@ fun MusicHomeScreen(
                 player.switchPlaybackMode(PlaybackMode.VIDEO)
                 onOpenAsVideo(track.toVideoItem())
             },
+        )
+    }
+
+    if (playlistPickerIds.isNotEmpty()) {
+        AddToPlaylistSheet(
+            videoIds = playlistPickerIds,
+            subtitleHint = playlistPickerLabel,
+            onDismiss = {
+                playlistPickerIds = emptyList()
+                playlistPickerLabel = null
+            },
+            onMessage = { actionToast = it },
         )
     }
 }
@@ -422,6 +533,7 @@ private fun MusicHomeFeedContent(
     loading: Boolean,
     error: String?,
     selectedChip: MusicMoodChip?,
+    listState: LazyListState,
     bottomPad: Dp,
     onRetry: () -> Unit,
     onSelectChip: (MusicMoodChip) -> Unit,
@@ -460,6 +572,7 @@ private fun MusicHomeFeedContent(
             val chips = baseChips.ifEmpty { homePage?.chips.orEmpty() }.ifEmpty { fallbackMoods }
             val shelves = homePage?.shelves.orEmpty()
             LazyColumn(
+                state = listState,
                 modifier = Modifier
                     .fillMaxSize()
                     .alpha(if (loading) 0.65f else 1f),
@@ -688,98 +801,6 @@ private fun MusicTrackRow(
     }
 }
 
-@Composable
-private fun MusicSearchContent(
-    filter: MusicSearchFilter,
-    result: MusicSearchResult?,
-    loading: Boolean,
-    bottomPad: Dp,
-    onSelectFilter: (MusicSearchFilter) -> Unit,
-    onPlayTrack: (MusicTrack) -> Unit,
-    onOpenItem: (MusicShelfItem) -> Unit,
-    onMenuTrack: (MusicTrack) -> Unit,
-) {
-    val c = MaterialTheme.colorScheme
-    Column(modifier = Modifier.fillMaxSize()) {
-        LazyRow(
-            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            items(MusicSearchFilter.entries, key = { it.name }) { f ->
-                val selected = f == filter
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(20.dp))
-                        .background(if (selected) c.onSurface else c.surfaceContainerHigh)
-                        .clickable { onSelectFilter(f) }
-                        .padding(horizontal = 14.dp, vertical = 7.dp),
-                ) {
-                    Text(
-                        text = f.label,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = if (selected) c.background else c.onSurface,
-                    )
-                }
-            }
-        }
-
-        if (loading) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(color = Color(0xFFFF0033))
-            }
-        } else {
-            val items = result?.items.orEmpty()
-            val tracksById = remember(result) { result?.tracks?.associateBy { it.videoId }.orEmpty() }
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = bottomPad + 28.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                itemsIndexed(items, key = { idx, it -> "${idx}_${it.id}" }) { _, item ->
-                    val isCollectionOrArtist = item.isArtist || item.isAlbum || item.isPlaylist || item.collectionType != null
-                    val track = if (!isCollectionOrArtist) {
-                        item.videoId?.let { tracksById[it] ?: item.toTrack() }
-                    } else null
-                    if (track != null) {
-                        MusicTrackRow(
-                            track = track,
-                            onClick = { onPlayTrack(track) },
-                            onMenu = { onMenuTrack(track) },
-                        )
-                    } else if (item.browseId != null || item.playlistId != null) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable { onOpenItem(item) }
-                                .padding(vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            AsyncImage(
-                                model = item.thumbnailUrl,
-                                contentDescription = item.title,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier
-                                    .size(56.dp)
-                                    .clip(if (item.isArtist) CircleShape else RoundedCornerShape(8.dp))
-                                    .background(c.surfaceContainerHigh),
-                            )
-                            Spacer(Modifier.width(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(item.title, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = c.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                if (item.subtitle.isNotBlank()) {
-                                    Text(item.subtitle, fontSize = 12.sp, color = c.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun MusicTrackOptionsSheet(
@@ -787,6 +808,7 @@ private fun MusicTrackOptionsSheet(
     onDismiss: () -> Unit,
     onPlayNext: () -> Unit,
     onAddToQueue: () -> Unit,
+    onAddToPlaylist: () -> Unit,
     onStartRadio: () -> Unit,
     onOpenAsVideo: () -> Unit,
 ) {
@@ -805,7 +827,7 @@ private fun MusicTrackOptionsSheet(
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 8.dp)) {
                 AsyncImage(
-                    model = track.thumbnailUrl,
+                    model = YouTubeMusicApi.upgradeArtworkUrl(track.thumbnailUrl, 320),
                     contentDescription = track.title,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.size(48.dp).clip(RoundedCornerShape(8.dp)),
@@ -818,6 +840,7 @@ private fun MusicTrackOptionsSheet(
             }
             TrackMenuActionRow(Icons.AutoMirrored.Rounded.QueueMusic, "Play next in queue", onPlayNext)
             TrackMenuActionRow(Icons.AutoMirrored.Rounded.PlaylistAdd, "Add to queue", onAddToQueue)
+            TrackMenuActionRow(Icons.Rounded.LibraryMusic, "Add to playlist", onAddToPlaylist)
             TrackMenuActionRow(Icons.Rounded.Radio, "Start radio", onStartRadio)
             TrackMenuActionRow(Icons.Rounded.OndemandVideo, "Open as Video", onOpenAsVideo)
         }

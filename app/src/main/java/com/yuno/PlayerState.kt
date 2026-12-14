@@ -1209,6 +1209,12 @@ class PlayerState(
 
     fun removeQueueAt(index: Int) = QueueManager.removeAt(index)
 
+    fun insertQueueItemAt(index: Int, item: QueueItem) = QueueManager.insertAt(index, item)
+
+    fun moveQueueItemToNext(index: Int): Boolean = QueueManager.moveToPlayNext(index)
+
+    fun removeQueueIndices(indices: Set<Int>): List<Pair<Int, QueueItem>> = QueueManager.removeIndices(indices)
+
     fun moveQueueItem(fromIndex: Int, toIndex: Int) = QueueManager.moveItem(fromIndex, toIndex)
 
     fun clearQueue() = QueueManager.clearQueue()

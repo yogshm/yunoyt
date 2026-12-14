@@ -67,6 +67,9 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.yuno.PlayerState
 import com.yuno.rememberArtworkPalette
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.input.pointer.util.addPointerInputChange
+import com.yuno.MiniPlayerPull
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 
@@ -84,6 +87,8 @@ fun MusicMiniPlayer(
     onExpand: () -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    pull: MiniPlayerPull? = null,
+    dockOpenFraction: () -> Float = { 0f },
 ) {
     val item = state.current ?: return
     val context = LocalContext.current
@@ -119,6 +124,7 @@ fun MusicMiniPlayer(
 
     val latestExpand by rememberUpdatedState(onExpand)
     val latestDismiss by rememberUpdatedState(onDismiss)
+    val latestPull by rememberUpdatedState(pull)
     val latestNext by rememberUpdatedState { state.skipToNextSong() }
     val latestPrev by rememberUpdatedState { state.skipToPreviousSong(fromSwipeGesture = true) }
 
@@ -138,6 +144,8 @@ fun MusicMiniPlayer(
             .graphicsLayer {
                 translationX = offsetX.value
                 translationY = offsetY.value
+                val open = dockOpenFraction().coerceIn(0f, 1f)
+                alpha = (1f - open * 1.35f).coerceIn(0f, 1f)
             }
             .shadow(14.dp, shape, ambientColor = Color.Black.copy(alpha = 0.45f), spotColor = Color.Black.copy(alpha = 0.55f))
             .clip(shape)
@@ -154,14 +162,21 @@ fun MusicMiniPlayer(
                     var decidedAxis = 0 // 0 = undecided, 1 = horizontal, 2 = vertical
                     var totalX = 0f
                     var totalY = 0f
+                    var pullingSheet = false
+                    val velocityTracker = VelocityTracker()
+                    velocityTracker.addPointerInputChange(down)
 
                     val completed = drag(down.id) { change ->
+                        velocityTracker.addPointerInputChange(change)
                         val delta = change.positionChange()
                         totalX += delta.x
                         totalY += delta.y
                         if (decidedAxis == 0) {
                             if (abs(totalX) > touchSlop || abs(totalY) > touchSlop) {
                                 decidedAxis = if (abs(totalX) >= abs(totalY)) 1 else 2
+                                if (decidedAxis == 2 && totalY < 0f && latestPull != null) {
+                                    pullingSheet = true
+                                }
                             }
                         }
                         if (decidedAxis == 1) {
@@ -169,8 +184,12 @@ fun MusicMiniPlayer(
                             scope.launch { offsetX.snapTo(totalX * 0.45f) }
                         } else if (decidedAxis == 2) {
                             change.consume()
-                            val clampedY = if (totalY < 0f) totalY * 0.35f else totalY * 0.55f
-                            scope.launch { offsetY.snapTo(clampedY) }
+                            if (pullingSheet) {
+                                latestPull?.drag(delta.y)
+                            } else {
+                                val clampedY = if (totalY < 0f) totalY * 0.35f else totalY * 0.55f
+                                scope.launch { offsetY.snapTo(clampedY) }
+                            }
                         }
                     }
 
@@ -178,7 +197,10 @@ fun MusicMiniPlayer(
                         return@awaitEachGesture
                     }
 
-                    if (completed) {
+                    val vy = velocityTracker.calculateVelocity().y
+                    if (pullingSheet) {
+                        latestPull?.release(vy)
+                    } else if (completed) {
                         when {
                             decidedAxis == 1 && totalX <= -swipeThresholdPx -> {
                                 view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
@@ -188,7 +210,7 @@ fun MusicMiniPlayer(
                                 view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                                 latestPrev()
                             }
-                            decidedAxis == 2 && totalY <= -upExpandPx -> {
+                            decidedAxis == 2 && (totalY <= -upExpandPx || vy < -850f) -> {
                                 latestExpand()
                             }
                             decidedAxis == 2 && totalY >= downDismissPx -> {

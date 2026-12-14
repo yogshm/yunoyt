@@ -672,6 +672,7 @@ fun YunoApp() {
                                 (player.playbackMode == PlaybackMode.MUSIC_AUDIO_ONLY || player.openedFromMusicTab),
                             onAccount = openSettingsPage,
                             onOpenAsVideo = { player.open(it) },
+                            scrollToTop = scrollToTop[Tab.Music] ?: 0,
                         )
                         Tab.Library -> LibraryScreen(
                             lib, contentPadding, onOpen = player::open,
@@ -931,6 +932,8 @@ fun YunoApp() {
                     state = player,
                     onExpand = { player.expanded = true },
                     onDismiss = player::close,
+                    pull = if (reduced) null else playerSheetMotion,
+                    dockOpenFraction = { activeDock?.openFraction() ?: 0f },
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .padding(bottom = bottomNavClearance + 6.dp),

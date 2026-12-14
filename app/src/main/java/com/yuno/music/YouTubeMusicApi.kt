@@ -32,6 +32,7 @@ data class MusicTrack(
     val thumbnailUrl: String? = null,
     val isVideo: Boolean = false,
     val isExplicit: Boolean = false,
+    val setVideoId: String? = null,
 ) {
     fun toQueueItem(): QueueItem = QueueItem(
         videoId = videoId,
@@ -188,6 +189,11 @@ data class MusicCollectionPage(
     val radioPlaylistId: String? = null,
     val radioVideoId: String? = null,
     val continuation: String? = null,
+    val playlistId: String? = null,
+    val isOwnedByUser: Boolean = false,
+    val isSavedInLibrary: Boolean = false,
+    val saveFeedbackToken: String? = null,
+    val unsaveFeedbackToken: String? = null,
 )
 
 @Immutable
@@ -216,6 +222,11 @@ data class MusicDetailPage(
     val radioPlaylistId: String? = null,
     val radioVideoId: String? = null,
     val continuation: String? = null,
+    val playlistId: String? = null,
+    val isOwnedByUser: Boolean = false,
+    val isSavedInLibrary: Boolean = false,
+    val saveFeedbackToken: String? = null,
+    val unsaveFeedbackToken: String? = null,
 )
 
 @Immutable
@@ -238,6 +249,20 @@ data class MusicLibraryData(
     val likedSongs: List<MusicTrack>,
     val collections: List<MusicCollectionItem>,
 )
+
+@Immutable
+data class UserPlaylistSummary(
+    val playlistId: String,
+    val title: String,
+    val subtitle: String = "",
+    val thumbnailUrl: String? = null,
+    val privacyStatus: String = "PRIVATE",
+)
+
+enum class MusicSearchScope(val label: String) {
+    YOUTUBE_MUSIC("YouTube Music"),
+    YOUR_LIBRARY("Your Library"),
+}
 
 @Immutable
 data class MusicTimedLyricLine(
@@ -643,6 +668,11 @@ object YouTubeMusicApi {
             radioPlaylistId = resolvedPage.radioPlaylistId ?: rawPlaylist,
             radioVideoId = resolvedPage.radioVideoId,
             continuation = continuationToken,
+            playlistId = resolvedPage.playlistId ?: rawPlaylist ?: browseTarget?.takeIf { it.startsWith("VL") }?.removePrefix("VL"),
+            isOwnedByUser = resolvedPage.isOwnedByUser,
+            isSavedInLibrary = resolvedPage.isSavedInLibrary,
+            saveFeedbackToken = resolvedPage.saveFeedbackToken,
+            unsaveFeedbackToken = resolvedPage.unsaveFeedbackToken,
         )
     }
 
@@ -819,8 +849,18 @@ object YouTubeMusicApi {
     /**
      * Fetches signed-in Music Library data (`Liked songs` + `Playlists` + `Albums`).
      */
-    suspend fun fetchLibraryData(): MusicLibraryData = withContext(Dispatchers.IO) {
+    @Volatile
+    private var cachedLibrary: Pair<Long, MusicLibraryData>? = null
+
+    fun invalidateLibraryCache() {
+        cachedLibrary = null
+    }
+
+    suspend fun fetchLibraryData(forceRefresh: Boolean = false): MusicLibraryData = withContext(Dispatchers.IO) {
         if (!Account.signedIn) return@withContext MusicLibraryData(emptyList(), emptyList())
+        if (!forceRefresh) {
+            cachedLibrary?.takeIf { System.currentTimeMillis() - it.first < 30_000L }?.let { return@withContext it.second }
+        }
         var liked = runCatching {
             val resp = postMusic("browse", JSONObject().put("browseId", "FEmusic_liked_videos"))
             parseDetailResponse(resp).tracks
@@ -854,7 +894,284 @@ object YouTubeMusicApi {
                 }
             }
         }
-        MusicLibraryData(likedSongs = liked, collections = cols.values.toList())
+        val result = MusicLibraryData(likedSongs = liked, collections = cols.values.toList())
+        cachedLibrary = System.currentTimeMillis() to result
+        result
+    }
+
+    /** Searches strictly inside the signed-in user's synced YouTube Music Library (zero local device files). */
+    suspend fun searchLibrary(query: String, filter: MusicSearchFilter = MusicSearchFilter.ALL): MusicSearchResult =
+        withContext(Dispatchers.IO) {
+            if (!Account.signedIn) {
+                throw IllegalStateException("Sign in to search your YouTube Music Library")
+            }
+            val q = query.trim().lowercase(Locale.ROOT)
+            val data = fetchLibraryData()
+            val matchedTracks = if (filter in setOf(MusicSearchFilter.ALL, MusicSearchFilter.SONGS, MusicSearchFilter.VIDEOS)) {
+                data.likedSongs.filter { t ->
+                    val matchesType = when (filter) {
+                        MusicSearchFilter.SONGS -> !t.isVideo
+                        MusicSearchFilter.VIDEOS -> t.isVideo
+                        else -> true
+                    }
+                    matchesType && (q.isEmpty() ||
+                        t.title.lowercase(Locale.ROOT).contains(q) ||
+                        t.artist.lowercase(Locale.ROOT).contains(q) ||
+                        t.album?.lowercase(Locale.ROOT)?.contains(q) == true)
+                }
+            } else emptyList()
+
+            val matchedCols = if (filter in setOf(MusicSearchFilter.ALL, MusicSearchFilter.ALBUMS, MusicSearchFilter.PLAYLISTS)) {
+                data.collections.filter { col ->
+                    val matchesType = when (filter) {
+                        MusicSearchFilter.ALBUMS -> col.type == MusicCollectionType.ALBUM
+                        MusicSearchFilter.PLAYLISTS -> col.type != MusicCollectionType.ALBUM
+                        else -> true
+                    }
+                    matchesType && (q.isEmpty() ||
+                        col.title.lowercase(Locale.ROOT).contains(q) ||
+                        col.subtitle.lowercase(Locale.ROOT).contains(q))
+                }
+            } else emptyList()
+
+            val shelfItems = buildList {
+                matchedTracks.forEach { t ->
+                    add(
+                        MusicShelfItem(
+                            id = t.videoId,
+                            title = t.title,
+                            subtitle = listOfNotNull(t.artist.takeIf { it.isNotBlank() }, t.durationText).joinToString(" • "),
+                            thumbnailUrl = t.thumbnailUrl,
+                            videoId = t.videoId,
+                            isVideo = t.isVideo,
+                        ),
+                    )
+                }
+                matchedCols.forEach { c ->
+                    add(
+                        MusicShelfItem(
+                            id = c.id,
+                            title = c.title,
+                            subtitle = c.subtitle,
+                            thumbnailUrl = c.thumbnailUrl,
+                            browseId = c.browseId,
+                            playlistId = c.playlistId,
+                            params = c.params,
+                            isAlbum = c.type == MusicCollectionType.ALBUM,
+                            isPlaylist = c.type != MusicCollectionType.ALBUM,
+                            collectionType = c.type,
+                        ),
+                    )
+                }
+            }
+            MusicSearchResult(tracks = matchedTracks, items = shelfItems, continuation = null)
+        }
+
+    // -------------------------------------------------------------------------
+    // Playlist & Library Mutation APIs (`WEB_REMIX`, signed-in only)
+    // -------------------------------------------------------------------------
+
+    private fun requireSignedInMusicAccount() {
+        if (!Account.signedIn) {
+            throw IllegalStateException("Sign in to manage YouTube Music playlists & library")
+        }
+    }
+
+    suspend fun fetchUserEditablePlaylists(): List<UserPlaylistSummary> = withContext(Dispatchers.IO) {
+        requireSignedInMusicAccount()
+        val resp = postMusic("browse", JSONObject().put("browseId", "FEmusic_liked_playlists"))
+        val out = LinkedHashMap<String, UserPlaylistSummary>()
+        val twoRows = mutableListOf<JSONObject>()
+        collectObjectsByKey(resp, "musicTwoRowItemRenderer", twoRows)
+        for (r in twoRows) {
+            val item = parseTwoRowItem(r) ?: continue
+            val rawPid = (item.playlistId ?: item.browseId?.removePrefix("VL")).orEmpty()
+            if (rawPid.isBlank() || rawPid == "LM" || rawPid == "SE" || rawPid.startsWith("RD")) continue
+            if (!rawPid.startsWith("PL") && !item.isPlaylist) continue
+            out.putIfAbsent(
+                rawPid,
+                UserPlaylistSummary(
+                    playlistId = rawPid,
+                    title = item.title,
+                    subtitle = item.subtitle,
+                    thumbnailUrl = upgradeArtworkUrl(item.thumbnailUrl, 600).takeIf { it.isNotBlank() },
+                ),
+            )
+        }
+        val listRows = mutableListOf<JSONObject>()
+        collectObjectsByKey(resp, "musicResponsiveListItemRenderer", listRows)
+        for (r in listRows) {
+            val item = parseResponsiveBrowseItem(r) ?: continue
+            val rawPid = (item.playlistId ?: item.browseId?.removePrefix("VL")).orEmpty()
+            if (rawPid.isBlank() || rawPid == "LM" || rawPid == "SE" || rawPid.startsWith("RD")) continue
+            out.putIfAbsent(
+                rawPid,
+                UserPlaylistSummary(
+                    playlistId = rawPid,
+                    title = item.title,
+                    subtitle = item.subtitle,
+                    thumbnailUrl = upgradeArtworkUrl(item.thumbnailUrl, 600).takeIf { it.isNotBlank() },
+                ),
+            )
+        }
+        out.values.toList()
+    }
+
+    suspend fun createPlaylist(
+        title: String,
+        description: String = "",
+        privacyStatus: String = "PRIVATE",
+    ): String = withContext(Dispatchers.IO) {
+        requireSignedInMusicAccount()
+        val cleanTitle = title.trim()
+        require(cleanTitle.isNotEmpty()) { "Playlist title cannot be empty" }
+        val body = JSONObject()
+            .put("title", cleanTitle)
+            .put("privacyStatus", privacyStatus)
+        if (description.isNotBlank()) body.put("description", description.trim())
+        val resp = postMusic("playlist/create", body)
+        invalidateLibraryCache()
+        resp.optString("playlistId").takeIf { it.isNotBlank() }
+            ?: throw IOException("Couldn't create YouTube Music playlist")
+    }
+
+    suspend fun renamePlaylist(
+        playlistId: String,
+        newTitle: String,
+        newDescription: String? = null,
+    ): Boolean = withContext(Dispatchers.IO) {
+        requireSignedInMusicAccount()
+        val pid = playlistId.removePrefix("VL").trim()
+        val cleanTitle = newTitle.trim()
+        require(pid.isNotBlank() && cleanTitle.isNotBlank()) { "Invalid playlist or title" }
+        val actions = JSONArray().put(
+            JSONObject()
+                .put("action", "ACTION_SET_PLAYLIST_NAME")
+                .put("playlistName", cleanTitle),
+        )
+        if (!newDescription.isNullOrBlank()) {
+            actions.put(
+                JSONObject()
+                    .put("action", "ACTION_SET_PLAYLIST_DESCRIPTION")
+                    .put("playlistDescription", newDescription.trim()),
+            )
+        }
+        val resp = postMusic(
+            "browse/edit_playlist",
+            JSONObject().put("playlistId", pid).put("actions", actions),
+        )
+        invalidateLibraryCache()
+        resp.optString("status") == "STATUS_SUCCEEDED" || resp.length() > 0
+    }
+
+    suspend fun deletePlaylist(playlistId: String): Boolean = withContext(Dispatchers.IO) {
+        requireSignedInMusicAccount()
+        val pid = playlistId.removePrefix("VL").trim()
+        require(pid.isNotBlank()) { "Missing playlistId" }
+        postMusic("playlist/delete", JSONObject().put("playlistId", pid))
+        invalidateLibraryCache()
+        true
+    }
+
+    suspend fun addSongsToPlaylist(playlistId: String, videoIds: List<String>): Boolean = withContext(Dispatchers.IO) {
+        requireSignedInMusicAccount()
+        val pid = playlistId.removePrefix("VL").trim()
+        val cleanIds = videoIds.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        if (pid.isBlank() || cleanIds.isEmpty()) return@withContext false
+        val actions = JSONArray()
+        cleanIds.forEach { vid ->
+            actions.put(
+                JSONObject()
+                    .put("action", "ACTION_ADD_VIDEO")
+                    .put("addedVideoId", vid)
+                    .put("dedupePolicy", "DEDUPE_POLICY_SKIP"),
+            )
+        }
+        val resp = postMusic(
+            "browse/edit_playlist",
+            JSONObject().put("playlistId", pid).put("actions", actions),
+        )
+        invalidateLibraryCache()
+        resp.optString("status") == "STATUS_SUCCEEDED" || resp.length() > 0
+    }
+
+    suspend fun removeSongFromPlaylist(
+        playlistId: String,
+        videoId: String,
+        setVideoId: String,
+    ): Boolean = withContext(Dispatchers.IO) {
+        requireSignedInMusicAccount()
+        val pid = playlistId.removePrefix("VL").trim()
+        if (pid.isBlank() || videoId.isBlank() || setVideoId.isBlank()) return@withContext false
+        val actions = JSONArray().put(
+            JSONObject()
+                .put("action", "ACTION_REMOVE_VIDEO")
+                .put("removedVideoId", videoId)
+                .put("setVideoId", setVideoId),
+        )
+        val resp = postMusic(
+            "browse/edit_playlist",
+            JSONObject().put("playlistId", pid).put("actions", actions),
+        )
+        invalidateLibraryCache()
+        resp.optString("status") == "STATUS_SUCCEEDED" || resp.length() > 0
+    }
+
+    suspend fun reorderPlaylistSong(
+        playlistId: String,
+        setVideoId: String,
+        movedBeforeSetVideoId: String?,
+        fallbackAfterSetVideoId: String? = null,
+    ): Boolean = withContext(Dispatchers.IO) {
+        requireSignedInMusicAccount()
+        val pid = playlistId.removePrefix("VL").trim()
+        if (pid.isBlank() || setVideoId.isBlank()) return@withContext false
+        val actionObj = if (!movedBeforeSetVideoId.isNullOrBlank()) {
+            JSONObject()
+                .put("action", "ACTION_MOVE_VIDEO_BEFORE")
+                .put("setVideoId", setVideoId)
+                .put("movedBeforeSetVideoId", movedBeforeSetVideoId)
+        } else if (!fallbackAfterSetVideoId.isNullOrBlank()) {
+            JSONObject()
+                .put("action", "ACTION_MOVE_VIDEO_AFTER")
+                .put("setVideoId", setVideoId)
+                .put("movedAfterSetVideoId", fallbackAfterSetVideoId)
+        } else {
+            return@withContext false
+        }
+        val resp = postMusic(
+            "browse/edit_playlist",
+            JSONObject().put("playlistId", pid).put("actions", JSONArray().put(actionObj)),
+        )
+        invalidateLibraryCache()
+        resp.optString("status") == "STATUS_SUCCEEDED" || resp.length() > 0
+    }
+
+    suspend fun toggleSaveCollectionToLibrary(
+        playlistId: String?,
+        save: Boolean,
+        feedbackToken: String? = null,
+    ): Boolean = withContext(Dispatchers.IO) {
+        requireSignedInMusicAccount()
+        if (!feedbackToken.isNullOrBlank()) {
+            postMusic(
+                "feedback",
+                JSONObject()
+                    .put("feedbackTokens", JSONArray().put(feedbackToken))
+                    .put("isFeedbackTokenUnencrypted", false)
+                    .put("shouldMerge", false),
+            )
+            invalidateLibraryCache()
+            return@withContext true
+        }
+        val pid = playlistId?.removePrefix("VL")?.trim().orEmpty()
+        if (pid.isBlank()) return@withContext false
+        postMusic(
+            if (save) "like/like" else "like/removelike",
+            JSONObject().put("target", JSONObject().put("playlistId", pid)),
+        )
+        invalidateLibraryCache()
+        true
     }
 
     /**
@@ -1172,10 +1489,43 @@ object YouTubeMusicApi {
 
     private fun parseDetailResponse(root: JSONObject): MusicDetailPage {
         val headerObj = root.optJSONObject("header")
-        val responsiveHeader = headerObj?.optJSONObject("musicResponsiveHeaderRenderer")
+        val editableHeader = headerObj?.optJSONObject("musicEditablePlaylistDetailHeaderRenderer")
+            ?: findObjectByKey(root, "musicEditablePlaylistDetailHeaderRenderer")
+        val editableInnerHeader = editableHeader?.optJSONObject("header")?.optJSONObject("musicResponsiveHeaderRenderer")
+            ?: editableHeader?.optJSONObject("header")?.optJSONObject("musicDetailHeaderRenderer")
+        val responsiveHeader = editableHeader?.optJSONObject("header")?.optJSONObject("musicResponsiveHeaderRenderer")
+            ?: headerObj?.optJSONObject("musicResponsiveHeaderRenderer")
             ?: findObjectByKey(root, "musicResponsiveHeaderRenderer")
         val detailHeader = headerObj?.optJSONObject("musicDetailHeaderRenderer")
         val immersiveHeader = headerObj?.optJSONObject("musicImmersiveHeaderRenderer")
+
+        val isOwned = editableHeader != null
+        val headerPid = editableHeader?.optString("playlistId")?.takeIf { it.isNotBlank() }
+
+        var savedInLibrary = false
+        var saveFbToken: String? = null
+        var unsaveFbToken: String? = null
+        var likePid: String? = null
+        val actionRoot = editableInnerHeader ?: responsiveHeader ?: detailHeader
+        val toggleBtns = mutableListOf<JSONObject>()
+        if (actionRoot != null) collectObjectsByKey(actionRoot, "toggleButtonRenderer", toggleBtns)
+        for (tb in toggleBtns) {
+            val iconType = tb.optJSONObject("defaultIcon")?.optString("iconType").orEmpty()
+            val toggledIcon = tb.optJSONObject("toggledIcon")?.optString("iconType").orEmpty()
+            if (iconType.contains("LIBRARY") || iconType.contains("BOOKMARK") || toggledIcon.contains("LIBRARY")) {
+                savedInLibrary = tb.optBoolean("isToggled", false)
+                saveFbToken = tb.optJSONObject("defaultServiceEndpoint")?.optJSONObject("feedbackEndpoint")?.optString("feedbackToken")?.takeIf { it.isNotBlank() }
+                unsaveFbToken = tb.optJSONObject("toggledServiceEndpoint")?.optJSONObject("feedbackEndpoint")?.optString("feedbackToken")?.takeIf { it.isNotBlank() }
+                break
+            }
+        }
+        val likeBtns = mutableListOf<JSONObject>()
+        if (actionRoot != null) collectObjectsByKey(actionRoot, "likeButtonRenderer", likeBtns)
+        for (lb in likeBtns) {
+            val status = lb.optString("likeStatus")
+            if (status == "LIKE") savedInLibrary = true
+            likePid = lb.optJSONObject("target")?.optString("playlistId")?.takeIf { it.isNotBlank() } ?: likePid
+        }
 
         val title = responsiveHeader?.optJSONObject("title").runsText()
             .ifBlank { detailHeader?.optJSONObject("title").runsText() }
@@ -1236,6 +1586,11 @@ object YouTubeMusicApi {
             shelves = shelves,
             radioPlaylistId = radioPlaylistId,
             radioVideoId = radioVideoId,
+            playlistId = headerPid ?: likePid ?: radioPlaylistId?.takeUnless { it.startsWith("RD") },
+            isOwnedByUser = isOwned,
+            isSavedInLibrary = savedInLibrary,
+            saveFeedbackToken = saveFbToken,
+            unsaveFeedbackToken = unsaveFbToken,
         )
     }
 
@@ -1593,6 +1948,19 @@ object YouTubeMusicApi {
             }
         }
 
+        val itemData = r.optJSONObject("playlistItemData")
+        val setVideoId = itemData?.optString("playlistSetVideoId")?.takeIf { it.isNotBlank() }
+            ?: run {
+                val menuActions = mutableListOf<JSONObject>()
+                r.optJSONObject("menu")?.let { collectObjectsByKey(it, "playlistEditEndpoint", menuActions) }
+                menuActions.firstNotNullOfOrNull { ep ->
+                    val arr = ep.optJSONArray("actions") ?: return@firstNotNullOfOrNull null
+                    (0 until arr.length()).firstNotNullOfOrNull { idx ->
+                        arr.optJSONObject(idx)?.optString("setVideoId")?.takeIf { it.isNotBlank() }
+                    }
+                }
+            }
+
         return MusicTrack(
             videoId = videoId,
             title = title,
@@ -1605,6 +1973,7 @@ object YouTubeMusicApi {
             thumbnailUrl = thumbUrl,
             isVideo = rowType == "video",
             isExplicit = isExplicit,
+            setVideoId = setVideoId,
         )
     }
 

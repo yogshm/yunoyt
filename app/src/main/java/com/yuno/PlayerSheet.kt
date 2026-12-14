@@ -115,8 +115,9 @@ fun NowPlayingSheet(
         ) {
             CompositionLocalProvider(LocalPlayerDock provides dock) {
                 if (player.openedFromMusicTab || player.playbackMode == PlaybackMode.MUSIC_AUDIO_ONLY) {
-                    com.yuno.music.MusicPlayerScreen(
+                    com.yuno.music.MusicPlayerSheet(
                         state = player,
+                        sheetMotion = motion,
                         onCollapse = { if (reducedMotion) onDismiss() else motion.close() },
                         onSwitchToVideo = { player.switchPlaybackMode(PlaybackMode.VIDEO) },
                     )

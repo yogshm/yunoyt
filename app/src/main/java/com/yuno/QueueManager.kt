@@ -382,6 +382,61 @@ object QueueManager {
         onQueueChanged?.invoke()
     }
 
+    fun insertAt(index: Int, item: QueueItem) {
+        synchronized(lock) {
+            val list = _queueItems.value.toMutableList()
+            val curIdx = _currentIndex.value
+            val targetIdx = index.coerceIn(0, list.size)
+            list.add(targetIdx, item)
+            _queueItems.value = list
+            if (curIdx >= 0 && targetIdx <= curIdx) {
+                _currentIndex.value = curIdx + 1
+            }
+        }
+        onQueueChanged?.invoke()
+    }
+
+    fun moveToPlayNext(index: Int): Boolean {
+        var moved = false
+        synchronized(lock) {
+            val list = _queueItems.value.toMutableList()
+            val curIdx = _currentIndex.value
+            if (index !in list.indices || curIdx < 0 || index == curIdx) return false
+            val targetIdx = (curIdx + 1).coerceAtMost(list.lastIndex)
+            if (index == targetIdx) return false
+            val currentUid = list.getOrNull(curIdx)?.uid
+            val item = list.removeAt(index)
+            val insertIdx = if (index < targetIdx) targetIdx - 1 else targetIdx
+            list.add(insertIdx.coerceIn(0, list.size), item)
+            _queueItems.value = list
+            if (currentUid != null) {
+                val updatedCur = list.indexOfFirst { it.uid == currentUid }
+                if (updatedCur >= 0) _currentIndex.value = updatedCur
+            }
+            moved = true
+        }
+        if (moved) onQueueChanged?.invoke()
+        return moved
+    }
+
+    fun removeIndices(indices: Set<Int>): List<Pair<Int, QueueItem>> {
+        val removedList: List<Pair<Int, QueueItem>>
+        synchronized(lock) {
+            val list = _queueItems.value
+            val curIdx = _currentIndex.value
+            val validIndices = indices.filter { it in list.indices && it != curIdx }.sorted()
+            if (validIndices.isEmpty()) return emptyList()
+            removedList = validIndices.map { it to list[it] }
+            val removeSet = validIndices.toHashSet()
+            val shiftBefore = validIndices.count { it < curIdx }
+            val updated = list.filterIndexed { idx, _ -> idx !in removeSet }
+            _queueItems.value = updated
+            _currentIndex.value = if (updated.isEmpty()) -1 else (curIdx - shiftBefore).coerceIn(0, updated.lastIndex)
+        }
+        onQueueChanged?.invoke()
+        return removedList
+    }
+
     fun moveItem(fromIndex: Int, toIndex: Int) {
         synchronized(lock) {
             val list = _queueItems.value.toMutableList()

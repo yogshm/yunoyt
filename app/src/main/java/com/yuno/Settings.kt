@@ -364,7 +364,40 @@ private fun PlaybackBody(player: PlayerState, search: SettingsSearch) {
 @Composable
 private fun MusicAudioSettingsGroup(search: SettingsSearch) {
     val c = MaterialTheme.colorScheme
-    SearchableSettingsGroup(search, header = "YouTube Music Audio") {
+    SearchableSettingsGroup(search, header = "Music Player") {
+        val artStyles = MusicArtworkStyle.entries
+        val artStyleTitle = "Artwork style"
+        val artStyleLine = MusicAudioSettings.artworkStyle.label
+        row(artStyleTitle, artStyleLine, "artwork", "square", "full bleed", "backdrop", "music", "theme") {
+            ChoiceRow(
+                icon = Icons.Rounded.MusicNote,
+                title = artStyleTitle,
+                subtitle = artStyleLine,
+                options = artStyles.map { it.label },
+                selectedIndex = artStyles.indexOf(MusicAudioSettings.artworkStyle).coerceAtLeast(0),
+            ) { MusicAudioSettings.setArtworkStyle(artStyles[it]) }
+        }
+        val ambientTitle = "Animated ambient background"
+        val ambientLine = "Softly drift multi-color gradients extracted from album art while playing"
+        row(ambientTitle, ambientLine, "ambient", "gradient", "mesh", "animation", "music") {
+            ToggleRow(Icons.Rounded.MusicNote, ambientTitle, ambientLine, MusicAudioSettings.animatedAmbientBackground) {
+                MusicAudioSettings.setAnimatedAmbientBackground(it)
+            }
+        }
+        val previewTitle = "Show 1-line lyrics preview"
+        val previewLine = "Display live synced lyric line above the scrubber when available"
+        row(previewTitle, previewLine, "lyrics", "preview", "music") {
+            ToggleRow(Icons.Rounded.MusicNote, previewTitle, previewLine, MusicAudioSettings.showLyricsPreview) {
+                MusicAudioSettings.setShowLyricsPreview(it)
+            }
+        }
+        val durTitle = "Show total duration instead of time remaining"
+        val durLine = "Show total track length on the right of the scrubber instead of remaining countdown"
+        row(durTitle, durLine, "duration", "remaining", "time", "music") {
+            ToggleRow(Icons.Rounded.MusicNote, durTitle, durLine, MusicAudioSettings.showTotalDuration) {
+                MusicAudioSettings.setShowTotalDuration(it)
+            }
+        }
         val cfSec = MusicAudioSettings.crossfadeSeconds
         val cfTitle = "Crossfade"
         val cfLine = if (cfSec == 0) {

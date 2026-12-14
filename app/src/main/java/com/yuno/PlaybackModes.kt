@@ -332,9 +332,13 @@ enum class MusicQualityTier(val label: String, val maxBitrateKbps: Int) {
     DATA_SAVER("Data Saver (~64k)", 72),
 }
 
+enum class MusicArtworkStyle(val label: String) {
+    SQUARE("Default Square (Apple Music)"),
+    FULL_BLEED("Full-Bleed Artwork Backdrop"),
+}
+
 /**
- * Music-Mode-only audio preferences stored in `"playback"` SharedPreferences:
- * Crossfade duration (`0..12s`, default `4s`), Skip Silence, and separate Wi-Fi / Mobile audio quality tiers.
+ * Music-Mode-only audio & BitChord visual preferences stored in `"playback"` SharedPreferences.
  */
 object MusicAudioSettings {
     private const val KEY_CROSSFADE = "music_crossfade_sec"
@@ -342,6 +346,10 @@ object MusicAudioSettings {
     private const val KEY_NORMALIZE_VOLUME = "music_normalize_volume"
     private const val KEY_WIFI_QUALITY = "music_wifi_quality"
     private const val KEY_MOBILE_QUALITY = "music_mobile_quality"
+    private const val KEY_ARTWORK_STYLE = "music_artwork_style"
+    private const val KEY_ANIMATED_AMBIENT = "music_animated_ambient"
+    private const val KEY_SHOW_LYRICS_PREVIEW = "music_show_lyrics_preview"
+    private const val KEY_SHOW_TOTAL_DURATION = "music_show_total_duration"
 
     val CROSSFADE_PRESETS = listOf(0, 2, 4, 6, 8, 12)
 
@@ -362,6 +370,18 @@ object MusicAudioSettings {
     private var _mobileQuality by mutableStateOf(MusicQualityTier.MEDIUM)
     val mobileQuality: MusicQualityTier get() = _mobileQuality
 
+    private var _artworkStyle by mutableStateOf(MusicArtworkStyle.SQUARE)
+    val artworkStyle: MusicArtworkStyle get() = _artworkStyle
+
+    private var _animatedAmbientBackground by mutableStateOf(true)
+    val animatedAmbientBackground: Boolean get() = _animatedAmbientBackground
+
+    private var _showLyricsPreview by mutableStateOf(true)
+    val showLyricsPreview: Boolean get() = _showLyricsPreview
+
+    private var _showTotalDuration by mutableStateOf(false)
+    val showTotalDuration: Boolean get() = _showTotalDuration
+
     fun init(context: Context) {
         val sp = context.getSharedPreferences("playback", Context.MODE_PRIVATE)
         prefs = sp
@@ -370,6 +390,37 @@ object MusicAudioSettings {
         _normalizeVolume = sp.getBoolean(KEY_NORMALIZE_VOLUME, true)
         _wifiQuality = parseTier(sp.getString(KEY_WIFI_QUALITY, null), MusicQualityTier.HIGH)
         _mobileQuality = parseTier(sp.getString(KEY_MOBILE_QUALITY, null), MusicQualityTier.MEDIUM)
+        val rawStyle = sp.getString(KEY_ARTWORK_STYLE, null)
+        _artworkStyle = MusicArtworkStyle.entries.firstOrNull { it.name == rawStyle } ?: MusicArtworkStyle.SQUARE
+        _animatedAmbientBackground = sp.getBoolean(KEY_ANIMATED_AMBIENT, true)
+        _showLyricsPreview = sp.getBoolean(KEY_SHOW_LYRICS_PREVIEW, true)
+        _showTotalDuration = sp.getBoolean(KEY_SHOW_TOTAL_DURATION, false)
+    }
+
+    fun setArtworkStyle(style: MusicArtworkStyle) {
+        _artworkStyle = style
+        prefs?.edit()?.putString(KEY_ARTWORK_STYLE, style.name)?.apply()
+    }
+
+    fun setAnimatedAmbientBackground(enabled: Boolean) {
+        _animatedAmbientBackground = enabled
+        prefs?.edit()?.putBoolean(KEY_ANIMATED_AMBIENT, enabled)?.apply()
+    }
+
+    fun setShowLyricsPreview(enabled: Boolean) {
+        _showLyricsPreview = enabled
+        prefs?.edit()?.putBoolean(KEY_SHOW_LYRICS_PREVIEW, enabled)?.apply()
+    }
+
+    fun setShowTotalDuration(enabled: Boolean) {
+        _showTotalDuration = enabled
+        prefs?.edit()?.putBoolean(KEY_SHOW_TOTAL_DURATION, enabled)?.apply()
+    }
+
+    fun toggleShowTotalDuration(): Boolean {
+        val next = !_showTotalDuration
+        setShowTotalDuration(next)
+        return next
     }
 
     fun setCrossfade(seconds: Int) {
