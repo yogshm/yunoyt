@@ -6,6 +6,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import androidx.annotation.OptIn
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -16,6 +17,7 @@ import androidx.media3.common.util.UnstableApi
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Where each video was left off. Written by the playback service (so it keeps saving in
@@ -31,6 +33,7 @@ object ResumeStore {
     private var prefs: SharedPreferences? = null
     /** id → (positionMs, durationMs), also observable by the UI. */
     val positions = mutableStateMapOf<String, Pair<Long, Long>>()
+    private val updatedTimes = ConcurrentHashMap<String, Long>()
 
     fun init(context: Context) {
         val p = context.getSharedPreferences("resume", Context.MODE_PRIVATE).also { prefs = it }
@@ -38,9 +41,13 @@ object ResumeStore {
             val parts = (value as? String)?.split(',') ?: return@forEach
             val pos = parts.getOrNull(0)?.toLongOrNull() ?: return@forEach
             val dur = parts.getOrNull(1)?.toLongOrNull() ?: 0L
+            val ts = parts.getOrNull(2)?.toLongOrNull() ?: 0L
             positions[id] = pos to dur
+            if (ts > 0L) updatedTimes[id] = ts
         }
     }
+
+    fun updatedAt(id: String): Long = updatedTimes[id] ?: 0L
 
     /** Where to start [id], or 0 if not started or >95% watched. */
     fun startPosition(id: String): Long {
@@ -58,8 +65,10 @@ object ResumeStore {
 
     fun save(id: String, positionMs: Long, durationMs: Long) {
         if (id.isBlank() || durationMs <= 0 || durationMs == C.TIME_UNSET) return
+        val now = System.currentTimeMillis()
         if (positionMs < START_EDGE_MS) {
             if (positions.remove(id) != null) prefs?.edit()?.remove(id)?.apply()
+            updatedTimes[id] = now
             return
         }
         val storedPos = if (positionMs == Long.MAX_VALUE ||
@@ -71,16 +80,30 @@ object ResumeStore {
             positionMs
         }
         positions[id] = storedPos to durationMs
-        prefs?.edit()?.putString(id, "$storedPos,$durationMs")?.apply()
+        updatedTimes[id] = now
+        prefs?.edit()?.putString(id, "$storedPos,$durationMs,$now")?.apply()
+        if (positions.size > MAX_ENTRIES) trim()
+    }
+
+    fun saveFromCloud(id: String, positionMs: Long, durationMs: Long, cloudFetchedAtMs: Long) {
+        if (id.isBlank() || positionMs < START_EDGE_MS) return
+        val existingTs = updatedTimes[id] ?: 0L
+        if (existingTs > cloudFetchedAtMs) return
+        val storedDur = if (durationMs > 0L && durationMs != C.TIME_UNSET) durationMs else (positions[id]?.second ?: 0L)
+        positions[id] = positionMs to storedDur
+        updatedTimes[id] = cloudFetchedAtMs
+        prefs?.edit()?.putString(id, "$positionMs,$storedDur,$cloudFetchedAtMs")?.apply()
         if (positions.size > MAX_ENTRIES) trim()
     }
 
     fun remove(id: String) {
+        updatedTimes.remove(id)
         if (positions.remove(id) != null) prefs?.edit()?.remove(id)?.apply()
     }
 
     fun clear() {
         positions.clear()
+        updatedTimes.clear()
         prefs?.edit()?.clear()?.apply()
     }
 
@@ -88,8 +111,110 @@ object ResumeStore {
         // Oldest-first isn't tracked; dropping arbitrary extras is fine at this size.
         val extra = positions.keys.take(positions.size - MAX_ENTRIES)
         val edit = prefs?.edit()
-        extra.forEach { positions.remove(it); edit?.remove(it) }
+        extra.forEach { positions.remove(it); updatedTimes.remove(it); edit?.remove(it) }
         edit?.apply()
+    }
+}
+
+@Immutable
+data class CloudResumeEntry(
+    val positionMs: Long?,
+    val percentWatched: Float?,
+    val durationSec: Long,
+    val fetchedAtMs: Long,
+)
+
+/**
+ * Stores exact cloud resume timestamps (`watchEndpoint.startTimeSeconds`) and thumbnail
+ * watched percentages (`percentDurationWatched`) parsed from Home, Subscriptions, History,
+ * Search, and `/player`, reconciling fresher progress between GYTube and Official YouTube.
+ */
+object CloudResumeStore {
+    private const val START_EDGE_MS = 5_000L
+    private const val LOCAL_RECENCY_MS = 5 * 60_000L
+
+    val entries = mutableStateMapOf<String, CloudResumeEntry>()
+
+    fun put(
+        videoId: String,
+        startTimeSec: Long?,
+        percentWatched: Float?,
+        durationSec: Long = 0L,
+    ) {
+        val clean = videoId.trim()
+        if (clean.isEmpty()) return
+        val posMs = startTimeSec?.takeIf { it >= 5L }?.times(1000L)
+        val pct = percentWatched?.takeIf { it >= 0f }?.coerceIn(0f, 1f)
+        if (posMs == null && pct == null) return
+        val now = System.currentTimeMillis()
+        val prev = entries[clean]
+        entries[clean] = CloudResumeEntry(
+            positionMs = posMs ?: prev?.positionMs,
+            percentWatched = pct ?: prev?.percentWatched,
+            durationSec = maxOf(durationSec, prev?.durationSec ?: 0L),
+            fetchedAtMs = now,
+        )
+    }
+
+    /**
+     * Picks the fresher resume position between local [ResumeStore] and [entries]:
+     * - If watched in GYTube more recently than the cloud fetch (or within 5 min) -> local wins;
+     * - Otherwise if cloud progress exists -> cloud wins (>= 5s and < 95% duration; >= 95% resets to 0).
+     */
+    fun resolveAuthoritativeStartMs(videoId: String, durationMs: Long): Long {
+        val localPos = ResumeStore.startPosition(videoId)
+        val localTs = ResumeStore.updatedAt(videoId)
+        val cloud = entries[videoId]
+        val effectiveDurMs = when {
+            durationMs > 0L && durationMs != C.TIME_UNSET -> durationMs
+            cloud != null && cloud.durationSec > 0L -> cloud.durationSec * 1000L
+            else -> ResumeStore.positions[videoId]?.second ?: 0L
+        }
+        val watchedLocallyMoreRecently = localTs > 0L && (
+            cloud == null ||
+                localTs > cloud.fetchedAtMs ||
+                (System.currentTimeMillis() - localTs <= LOCAL_RECENCY_MS && localTs >= cloud.fetchedAtMs - 10_000L)
+            )
+        if (watchedLocallyMoreRecently) return localPos
+        if (cloud == null) return localPos
+
+        val cloudFinished = cloud.percentWatched != null && cloud.percentWatched >= 0.95f
+        val rawCloudPosMs = cloud.positionMs
+            ?: cloud.percentWatched?.let { p ->
+                if (effectiveDurMs > 10_000L && p in 0.01f..0.95f) (p * effectiveDurMs).toLong() else null
+            }
+            ?: 0L
+        val validCloudPosMs = when {
+            rawCloudPosMs < START_EDGE_MS -> 0L
+            effectiveDurMs > 10_000L && rawCloudPosMs >= (effectiveDurMs * 0.95f).toLong() -> 0L
+            else -> rawCloudPosMs
+        }
+        if (validCloudPosMs >= START_EDGE_MS) {
+            ResumeStore.saveFromCloud(videoId, validCloudPosMs, effectiveDurMs, cloud.fetchedAtMs)
+            return validCloudPosMs
+        }
+        return if (cloudFinished) 0L else localPos
+    }
+
+    /** Returns best 0..1 progress for thumbnail red bars, preferring fresher cloud vs local. */
+    fun effectiveProgress(videoId: String): Float? {
+        val localProg = ResumeStore.progress(videoId)
+        val localTs = ResumeStore.updatedAt(videoId)
+        val cloud = entries[videoId]
+        val watchedLocallyMoreRecently = localTs > 0L && (
+            cloud == null ||
+                localTs > cloud.fetchedAtMs ||
+                (System.currentTimeMillis() - localTs <= LOCAL_RECENCY_MS && localTs >= cloud.fetchedAtMs - 10_000L)
+            )
+        return if (watchedLocallyMoreRecently) {
+            localProg ?: cloud?.percentWatched
+        } else {
+            cloud?.percentWatched ?: localProg
+        }?.takeIf { it > 0.01f }
+    }
+
+    fun clear() {
+        entries.clear()
     }
 }
 

@@ -60,6 +60,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -223,9 +224,13 @@ private fun AccountRow(search: SettingsSearch, onOpen: (SettingsPage) -> Unit) {
     val profile = Account.profile
     SearchableSettingsGroup(search) {
         val title = profile?.name ?: stringResource(R.string.ui_sign_in)
-        val subtitle = profile?.handle
-            ?: stringResource(if (profile != null) R.string.settings_full_sync else R.string.ui_account_pitch_title)
-        row(title, subtitle, stringResource(R.string.settings_account), "google", "sign") {
+        val syncStatus = if (profile != null) {
+            if (Account.hasBrandAccount) "Algorithm sync: Active (Brand Account)" else "Algorithm sync: Active (Signed-in)"
+        } else {
+            "Guest mode — Sign in for personalized YouTube feeds"
+        }
+        val subtitle = if (profile?.handle != null) "${profile.handle} · $syncStatus" else syncStatus
+        row(title, subtitle, stringResource(R.string.settings_account), "google", "sign", "sync", "algorithm") {
             SettingsRow(
                 icon = if (profile == null) SfIcons.Person else null,
                 iconContent = profile?.let { p ->
@@ -832,14 +837,34 @@ private fun AboutBody(player: PlayerState, search: SettingsSearch) {
 private fun AccountBody(onSignIn: () -> Unit, onSignedOut: () -> Unit) {
     val profile = Account.profile
     if (profile == null) {
-        SettingsGroup(footer = stringResource(R.string.ui_account_pitch_body), topSpacing = 0.dp) {
+        SettingsGroup(footer = "Guest mode — Sign in for personalized YouTube feeds", topSpacing = 0.dp) {
             SettingsRow(
                 icon = SfIcons.Person,
                 title = stringResource(R.string.ui_sign_in_with_google),
+                subtitle = "Guest mode — Sign in for personalized YouTube feeds",
                 onClick = onSignIn,
             )
         }
         return
+    }
+    val algoSyncText = if (Account.hasBrandAccount) {
+        "Algorithm sync: Active (Brand Account)"
+    } else {
+        "Algorithm sync: Active (Signed-in)"
+    }
+    val syncStatus by InnerTube.WatchHistorySyncStatus.state.collectAsState()
+    val historySyncLine = remember(syncStatus) {
+        if (syncStatus.updatedAtMs > 0L) {
+            val ageSec = ((System.currentTimeMillis() - syncStatus.updatedAtMs) / 1000L).coerceAtLeast(0L)
+            val ageLabel = when {
+                ageSec < 60L -> "${ageSec}s ago"
+                ageSec < 3600L -> "${ageSec / 60L}m ago"
+                else -> "${ageSec / 3600L}h ago"
+            }
+            "Watch history sync: ${syncStatus.detail} · $ageLabel"
+        } else {
+            "Watch history sync: ${syncStatus.detail}"
+        }
     }
     SettingsGroup(footer = stringResource(R.string.settings_sync_note), topSpacing = 0.dp) {
         Row(
@@ -854,6 +879,20 @@ private fun AccountBody(onSignIn: () -> Unit, onSignedOut: () -> Unit) {
                     Spacer(Modifier.height(2.dp))
                     Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
                 }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = algoSyncText,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = historySyncLine,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (syncStatus.ok == false) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                )
             }
         }
         RowDivider()

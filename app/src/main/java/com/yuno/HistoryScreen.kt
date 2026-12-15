@@ -81,7 +81,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private val YoutubeProgressRed = Color(0xFFFF0033)
-private const val LOCAL_MERGE_WINDOW_MS = 10 * 60_000L
+private const val LOCAL_MERGE_WINDOW_MS = 5 * 60_000L
 
 /**
  * Manages Watch History across cloud `FEhistory`, real-time 10-minute local GYTube watch merge,
@@ -130,7 +130,7 @@ class HistoryFeedState(private val scope: CoroutineScope) {
 
     fun refreshIfNeededOnReturn() {
         if (!Account.signedIn) return
-        val stale = System.currentTimeMillis() - loadedAtMs > 4_000L
+        val stale = System.currentTimeMillis() - loadedAtMs > 30_000L
         if (cloudSections.isEmpty() && !loading) {
             loadInternal(isRefresh = false)
         } else if (stale && !loading && !refreshing) {
@@ -235,11 +235,7 @@ class HistoryFeedState(private val scope: CoroutineScope) {
         val q = if (ignoreFilterAndQuery) "" else query.trim().lowercase()
 
         fun progressFor(id: String, cloudPct: Float?): Float? {
-            val pair = resumePositions[id]
-            val local = if (pair != null && pair.second > 0L) {
-                (pair.first.toFloat() / pair.second.toFloat()).coerceIn(0f, 1f)
-            } else null
-            return local ?: cloudPct
+            return CloudResumeStore.effectiveProgress(id) ?: cloudPct
         }
 
         fun matches(entry: HistoryEntry): Boolean {
@@ -444,7 +440,7 @@ fun HistoryScreen(
     var menuExpanded by remember { mutableStateOf(false) }
 
     LaunchedEffect(signedIn) {
-        if (signedIn) historyState.ensureLoaded()
+        if (signedIn) historyState.refreshIfNeededOnReturn()
     }
 
     // Debounce search query cleanly without spamming InnerTube on every keystroke.

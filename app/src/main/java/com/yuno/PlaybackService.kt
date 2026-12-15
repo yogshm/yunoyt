@@ -689,7 +689,7 @@ private class WatchTimeReporter(private val getPlayer: () -> ExoPlayer) : Player
     override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
         val id = mediaItem?.mediaId?.ifBlank { null }
         val dur = player.duration.takeIf { it > 0 && it != C.TIME_UNSET } ?: 0L
-        reporter.onTrackStarted(id, dur, player.isPlaying, player.currentPosition)
+        reporter.onTrackStarted(id, dur, player.isPlaying, player.currentPosition, isMusic = PlayerAudioEngine.isMusicMode)
     }
 
     override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -711,7 +711,7 @@ private class WatchTimeReporter(private val getPlayer: () -> ExoPlayer) : Player
         if (playbackState == Player.STATE_ENDED) {
             val dur = player.duration.takeIf { it > 0 && it != C.TIME_UNSET } ?: 0L
             val pos = if (dur > 0L) dur else player.currentPosition.coerceAtLeast(0L)
-            reporter.finishCurrent(pos, dur)
+            reporter.finishCurrent(pos, dur, ended = true)
         }
     }
 

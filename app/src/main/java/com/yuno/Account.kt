@@ -7,6 +7,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
@@ -17,6 +20,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.security.MessageDigest
+import java.util.Locale
+import java.util.TimeZone
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.random.Random
 
@@ -227,7 +233,10 @@ object Account {
     @Volatile private var clientVersion = FALLBACK_CLIENT_VERSION
     @Volatile private var visitorData: String? = null
     @Volatile private var dataSyncId: String? = null
+    @Volatile private var pageId: String? = null
     @Volatile private var lastConfigAtMs: Long = 0L
+
+    val hasBrandAccount: Boolean get() = !pageId.isNullOrBlank()
 
     fun init(context: Context) {
         val s = SecureStore(context, "account").also { store = it }
@@ -238,6 +247,7 @@ object Account {
             ?: run { clientVersion = FALLBACK_CLIENT_VERSION }
         visitorData = s.get(KEY_VISITOR)
         dataSyncId = s.get(KEY_DATA_SYNC)
+        pageId = s.get(KEY_PAGE_ID)?.ifBlank { null }
         lastConfigAtMs = s.get(KEY_CONFIG_AT)?.toLongOrNull() ?: 0L
         val name = s.get(KEY_NAME)
         if (name != null && hasValidSessionCookies()) {
@@ -248,10 +258,10 @@ object Account {
     /** True once the WebView's cookies prove a completed YouTube sign-in. */
     fun looksSignedIn(cookieHeader: String?): Boolean {
         val names = cookieHeader.orEmpty().split(';').map { it.substringBefore('=').trim() }.toSet()
-        return "SAPISID" in names && "LOGIN_INFO" in names
+        return ("SAPISID" in names || "__Secure-3PAPISID" in names) && "LOGIN_INFO" in names
     }
 
-    /** Takes over the WebView session: stores the cookies, then loads the account's name. */
+    /** Takes over the WebView session: stores the cookies, then loads the account's name and active Brand Account pageId. */
     suspend fun completeSignIn(cookieHeader: String) = withContext(Dispatchers.IO) {
         synchronized(cookies) {
             cookies.clear()
@@ -259,11 +269,12 @@ object Account {
         }
         persistCookies()
         refreshClientConfig()
-        val menu = InnerTube.post("account/account_menu", JSONObject())
+        val menu = runCatching { InnerTube.post("account/account_menu", JSONObject()) }.getOrNull()
         var found: Profile? = null
+        var menuPageId: String? = null
         // A fallback name is stored with the session, so it stays in the language of the sign-in.
         val fallbackName = str(R.string.app_account_fallback_name)
-        menu.walk { key, obj ->
+        menu?.walk { key, obj ->
             if (key == "activeAccountHeaderRenderer" && found == null) {
                 found = Profile(
                     name = obj.text("accountName") ?: fallbackName,
@@ -271,6 +282,16 @@ object Account {
                     avatar = obj.optJSONObject("accountPhoto")?.thumbnails()?.lastOrNull(),
                 )
             }
+            if (key == "accountItemRenderer" && obj.optBoolean("isSelected", false) && menuPageId == null) {
+                menuPageId = obj.optJSONObject("serviceEndpoint")
+                    ?.optJSONObject("selectActiveIdentityEndpoint")
+                    ?.collectStrings("pageId")
+                    ?.firstOrNull { it.isNotBlank() }
+            }
+        }
+        if (!menuPageId.isNullOrBlank()) {
+            pageId = menuPageId
+            store?.put(KEY_PAGE_ID, menuPageId)
         }
         val p = found ?: Profile(fallbackName, null, null)
         store?.apply {
@@ -282,8 +303,12 @@ object Account {
     fun signOut() {
         synchronized(cookies) { cookies.clear() }
         store?.clear()
+        ResumeStore.clear()
+        CloudResumeStore.clear()
+        InnerTube.WatchHistorySyncStatus.reset()
         visitorData = null
         dataSyncId = null
+        pageId = null
         lastConfigAtMs = 0L
         profile = null
         // The bells are the account's; signed out there are none (and no new-video notifications).
@@ -302,8 +327,10 @@ object Account {
     /** youtube.com embeds the current web client version; strict 3s timeout prevents blocking InnerTube. */
     private fun refreshClientConfig() {
         runCatching {
-            val request = Request.Builder().url("https://www.youtube.com/?hl=en")
+            val lang = Locale.getDefault().language.ifBlank { "en" }
+            val request = Request.Builder().url("https://www.youtube.com/?hl=$lang")
                 .header("User-Agent", Net.USER_AGENT)
+                .header("Accept-Language", acceptLanguageHeader())
                 .apply {
                     val cookie = cookieHeader()
                     if (cookie.isNotEmpty() && hasValidSessionCookies()) header("Cookie", cookie)
@@ -316,9 +343,37 @@ object Account {
                     ?.takeIf { it.matches(CLIENT_VERSION_PATTERN) }
                     ?.let { clientVersion = it }
                 Regex("\"VISITOR_DATA\":\"([^\"]+)\"").find(html)?.groupValues?.get(1)
-                    ?.ifBlank { null }?.let { visitorData = it }
-                Regex("\"DATASYNC_ID\":\"([^\"]+)\"").find(html)?.groupValues?.get(1)
-                    ?.substringBefore("||")?.ifBlank { null }?.let { dataSyncId = it }
+                    ?.ifBlank { null }?.let { updateVisitorData(it) }
+                val rawDataSync = Regex("\"DATASYNC_ID\":\"([^\"]+)\"").find(html)?.groupValues?.get(1)
+                val delegatedId = Regex("\"DELEGATED_SESSION_ID\":\"([^\"]+)\"").find(html)?.groupValues?.get(1)
+                    ?.ifBlank { null }
+                rawDataSync?.substringBefore("||")?.ifBlank { null }?.let { dataSyncId = it }
+                val datasyncParts = rawDataSync?.split("||").orEmpty()
+                val inferredPageId = delegatedId ?: datasyncParts.takeIf { it.size >= 2 && it[1].isNotBlank() }?.get(0)?.ifBlank { null }
+                if (!inferredPageId.isNullOrBlank()) {
+                    pageId = inferredPageId
+                    store?.put(KEY_PAGE_ID, inferredPageId)
+                }
+            }
+            // If signed in and delegated pageId wasn't found in HTML, verify via account_menu once.
+            if (hasValidSessionCookies() && pageId == null && store?.get(KEY_PAGE_ID_CHECKED) != "1") {
+                runCatching {
+                    val menu = InnerTube.post("account/account_menu", JSONObject())
+                    var selectedPageId: String? = null
+                    menu.walk { key, obj ->
+                        if (key == "accountItemRenderer" && obj.optBoolean("isSelected", false) && selectedPageId == null) {
+                            selectedPageId = obj.optJSONObject("serviceEndpoint")
+                                ?.optJSONObject("selectActiveIdentityEndpoint")
+                                ?.collectStrings("pageId")
+                                ?.firstOrNull { it.isNotBlank() }
+                        }
+                    }
+                    if (!selectedPageId.isNullOrBlank()) {
+                        pageId = selectedPageId
+                        store?.put(KEY_PAGE_ID, selectedPageId)
+                    }
+                    store?.put(KEY_PAGE_ID_CHECKED, "1")
+                }
             }
             lastConfigAtMs = System.currentTimeMillis()
             store?.put(KEY_CLIENT_VERSION, clientVersion)
@@ -336,13 +391,27 @@ object Account {
      */
     fun ensureVisitor() {
         val stale = System.currentTimeMillis() - lastConfigAtMs > CONFIG_REFRESH_MS
-        if (visitorData != null && !stale) return
+        if (visitorData != null && !stale && (!signedIn || store?.get(KEY_PAGE_ID_CHECKED) == "1")) return
         refreshClientConfig()
     }
 
     internal fun clientVersion() = clientVersion
     internal fun visitorData() = visitorData
     internal fun dataSyncId() = dataSyncId
+    internal fun pageId() = pageId
+
+    internal fun updateVisitorData(nextVisitor: String?) {
+        val clean = nextVisitor?.trim()?.ifBlank { null } ?: return
+        if (clean != visitorData) {
+            visitorData = clean
+            store?.put(KEY_VISITOR, clean)
+        }
+    }
+
+    internal fun acceptLanguageHeader(): String {
+        val tag = Locale.getDefault().toLanguageTag().ifBlank { "en-US" }
+        return "$tag,en;q=0.9"
+    }
 
     internal fun hasValidSessionCookies(): Boolean = synchronized(cookies) {
         !cookies["SAPISID"].isNullOrBlank() || !cookies["__Secure-3PAPISID"].isNullOrBlank()
@@ -401,6 +470,8 @@ object Account {
     private const val KEY_CLIENT_VERSION = "client_version"
     private const val KEY_VISITOR = "visitor"
     private const val KEY_DATA_SYNC = "data_sync_id"
+    private const val KEY_PAGE_ID = "page_id"
+    private const val KEY_PAGE_ID_CHECKED = "page_id_checked"
     private const val KEY_CONFIG_AT = "config_at"
     private const val KEY_NAME = "name"
     private const val KEY_HANDLE = "handle"
@@ -426,40 +497,65 @@ object InnerTube {
             .build()
     }
 
+    private fun buildClientContext(): JSONObject {
+        val locale = Locale.getDefault()
+        val tz = TimeZone.getDefault()
+        val hl = locale.language.ifBlank { "en" }
+        val gl = locale.country.ifBlank { "IN" }
+        val offsetMin = tz.getOffset(System.currentTimeMillis()) / 60_000
+        return JSONObject().put(
+            "client",
+            JSONObject()
+                .put("clientName", "WEB")
+                .put("clientVersion", Account.clientVersion())
+                .put("hl", hl)
+                .put("gl", gl)
+                .put("timeZone", tz.id)
+                .put("utcOffsetMinutes", offsetMin)
+                .apply { Account.visitorData()?.let { put("visitorData", it) } },
+        )
+    }
+
+    private fun Request.Builder.applyAccountHeaders(
+        auth: String?,
+        clientNameId: String = "1",
+        clientVer: String = Account.clientVersion(),
+        origin: String = Account.ORIGIN,
+    ): Request.Builder {
+        header("User-Agent", Net.USER_AGENT)
+        header("Accept-Language", Account.acceptLanguageHeader())
+        if (auth != null) {
+            header("Cookie", Account.cookieHeader())
+            header("Authorization", auth)
+            header("X-Goog-AuthUser", "0")
+            Account.pageId()?.let { header("X-Goog-PageId", it) }
+        }
+        header("Origin", origin)
+        header("X-Origin", origin)
+        header("Referer", "$origin/")
+        header("X-Youtube-Client-Name", clientNameId)
+        header("X-Youtube-Client-Version", clientVer)
+        Account.visitorData()?.let { header("X-Goog-Visitor-Id", it) }
+        return this
+    }
+
     private fun postAuthenticatedHistory(endpoint: String, body: JSONObject): JSONObject {
         val auth = Account.authorization() ?: throw NotSignedInException()
-        val cookie = Account.cookieHeader()
-        body.put(
-            "context",
-            JSONObject().put(
-                "client",
-                JSONObject()
-                    .put("clientName", "WEB")
-                    .put("clientVersion", Account.clientVersion())
-                    .put("hl", "en")
-                    .put("gl", "US")
-                    .apply { Account.visitorData()?.let { put("visitorData", it) } },
-            ),
-        )
+        body.put("context", buildClientContext())
         val request = Request.Builder()
             .url("$BASE$endpoint?prettyPrint=false")
             .post(body.toString().toRequestBody(JSON_TYPE))
-            .header("User-Agent", Net.USER_AGENT)
-            .header("Cookie", cookie)
-            .header("Authorization", auth)
-            .header("Origin", Account.ORIGIN)
-            .header("X-Origin", Account.ORIGIN)
-            .header("Referer", Account.ORIGIN + "/")
-            .header("X-Goog-AuthUser", "0")
-            .header("X-Youtube-Client-Name", "1")
-            .header("X-Youtube-Client-Version", Account.clientVersion())
-            .apply { Account.visitorData()?.let { header("X-Goog-Visitor-Id", it) } }
+            .applyAccountHeaders(auth)
             .build()
         historyHttpClient.newCall(request).execute().use { r ->
             Account.absorbSetCookies(r.headers("Set-Cookie"))
             val text = r.body?.string().orEmpty()
             if (!r.isSuccessful) throw YouTubeRefusedException(r.code)
-            return JSONObject(text)
+            return JSONObject(text).also { parsed ->
+                parsed.optJSONObject("responseContext")?.optString("visitorData")?.ifBlank { null }?.let {
+                    Account.updateVisitorData(it)
+                }
+            }
         }
     }
 
@@ -469,36 +565,21 @@ object InnerTube {
 
     internal fun post(endpoint: String, body: JSONObject, anonymous: Boolean = false): JSONObject {
         val auth = if (anonymous) null else Account.authorization() ?: throw NotSignedInException()
-        body.put(
-            "context",
-            JSONObject().put(
-                "client",
-                JSONObject()
-                    .put("clientName", "WEB")
-                    .put("clientVersion", Account.clientVersion())
-                    .put("hl", "en")
-                    .put("gl", "US")
-                    .apply { Account.visitorData()?.let { put("visitorData", it) } },
-            ),
-        )
+        body.put("context", buildClientContext())
         val request = Request.Builder()
             .url("$BASE$endpoint?prettyPrint=false")
             .post(body.toString().toRequestBody(JSON_TYPE))
-            .header("User-Agent", Net.USER_AGENT)
-            .apply { if (auth != null) { header("Cookie", Account.cookieHeader()); header("Authorization", auth) } }
-            .header("Origin", Account.ORIGIN)
-            .header("X-Origin", Account.ORIGIN)
-            .header("Referer", Account.ORIGIN + "/")
-            .header("X-Goog-AuthUser", "0")
-            .header("X-Youtube-Client-Name", "1")
-            .header("X-Youtube-Client-Version", Account.clientVersion())
-            .apply { Account.visitorData()?.let { header("X-Goog-Visitor-Id", it) } }
+            .applyAccountHeaders(auth)
             .build()
         Net.client.newCall(request).execute().use { r ->
             if (auth != null) Account.absorbSetCookies(r.headers("Set-Cookie"))
             val text = r.body?.string().orEmpty()
             if (!r.isSuccessful) throw YouTubeRefusedException(r.code)
-            return JSONObject(text)
+            return JSONObject(text).also { parsed ->
+                parsed.optJSONObject("responseContext")?.optString("visitorData")?.ifBlank { null }?.let {
+                    Account.updateVisitorData(it)
+                }
+            }
         }
     }
 
@@ -509,13 +590,26 @@ object InnerTube {
         parseFeed(post("browse", body))
     }
 
+    private const val BROWSE_CHIP_PREFIX = "browse-chip:"
+
     /**
      * Home. [next] is either the feed's own next page or a category chip's token: a chip loads
-     * as a continuation of FEwhat_to_watch (its answer replaces the feed's body, and its own
-     * "load more" pages on from there). The first page also carries the chips.
+     * as a continuation or browse params of FEwhat_to_watch. The first page also carries the chips.
      */
     suspend fun home(next: String? = null): FeedPage = withContext(Dispatchers.IO) {
-        val body = if (next != null) JSONObject().put("continuation", next) else JSONObject().put("browseId", "FEwhat_to_watch")
+        val body = when {
+            next == null -> JSONObject().put("browseId", "FEwhat_to_watch")
+            next.startsWith(BROWSE_CHIP_PREFIX) -> {
+                val payload = next.removePrefix(BROWSE_CHIP_PREFIX)
+                val sep = payload.indexOf('|')
+                val bid = (if (sep >= 0) payload.substring(0, sep) else payload).ifBlank { "FEwhat_to_watch" }
+                val params = if (sep >= 0) payload.substring(sep + 1) else ""
+                JSONObject().put("browseId", bid).apply {
+                    if (params.isNotBlank()) put("params", params)
+                }
+            }
+            else -> JSONObject().put("continuation", next)
+        }
         val root = post("browse", body)
         val page = parseFeed(root)
         if (next == null) page.copy(chips = parseHomeChips(root)) else page
@@ -1155,6 +1249,9 @@ object InnerTube {
                                 parseVideoRenderer(obj)?.takeIf { it.id != currentVideoId }?.let { ordered.putIfAbsent(it.id, it) }
                             }
                         }
+                        "compactRadioRenderer", "radioRenderer" -> {
+                            parseMixCard(obj)?.takeIf { it.id != currentVideoId }?.let { ordered.putIfAbsent(it.id, it) }
+                        }
                     }
                 }
             }
@@ -1615,13 +1712,37 @@ object InnerTube {
         answer.optString("playlistId").ifBlank { throw IOException("YouTube didn't create the playlist") }
     }
 
+    object WatchHistorySyncStatus {
+        data class Snapshot(val ok: Boolean?, val detail: String, val updatedAtMs: Long)
+
+        private val _state = MutableStateFlow(Snapshot(null, "Waiting for playback", 0L))
+        val state: StateFlow<Snapshot> = _state.asStateFlow()
+
+        fun recordSuccess(httpCode: Int) {
+            _state.value = Snapshot(true, "Active (HTTP $httpCode)", System.currentTimeMillis())
+        }
+
+        fun recordFailure(reason: String) {
+            _state.value = Snapshot(false, "Failed ($reason)", System.currentTimeMillis())
+        }
+
+        fun reset() {
+            _state.value = Snapshot(null, "Waiting for playback", 0L)
+        }
+    }
+
     /** One video being watched: the tracking URLs for playback & watch-time pings. */
     class WatchSession(
         val videoId: String,
         val watchtimeUrl: String,
         val cpn: String,
         val playbackUrl: String? = null,
+        val isMusic: Boolean = false,
+        val clientVersion: String = Account.clientVersion(),
     )
+
+    internal fun newCpn(): String =
+        (1..16).map { CPN_ALPHABET[Random.nextInt(CPN_ALPHABET.length)] }.joinToString("")
 
     /**
      * Resolves signed-in `playbackTracking` (`videostatsPlaybackUrl` + `videostatsWatchtimeUrl`)
@@ -1629,19 +1750,65 @@ object InnerTube {
      */
     fun resolveWatchSession(videoId: String): WatchSession? {
         if (!Account.signedIn || videoId.isBlank()) return null
-        val tracking = postAuthenticatedHistory("player", JSONObject().put("videoId", videoId))
-            .optJSONObject("playbackTracking") ?: return null
-        val cpn = (1..16).map { CPN_ALPHABET[Random.nextInt(CPN_ALPHABET.length)] }.joinToString("")
+        val resp = runCatching {
+            postAuthenticatedHistory("player", JSONObject().put("videoId", videoId))
+        }.getOrElse { err ->
+            WatchHistorySyncStatus.recordFailure(err.message ?: "player error")
+            throw err
+        }
+        val startSec = resp.optJSONObject("playerConfig")
+            ?.optJSONObject("playbackStartConfig")
+            ?.optLong("startSeconds", 0L)
+            ?.takeIf { it >= 5L }
+        val durSec = resp.optJSONObject("videoDetails")?.optString("lengthSeconds")?.toLongOrNull() ?: 0L
+        if (startSec != null) {
+            CloudResumeStore.put(videoId, startTimeSec = startSec, percentWatched = null, durationSec = durSec)
+        }
+        val tracking = resp.optJSONObject("playbackTracking")
+        if (tracking == null) {
+            WatchHistorySyncStatus.recordFailure("missing tracking URL")
+            return null
+        }
+        val cpn = newCpn()
         val playbackUrl = tracking.optJSONObject("videostatsPlaybackUrl")?.optString("baseUrl")?.ifBlank { null }
-        val watchtime = tracking.optJSONObject("videostatsWatchtimeUrl")?.optString("baseUrl")?.ifBlank { null } ?: return null
-        return WatchSession(videoId = videoId, watchtimeUrl = watchtime, cpn = cpn, playbackUrl = playbackUrl)
+        val watchtime = tracking.optJSONObject("videostatsWatchtimeUrl")?.optString("baseUrl")?.ifBlank { null }
+        if (watchtime == null) {
+            WatchHistorySyncStatus.recordFailure("missing tracking URL")
+            return null
+        }
+        return WatchSession(
+            videoId = videoId,
+            watchtimeUrl = watchtime,
+            cpn = cpn,
+            playbackUrl = playbackUrl,
+            isMusic = false,
+            clientVersion = Account.clientVersion(),
+        )
     }
 
     /** Fires `stats/playback` once actual playback passes the >2s start threshold. */
-    fun pingPlaybackStart(session: WatchSession) {
+    fun pingPlaybackStart(
+        session: WatchSession,
+        elapsedSec: Double = 2.0,
+        durationSec: Double = 0.0,
+    ) {
         val base = session.playbackUrl ?: return
-        val query = "ver=2&cpn=${session.cpn}&c=WEB&cver=${Account.clientVersion()}&hl=en_US&cr=US&el=detailpage"
-        ping(base, query)
+        val locale = Locale.getDefault()
+        val hl = "${locale.language.ifBlank { "en" }}_${locale.country.ifBlank { "IN" }}"
+        val cr = locale.country.ifBlank { "IN" }
+        val clientName = if (session.isMusic) "WEB_REMIX" else "WEB"
+        fun f(x: Double) = String.format(Locale.US, "%.3f", x.coerceAtLeast(0.0))
+        val query = buildString {
+            append("ver=2&c=").append(clientName)
+            append("&cver=").append(session.clientVersion)
+            append("&cpn=").append(session.cpn)
+            append("&el=detailpage&ns=yt&docid=").append(session.videoId)
+            if (durationSec > 0.0) append("&len=").append(f(durationSec))
+            append("&rt=").append(f(elapsedSec))
+            append("&hl=").append(hl).append("&cr=").append(cr)
+            append("&muted=0&volume=100")
+        }
+        ping(base, query, session)
     }
 
     /** Convenience wrapper for legacy callers: resolves and immediately fires `stats/playback`. */
@@ -1665,41 +1832,74 @@ object InnerTube {
         elapsedSec: Double,
         final: Boolean,
         durationSec: Double = 0.0,
+        ended: Boolean = false,
     ) {
-        fun f(x: Double) = String.format(java.util.Locale.US, "%.3f", x)
+        fun f(x: Double) = String.format(Locale.US, "%.3f", x.coerceAtLeast(0.0))
         val rt = f(elapsedSec)
+        val locale = Locale.getDefault()
+        val hl = "${locale.language.ifBlank { "en" }}_${locale.country.ifBlank { "IN" }}"
+        val cr = locale.country.ifBlank { "IN" }
+        val clientName = if (session.isMusic) "WEB_REMIX" else "WEB"
+        val stateStr = when {
+            ended -> "ended"
+            playing -> "playing"
+            else -> "paused"
+        }
         val query = buildString {
             append("ver=2&cpn=").append(session.cpn)
+            append("&docid=").append(session.videoId)
             append("&cmt=").append(f(positionSec))
             if (durationSec > 0.0) append("&len=").append(f(durationSec))
             append("&st=").append(starts.joinToString(",") { f(it) })
             append("&et=").append(ends.joinToString(",") { f(it) })
-            append("&state=").append(if (playing) "playing" else "paused")
+            append("&state=").append(stateStr)
             append("&rt=").append(rt).append("&rtn=").append(rt).append("&rti=").append(elapsedSec.toInt())
             append("&lact=").append(Random.nextInt(800, 4000))
-            append("&volume=100&muted=0&fs=0&hl=en_US&cr=US&c=WEB&cver=").append(Account.clientVersion())
-            append("&el=detailpage")
+            append("&volume=100&muted=0&fs=0&hl=").append(hl).append("&cr=").append(cr)
+            append("&c=").append(clientName).append("&cver=").append(session.clientVersion)
+            append("&el=detailpage&ns=yt")
             if (final) append("&final=1")
         }
-        ping(session.watchtimeUrl, query)
+        ping(session.watchtimeUrl, query, session)
     }
 
-    private fun ping(base: String, query: String) {
-        val auth = Account.authorization()
-        val request = Request.Builder().url(base + (if ('?' in base) "&" else "?") + query)
-            .header("User-Agent", Net.USER_AGENT)
-            .header("Cookie", Account.cookieHeader())
-            .apply { if (auth != null) header("Authorization", auth) }
-            .header("Origin", Account.ORIGIN)
-            .header("X-Origin", Account.ORIGIN)
-            .header("Referer", Account.ORIGIN + "/")
-            .header("X-Goog-AuthUser", "0")
-            .header("X-Youtube-Client-Name", "1")
-            .header("X-Youtube-Client-Version", Account.clientVersion())
+    private fun normalizeStatsUrl(rawBase: String, extraQuery: String, isMusic: Boolean): String {
+        val targetHost = if (isMusic) "https://music.youtube.com" else Account.ORIGIN
+        val normalizedBase = rawBase.replaceFirst(
+            Regex("^https?://s\\.youtube\\.com", RegexOption.IGNORE_CASE),
+            targetHost,
+        )
+        return normalizedBase + (if ('?' in normalizedBase) "&" else "?") + extraQuery
+    }
+
+    private fun ping(base: String, query: String, session: WatchSession) {
+        val origin = if (session.isMusic) "https://music.youtube.com" else Account.ORIGIN
+        val auth = Account.authorization(origin)
+        val clientId = if (session.isMusic) "67" else "1"
+        val finalUrl = normalizeStatsUrl(base, query, session.isMusic)
+        val request = Request.Builder().url(finalUrl)
+            .applyAccountHeaders(
+                auth = auth,
+                clientNameId = clientId,
+                clientVer = session.clientVersion,
+                origin = origin,
+            )
             .build()
-        historyHttpClient.newCall(request).execute().use { r ->
-            Account.absorbSetCookies(r.headers("Set-Cookie"))
-            if (!r.isSuccessful) throw IOException("stats ping ${r.code}")
+        try {
+            historyHttpClient.newCall(request).execute().use { r ->
+                Account.absorbSetCookies(r.headers("Set-Cookie"))
+                if (r.isSuccessful) {
+                    WatchHistorySyncStatus.recordSuccess(r.code)
+                } else {
+                    WatchHistorySyncStatus.recordFailure("HTTP ${r.code}")
+                    throw IOException("stats ping ${r.code}")
+                }
+            }
+        } catch (t: Throwable) {
+            if (t !is IOException || !t.message.orEmpty().startsWith("stats ping ")) {
+                WatchHistorySyncStatus.recordFailure(t.message ?: "network error")
+            }
+            throw t
         }
     }
 
@@ -1721,11 +1921,16 @@ object InnerTube {
                 // Live tab, which is the list of them.
                 "videoRenderer", "gridVideoRenderer", "compactVideoRenderer", "playlistVideoRenderer" ->
                     if (!isMembersOnly(obj) && (includeLive || !isLive(obj)) && !isMovie(obj)) parseVideoRenderer(obj)?.let { videos.putIfAbsent(it.id, it) }
+                "radioRenderer", "compactRadioRenderer" ->
+                    if (!isAdRenderer(obj)) parseMixCard(obj)?.let { videos.putIfAbsent(it.id, it) }
                 "lockupViewModel" -> {
                     val ct = obj.optString("contentType")
-                    val isVideoLockup = ct == "LOCKUP_CONTENT_TYPE_VIDEO" || (ct.isEmpty() && obj.optString("contentId").length == 11)
+                    val contentId = obj.optString("contentId")
+                    val isVideoLockup = ct == "LOCKUP_CONTENT_TYPE_VIDEO" || (ct.isEmpty() && contentId.length == 11)
                     if (isVideoLockup && !isMembersOnly(obj) && (includeLive || !isLive(obj)) && !isMovie(obj)) {
-                        parseLockup(obj)?.let { videos[it.id] = it }
+                        parseLockup(obj)?.let { videos.putIfAbsent(it.id, it) }
+                    } else if (!includeLive && !isAdRenderer(obj) && (ct.contains("PLAYLIST") || contentId.startsWith("RD"))) {
+                        parseMixLockup(obj)?.let { videos.putIfAbsent(it.id, it) }
                     }
                 }
                 // Only the feed's own "load more" item (old and new names); chip filters
@@ -1778,7 +1983,14 @@ object InnerTube {
                 token != null -> out += FeedChip(name, token)
             }
         }
-        fun tokenOf(command: JSONObject?) = command?.optJSONObject("continuationCommand")?.optString("token")?.ifBlank { null }
+        fun tokenOf(command: JSONObject?): String? {
+            if (command == null) return null
+            command.optJSONObject("continuationCommand")?.optString("token")?.ifBlank { null }?.let { return it }
+            val browse = command.optJSONObject("browseEndpoint") ?: return null
+            val bid = browse.optString("browseId").ifBlank { return null }
+            val params = browse.optString("params").orEmpty()
+            return "$BROWSE_CHIP_PREFIX$bid|$params"
+        }
         val bar = root.findObject("feedFilterChipBarRenderer")
         if (bar != null) {
             bar.walk { key, chip ->
@@ -1789,7 +2001,9 @@ object InnerTube {
         val grid = root.findObject("richGridRenderer")?.optJSONObject("header")?.optJSONObject("chipBarViewModel") ?: return out
         grid.walk { key, chip ->
             if (key != "chipViewModel" || chip.optString("displayType").endsWith("DROP_DOWN")) return@walk
-            add(chip.optString("text"), chip.optBoolean("selected"), tokenOf(chip.optJSONObject("tapCommand")?.optJSONObject("innertubeCommand")))
+            val cmd = chip.optJSONObject("tapCommand")?.optJSONObject("innertubeCommand")
+                ?: chip.optJSONObject("onTap")?.optJSONObject("innertubeCommand")
+            add(chip.optString("text"), chip.optBoolean("selected"), tokenOf(cmd))
         }
         return out
     }
@@ -2143,6 +2357,10 @@ object InnerTube {
         val avatar = o.optJSONObject("channelThumbnailSupportedRenderers")
             ?.optJSONObject("channelThumbnailWithLinkRenderer")?.thumbnails()?.lastOrNull()
             ?: o.optJSONObject("channelThumbnail")?.thumbnails()?.lastOrNull()
+        val durSec = parseDuration(duration)
+        val cloudStartSec = extractStartTimeSeconds(o)
+        val cloudPct = extractLegacyResumePercent(o)
+        CloudResumeStore.put(id, cloudStartSec, cloudPct, durSec)
         return VideoItem(
             id = id,
             title = o.text("title") ?: return null,
@@ -2150,11 +2368,72 @@ object InnerTube {
             channelUrl = channelId?.takeIf { it.startsWith("UC") }?.let { "https://www.youtube.com/channel/$it" },
             thumbnail = sharpenFeedThumbnail("https://i.ytimg.com/vi/$id/hqdefault.jpg", id),
             avatar = avatar?.let(::absoluteUrl),
-            durationSec = parseDuration(duration),
+            durationSec = durSec,
             views = parseViews(o.text("viewCountText") ?: o.text("shortViewCountText") ?: infoRuns.firstOrNull { it.contains("view") }),
             uploaded = o.text("publishedTimeText") ?: infoRuns.firstOrNull { it.contains("ago") },
             feedback = feedbackOf(o),
             live = isOnAir(o),
+        )
+    }
+
+    private fun parseMixCard(o: JSONObject): VideoItem? {
+        val watchEp = o.optJSONObject("navigationEndpoint")?.optJSONObject("watchEndpoint")
+        val videoId = watchEp?.optString("videoId")?.takeIf { it.length == 11 }
+            ?: o.collectStrings("videoId").firstOrNull { it.length == 11 }
+            ?: return null
+        val title = o.text("title")?.takeIf { it.isNotBlank() } ?: return null
+        val sub = o.text("longBylineText") ?: o.text("shortBylineText") ?: "Mix"
+        val thumb = o.thumbnails()?.lastOrNull()?.let(::absoluteUrl)
+            ?: sharpenFeedThumbnail("https://i.ytimg.com/vi/$videoId/hqdefault.jpg", videoId)
+        return VideoItem(
+            id = videoId,
+            title = title,
+            channel = sub,
+            channelUrl = null,
+            thumbnail = thumb,
+            avatar = null,
+            durationSec = 0L,
+            views = -1L,
+            uploaded = "Mix",
+            feedback = feedbackOf(o),
+            live = false,
+        )
+    }
+
+    private fun parseMixLockup(o: JSONObject): VideoItem? {
+        val meta = o.optJSONObject("metadata")?.optJSONObject("lockupMetadataViewModel") ?: return null
+        val title = meta.optJSONObject("title")?.optString("content")?.ifBlank { null } ?: return null
+        val watchVid = o.optJSONObject("rendererContext")
+            ?.optJSONObject("commandContext")
+            ?.optJSONObject("onTap")
+            ?.optJSONObject("innertubeCommand")
+            ?.optJSONObject("watchEndpoint")
+            ?.optString("videoId")
+            ?.takeIf { it.length == 11 }
+            ?: o.collectStrings("videoId").firstOrNull { it.length == 11 }
+            ?: return null
+        val parts = mutableListOf<String>()
+        meta.optJSONObject("metadata")?.optJSONObject("contentMetadataViewModel")?.optJSONArray("metadataRows")?.let { rows ->
+            for (r in 0 until rows.length()) {
+                val ps = rows.optJSONObject(r)?.optJSONArray("metadataParts") ?: continue
+                for (p in 0 until ps.length()) ps.optJSONObject(p)?.optJSONObject("text")?.optString("content")?.ifBlank { null }?.let(parts::add)
+            }
+        }
+        val sub = parts.joinToString(" · ").ifBlank { "Mix" }
+        val thumb = o.optJSONObject("contentImage")?.collectStrings("url")?.lastOrNull()?.let(::absoluteUrl)
+            ?: sharpenFeedThumbnail("https://i.ytimg.com/vi/$watchVid/hqdefault.jpg", watchVid)
+        return VideoItem(
+            id = watchVid,
+            title = title,
+            channel = sub,
+            channelUrl = null,
+            thumbnail = thumb,
+            avatar = null,
+            durationSec = 0L,
+            views = -1L,
+            uploaded = "Mix",
+            feedback = feedbackOf(o),
+            live = false,
         )
     }
 
@@ -2171,21 +2450,32 @@ object InnerTube {
             }
         }
         val avatar = meta.optJSONObject("image")?.collectStrings("url")?.firstOrNull()
+        val channelBrowseId = meta.optJSONObject("image")?.collectStrings("browseId")?.firstOrNull { it.startsWith("UC") }
+            ?: meta.optJSONObject("metadata")?.collectStrings("browseId")?.firstOrNull { it.startsWith("UC") }
+            ?: o.collectStrings("browseId").firstOrNull { it.startsWith("UC") }
         val duration = o.optJSONObject("contentImage")?.collectStrings("text")?.firstOrNull { DURATION.matches(it) }
+        val durSec = parseDuration(duration)
+        val cloudStartSec = extractStartTimeSeconds(o)
+        val cloudPct = extractLockupResumePercent(o) ?: extractLegacyResumePercent(o)
+        CloudResumeStore.put(id, cloudStartSec, cloudPct, durSec)
         return VideoItem(
             id = id,
             title = title,
             channel = parts.firstOrNull { !it.contains("view") && !it.contains("ago") }.orEmpty(),
-            channelUrl = o.collectStrings("browseId").firstOrNull { it.startsWith("UC") }?.let { "https://www.youtube.com/channel/$it" },
+            channelUrl = channelBrowseId?.let { "https://www.youtube.com/channel/$it" },
             thumbnail = sharpenFeedThumbnail("https://i.ytimg.com/vi/$id/hqdefault.jpg", id),
             avatar = avatar?.let(::absoluteUrl),
-            durationSec = parseDuration(duration),
+            durationSec = durSec,
             views = parseViews(parts.firstOrNull { it.contains("view") }),
             uploaded = parts.firstOrNull { it.contains("ago") },
             feedback = feedbackOf(o),
             live = isOnAir(o),
         )
     }
+
+    private val feedbackUndoTokens = ConcurrentHashMap<String, String>()
+
+    internal fun undoTokenFor(feedbackToken: String): String? = feedbackUndoTokens[feedbackToken]
 
     /**
      * A card's "Not interested" and "Don't recommend channel" (#16): items of its ⋮ menu that carry a
@@ -2200,21 +2490,29 @@ object InnerTube {
             val label: String?
             val icon: String?
             val endpoint: JSONObject?
+            val actionsContainer: JSONObject?
             when (key) {
                 "listItemViewModel" -> {
                     label = item.optJSONObject("title")?.optString("content")
                     icon = item.optJSONObject("leadingImage")?.collectStrings("imageName")?.firstOrNull()
-                    endpoint = item.optJSONObject("rendererContext")?.optJSONObject("commandContext")?.optJSONObject("onTap")
-                        ?.optJSONObject("innertubeCommand")?.optJSONObject("feedbackEndpoint")
+                    val cmd = item.optJSONObject("rendererContext")?.optJSONObject("commandContext")?.optJSONObject("onTap")
+                        ?.optJSONObject("innertubeCommand")
+                    endpoint = cmd?.optJSONObject("feedbackEndpoint")
+                    actionsContainer = endpoint ?: cmd
                 }
                 "menuServiceItemRenderer" -> {
                     label = item.text("text")
                     icon = item.optJSONObject("icon")?.optString("iconType")
-                    endpoint = item.optJSONObject("serviceEndpoint")?.optJSONObject("feedbackEndpoint")
+                    val ep = item.optJSONObject("serviceEndpoint")
+                    endpoint = ep?.optJSONObject("feedbackEndpoint")
+                    actionsContainer = endpoint ?: ep
                 }
                 else -> return@walk
             }
             val token = endpoint?.optString("feedbackToken")?.ifBlank { null } ?: return@walk
+            val undoToken = actionsContainer?.collectStrings("feedbackToken")
+                ?.firstOrNull { it.isNotBlank() && it != token }
+            if (!undoToken.isNullOrBlank()) feedbackUndoTokens[token] = undoToken
             val words = label.orEmpty().replace('\u2019', '\'')
             when {
                 icon == "NOT_INTERESTED" || words.equals("Not interested", ignoreCase = true) -> if (notInterested == null) notInterested = token
@@ -2566,6 +2864,30 @@ object InnerTube {
             removeToken = removeToken,
             type = HistoryEntryType.SHORT,
         )
+    }
+
+    private fun extractStartTimeSeconds(obj: JSONObject): Long? {
+        val navStart = obj.optJSONObject("navigationEndpoint")
+            ?.optJSONObject("watchEndpoint")
+            ?.optLong("startTimeSeconds", -1L)
+            ?.takeIf { it >= 5L }
+        if (navStart != null) return navStart
+        val tapStart = obj.optJSONObject("rendererContext")
+            ?.optJSONObject("commandContext")
+            ?.optJSONObject("onTap")
+            ?.optJSONObject("innertubeCommand")
+            ?.optJSONObject("watchEndpoint")
+            ?.optLong("startTimeSeconds", -1L)
+            ?.takeIf { it >= 5L }
+        if (tapStart != null) return tapStart
+        var found: Long? = null
+        obj.walk { key, node ->
+            if (found == null && key == "watchEndpoint") {
+                val sec = node.optLong("startTimeSeconds", -1L)
+                if (sec >= 5L) found = sec
+            }
+        }
+        return found
     }
 
     private fun extractLegacyResumePercent(obj: JSONObject): Float? {

@@ -17,6 +17,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
@@ -492,9 +493,9 @@ object YouTubeMusicApi {
     }
 
     private fun currentLang(): String = Locale.getDefault().language.ifBlank { "en" }
-    private fun currentRegion(): String = Locale.getDefault().country.ifBlank { "US" }
+    private fun currentRegion(): String = Locale.getDefault().country.ifBlank { "IN" }
     private fun acceptLanguageHeader(): String {
-        val tag = Locale.getDefault().toLanguageTag().ifBlank { "en-US" }
+        val tag = Locale.getDefault().toLanguageTag().ifBlank { "en-IN" }
         return "$tag,en;q=0.9"
     }
 
@@ -507,6 +508,7 @@ object YouTubeMusicApi {
         refreshShellConfigIfNeeded()
         val version = cachedWebRemixVersion
         val visitor = Account.visitorData()?.takeIf { !anonymous && Account.signedIn } ?: guestVisitorData
+        val tz = TimeZone.getDefault()
         val ctx = JSONObject().put(
             "client",
             JSONObject().apply {
@@ -514,6 +516,8 @@ object YouTubeMusicApi {
                 put("clientVersion", version)
                 put("hl", currentLang())
                 put("gl", currentRegion())
+                put("timeZone", tz.id)
+                put("utcOffsetMinutes", tz.getOffset(System.currentTimeMillis()) / 60_000)
                 if (!visitor.isNullOrBlank()) put("visitorData", visitor)
             },
         )
@@ -545,17 +549,22 @@ object YouTubeMusicApi {
                 builder.header("Cookie", cookie)
                 builder.header("Authorization", auth)
                 builder.header("X-Goog-AuthUser", "0")
+                Account.pageId()?.let { builder.header("X-Goog-PageId", it) }
             }
         }
 
         client.newCall(builder.build()).execute().use { resp ->
+            if (!anonymous && Account.signedIn) {
+                Account.absorbSetCookies(resp.headers("Set-Cookie"))
+            }
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
                 throw IOException("YT Music $endpoint HTTP ${resp.code}")
             }
             val parsed = JSONObject(raw)
-            parsed.optJSONObject("responseContext")?.optString("visitorData")?.takeIf { it.isNotBlank() }?.let {
-                if (guestVisitorData.isNullOrBlank()) guestVisitorData = it
+            parsed.optJSONObject("responseContext")?.optString("visitorData")?.takeIf { it.isNotBlank() }?.let { v ->
+                if (!anonymous && Account.signedIn) Account.updateVisitorData(v)
+                else if (guestVisitorData.isNullOrBlank()) guestVisitorData = v
             }
             return parsed
         }
@@ -1295,6 +1304,44 @@ object YouTubeMusicApi {
         )
         invalidateLibraryCache()
         true
+    }
+
+    suspend fun setSongLike(videoId: String, status: com.yuno.LikeStatus): Boolean = withContext(Dispatchers.IO) {
+        requireSignedInMusicAccount()
+        val endpoint = when (status) {
+            com.yuno.LikeStatus.Like -> "like/like"
+            com.yuno.LikeStatus.Dislike -> "like/dislike"
+            com.yuno.LikeStatus.None -> "like/removelike"
+        }
+        postMusic(
+            endpoint = endpoint,
+            body = JSONObject().put("target", JSONObject().put("videoId", videoId)),
+            anonymous = false,
+        )
+        invalidateLibraryCache()
+        true
+    }
+
+    /**
+     * Resolves signed-in YouTube Music (`WEB_REMIX`) playback tracking URLs so Music Mode
+     * listens & skips report `stats/playback` and `stats/watchtime` (`c=WEB_REMIX`).
+     */
+    fun resolveMusicWatchSession(videoId: String): com.yuno.InnerTube.WatchSession? {
+        if (!Account.signedIn || videoId.isBlank()) return null
+        val tracking = runCatching {
+            postMusic("player", JSONObject().put("videoId", videoId), anonymous = false)
+                .optJSONObject("playbackTracking")
+        }.getOrNull() ?: return null
+        val playbackUrl = tracking.optJSONObject("videostatsPlaybackUrl")?.optString("baseUrl")?.ifBlank { null }
+        val watchtime = tracking.optJSONObject("videostatsWatchtimeUrl")?.optString("baseUrl")?.ifBlank { null } ?: return null
+        return com.yuno.InnerTube.WatchSession(
+            videoId = videoId,
+            watchtimeUrl = watchtime,
+            cpn = com.yuno.InnerTube.newCpn(),
+            playbackUrl = playbackUrl,
+            isMusic = true,
+            clientVersion = cachedWebRemixVersion,
+        )
     }
 
     /**

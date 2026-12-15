@@ -389,7 +389,8 @@ fun PlayerScreen(
                         else CommentsCard(state.comments, onOpen = { state.sheet = PlayerSheet.Comments })
                     }
                 }
-                val related = details?.related?.takeIf { it.isNotEmpty() } ?: state.relatedVideos
+                val related = (details?.related?.takeIf { it.isNotEmpty() } ?: state.relatedVideos)
+                    .filterNot(Dismissed::hides)
                 if (related.isNotEmpty()) {
                     item(key = "moreTitle") { SectionTitle("More videos") }
                     items(related, key = { "rel-" + it.id }, contentType = { "relatedVideo" }) { video ->
@@ -985,12 +986,36 @@ private fun ActionPill(
 /** Brief confirmation or failure note for account actions; clears itself. */
 @Composable
 private fun ActionMessage(state: PlayerState, modifier: Modifier) {
+    val undo = state.pendingFeedbackUndo
+    val c = MaterialTheme.colorScheme
+    if (undo != null) {
+        Row(
+            modifier = modifier
+                .clip(CircleShape)
+                .background(c.inverseSurface)
+                .padding(horizontal = 18.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(undo.label, color = c.inverseOnSurface, fontWeight = FontWeight.Medium, fontSize = 13.sp)
+            Text(
+                text = "UNDO",
+                color = Color(0xFFFF4E78),
+                fontWeight = FontWeight.ExtraBold,
+                fontSize = 13.sp,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable { state.undoPendingFeedback() }
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
+            )
+        }
+        return
+    }
     val message = state.actionMessage ?: return
     LaunchedEffect(message) {
         kotlinx.coroutines.delay(2_500)
         state.actionMessage = null
     }
-    val c = MaterialTheme.colorScheme
     Box(
         modifier
             .clip(CircleShape)

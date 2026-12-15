@@ -533,7 +533,7 @@ fun VideoRow(video: VideoItem, onClick: () -> Unit, trailing: (@Composable () ->
 /** How much of a video was watched, as a thin primary bar along the thumbnail's bottom. */
 @Composable
 fun ResumeBar(videoId: String, modifier: Modifier = Modifier) {
-    val progress = ResumeStore.progress(videoId) ?: return
+    val progress = CloudResumeStore.effectiveProgress(videoId) ?: return
     val c = MaterialTheme.colorScheme
     Box(modifier.fillMaxWidth().height(3.dp).background(Color.White.copy(alpha = 0.45f))) {
         Box(Modifier.fillMaxWidth(progress).fillMaxHeight().background(c.primary))

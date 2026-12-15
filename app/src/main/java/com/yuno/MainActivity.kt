@@ -47,8 +47,13 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.clickable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material3.MaterialTheme
@@ -82,8 +87,6 @@ import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.height
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
@@ -335,6 +338,7 @@ fun YunoApp() {
                 }
                 androidx.lifecycle.Lifecycle.Event.ON_RESUME -> {
                     player.reassertVideoSurface()
+                    if (Account.signedIn) lib.watchHistory.refreshIfNeededOnReturn()
                 }
                 else -> Unit
             }
@@ -1048,34 +1052,40 @@ private fun TopFeedChipBar(
     onSelectTab: (Tab) -> Unit,
 ) {
     val chips = lib.home.chips
-    Row(
-        Modifier
+    androidx.compose.foundation.lazy.LazyRow(
+        modifier = Modifier
             .fillMaxWidth()
-            .height(44.dp)
-            .horizontalScroll(rememberScrollState())
-            .padding(horizontal = PageGutter),
+            .height(44.dp),
+        contentPadding = PaddingValues(horizontal = PageGutter),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        TopChip(
-            label = "Home",
-            selected = selectedTab == Tab.Home && lib.activeHomeChipToken == null,
-        ) {
-            onSelectTab(Tab.Home)
-            lib.selectHomeChip(null)
-        }
-        TopChip(
-            label = "Subs",
-            selected = selectedTab == Tab.Subscriptions,
-        ) {
-            onSelectTab(Tab.Subscriptions)
-        }
-        chips.forEach { chip ->
-            val token = chip.token ?: return@forEach
-            val lower = chip.title.trim().lowercase()
-            if (lower == "all" || lower == "home" || lower == "custom feed" || lower == "your custom feed") {
-                return@forEach
+        item(key = "chip_home_all") {
+            TopChip(
+                label = "All",
+                selected = selectedTab == Tab.Home && lib.activeHomeChipToken == null,
+            ) {
+                onSelectTab(Tab.Home)
+                lib.selectHomeChip(null)
             }
+        }
+        item(key = "chip_subs_quick") {
+            TopChip(
+                label = "Subs",
+                selected = selectedTab == Tab.Subscriptions,
+            ) {
+                onSelectTab(Tab.Subscriptions)
+            }
+        }
+        items(
+            items = chips.filter { chip ->
+                val token = chip.token
+                val lower = chip.title.trim().lowercase()
+                token != null && lower != "all" && lower != "home" && lower != "custom feed" && lower != "your custom feed"
+            },
+            key = { "${it.title}_${it.token}" },
+        ) { chip ->
+            val token = chip.token ?: return@items
             TopChip(
                 label = chip.title,
                 selected = selectedTab == Tab.Home && lib.activeHomeChipToken == token,
@@ -1113,12 +1123,41 @@ private fun TopChip(label: String, selected: Boolean, onClick: () -> Unit) {
 
 @Composable
 private fun QueueMessage(player: PlayerState, modifier: Modifier) {
+    val undo = player.pendingFeedbackUndo
+    val c = MaterialTheme.colorScheme
+    if (undo != null) {
+        Row(
+            modifier = modifier
+                .clip(RoundedCornerShape(50))
+                .background(c.inverseSurface)
+                .padding(horizontal = 18.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                text = undo.label,
+                color = c.inverseOnSurface,
+                fontWeight = FontWeight.Medium,
+                fontSize = 13.sp,
+            )
+            Text(
+                text = "UNDO",
+                color = Color(0xFFFF4E78),
+                fontWeight = FontWeight.ExtraBold,
+                fontSize = 13.sp,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable { player.undoPendingFeedback() }
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
+            )
+        }
+        return
+    }
     val message = player.actionMessage ?: return
     LaunchedEffect(message) {
         kotlinx.coroutines.delay(2_000)
         player.actionMessage = null
     }
-    val c = MaterialTheme.colorScheme
     Box(modifier.clip(RoundedCornerShape(50)).background(c.inverseSurface).padding(horizontal = 18.dp, vertical = 11.dp)) {
         Text(message, color = c.inverseOnSurface, fontWeight = FontWeight.Bold, fontSize = 13.sp)
     }

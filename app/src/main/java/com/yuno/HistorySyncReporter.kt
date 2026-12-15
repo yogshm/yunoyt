@@ -8,22 +8,22 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
-import java.util.concurrent.Executors
 import kotlin.math.max
 
 /**
  * Reports playback starts (`stats/playback` once > 2s active play elapses) and continuous
- * watch progress (`stats/watchtime` every ~30s, plus pause, seek, item change, and completion)
- * strictly on a single background I/O thread using [InnerTube]'s isolated authenticated client.
+ * watch progress (`stats/watchtime` every 15s, plus pause, seek, item change, background, and completion)
+ * strictly inside an immortal [CoroutineScope] owned by `PlaybackService` using [InnerTube] /
+ * `YouTubeMusicApi` authenticated clients.
  *
  * Never touches [Net] and never blocks playback on errors or slow networks.
  */
 class HistorySyncReporter {
     private val main = Handler(Looper.getMainLooper())
-    private val io = Executors.newSingleThreadExecutor()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private var activeId: String? = null
+    private var activeIsMusic: Boolean = false
     private var durationSec: Double = 0.0
     private var session: InnerTube.WatchSession? = null
     private var resolving = false
@@ -36,9 +36,8 @@ class HistorySyncReporter {
     private var lastPlayResumeMs = 0L
     private var isCurrentlyPlaying = false
 
-    private val starts = ArrayList<Double>()
-    private val ends = ArrayList<Double>()
-    private var stretchFromMs: Long? = null
+    private var segmentStartSec: Double = 0.0
+    private var pendingEndReport: PendingFinalReport? = null
 
     private val playbackThresholdRunnable = Runnable { checkStartSync() }
     private val periodicTickRunnable = Runnable { onPeriodicTick() }
@@ -46,20 +45,37 @@ class HistorySyncReporter {
     private var currentPosProvider: () -> Long = { 0L }
     private var currentDurProvider: () -> Long = { 0L }
 
+    private data class PendingFinalReport(
+        val positionSec: Double,
+        val startSec: Double,
+        val elapsedSec: Double,
+        val durationSec: Double,
+        val playing: Boolean,
+        val ended: Boolean,
+    )
+
     fun attachPositionProviders(positionMs: () -> Long, durationMs: () -> Long) {
         currentPosProvider = positionMs
         currentDurProvider = durationMs
     }
 
     /** Called when playback transitions to a new [videoId]. Deduplicates identical IDs (e.g. recovery). */
-    fun onTrackStarted(videoId: String?, durationMs: Long, isPlaying: Boolean, positionMs: Long) {
+    fun onTrackStarted(
+        videoId: String?,
+        durationMs: Long,
+        isPlaying: Boolean,
+        positionMs: Long,
+        isMusic: Boolean = false,
+    ) {
         val clean = videoId?.trim()?.ifBlank { null }
         if (clean == activeId) {
+            activeIsMusic = activeIsMusic || isMusic
             if (durationMs > 0) durationSec = durationMs / 1000.0
             return
         }
-        finishCurrent(currentPosProvider(), currentDurProvider())
+        finishCurrent(currentPosProvider(), currentDurProvider(), ended = false)
         activeId = clean
+        activeIsMusic = isMusic
         generation++
         if (clean == null) return
 
@@ -67,9 +83,9 @@ class HistorySyncReporter {
         startedElapsedMs = SystemClock.elapsedRealtime()
         playAccumulatedMs = 0L
         isCurrentlyPlaying = isPlaying
+        segmentStartSec = max(0.0, positionMs / 1000.0)
         if (isPlaying) {
             lastPlayResumeMs = SystemClock.elapsedRealtime()
-            stretchFromMs = positionMs.coerceAtLeast(0L)
             scheduleStartThreshold()
             schedulePeriodicTick()
         }
@@ -83,7 +99,7 @@ class HistorySyncReporter {
         if (isPlaying) {
             isCurrentlyPlaying = true
             lastPlayResumeMs = now
-            stretchFromMs = positionMs.coerceAtLeast(0L)
+            segmentStartSec = max(0.0, positionMs / 1000.0)
             if (!playbackPingSent) scheduleStartThreshold()
             schedulePeriodicTick()
         } else {
@@ -94,27 +110,39 @@ class HistorySyncReporter {
             isCurrentlyPlaying = false
             main.removeCallbacks(playbackThresholdRunnable)
             main.removeCallbacks(periodicTickRunnable)
-            endStretch(positionMs)
-            // If >2s had already accumulated before pausing, flush playback + watchtime immediately.
+
+            val posSec = max(0.0, positionMs / 1000.0)
             if (!startRequested && playAccumulatedMs >= START_PLAY_THRESHOLD_MS) {
-                resolveAndStart(id, generation, positionMs, final = false, flushPaused = true)
+                resolveAndStart(id, generation, posSec, flushFinal = true, ended = false)
             } else if (playbackPingSent) {
-                flushWatchtime(positionMs, playing = false, final = false)
+                flushSegment(posSec, playing = false, final = true, ended = false, forceFlushEvenIfShort = true)
+            } else if (resolving && playAccumulatedMs >= START_PLAY_THRESHOLD_MS) {
+                pendingEndReport = PendingFinalReport(
+                    positionSec = posSec,
+                    startSec = segmentStartSec,
+                    elapsedSec = elapsedRealSec(),
+                    durationSec = effectiveDurationSec(),
+                    playing = false,
+                    ended = false,
+                )
             }
+            segmentStartSec = posSec
         }
     }
 
     fun onPositionDiscontinuity(oldPositionMs: Long, newPositionMs: Long, sameItem: Boolean) {
         if (activeId == null) return
-        if (stretchFromMs != null) {
-            endStretch(oldPositionMs)
-        }
-        if (sameItem && isCurrentlyPlaying) {
-            stretchFromMs = newPositionMs.coerceAtLeast(0L)
+        val oldSec = max(0.0, oldPositionMs / 1000.0)
+        val newSec = max(0.0, newPositionMs / 1000.0)
+        if (sameItem) {
+            if (playbackPingSent && oldSec > segmentStartSec + MIN_SEGMENT_SEC) {
+                flushSegment(oldSec, playing = isCurrentlyPlaying, final = false, ended = false, forceFlushEvenIfShort = false)
+            }
+            segmentStartSec = newSec
         }
     }
 
-    fun finishCurrent(positionMs: Long, durationMs: Long) {
+    fun finishCurrent(positionMs: Long, durationMs: Long, ended: Boolean = false) {
         if (durationMs > 0) durationSec = durationMs / 1000.0
         main.removeCallbacks(playbackThresholdRunnable)
         main.removeCallbacks(periodicTickRunnable)
@@ -124,20 +152,29 @@ class HistorySyncReporter {
         }
         if (isCurrentlyPlaying && lastPlayResumeMs > 0L) {
             playAccumulatedMs += max(0L, SystemClock.elapsedRealtime() - lastPlayResumeMs)
+            lastPlayResumeMs = 0L
         }
-        if (stretchFromMs != null) {
-            endStretch(positionMs)
-        }
+        val rawEndSec = max(0.0, positionMs / 1000.0)
+        val endSec = if (ended && durationSec > 0.0) max(rawEndSec, durationSec) else rawEndSec
+
         if (playbackPingSent) {
-            flushWatchtime(positionMs, playing = false, final = true)
-        } else if (startRequested && session != null && playAccumulatedMs >= START_PLAY_THRESHOLD_MS) {
-            flushWatchtime(positionMs, playing = false, final = true)
-        } else if (resolving && playAccumulatedMs >= START_PLAY_THRESHOLD_MS) {
-            // Session request still in flight while user played >= 2s: allow completion ping if ready,
-            // otherwise cancel silently on rapid skips (< 2s).
+            flushSegment(endSec, playing = false, final = true, ended = ended, forceFlushEvenIfShort = true)
+        } else if (playAccumulatedMs >= START_PLAY_THRESHOLD_MS) {
+            if (resolving) {
+                pendingEndReport = PendingFinalReport(
+                    positionSec = endSec,
+                    startSec = segmentStartSec,
+                    elapsedSec = elapsedRealSec(),
+                    durationSec = effectiveDurationSec(),
+                    playing = false,
+                    ended = ended,
+                )
+            } else if (!startRequested) {
+                resolveAndStart(id, generation, endSec, flushFinal = true, ended = ended)
+            }
         }
         resetInternal()
-        Log.d(TAG, "Finished history reporter session for $id")
+        Log.d(TAG, "Finished history reporter session for $id (ended=$ended)")
     }
 
     private fun checkStartSync() {
@@ -153,38 +190,78 @@ class HistorySyncReporter {
             return
         }
         if (!startRequested) {
-            resolveAndStart(id, generation, currentPosProvider(), final = false, flushPaused = !isCurrentlyPlaying)
+            val posSec = max(0.0, currentPosProvider() / 1000.0)
+            resolveAndStart(id, generation, posSec, flushFinal = !isCurrentlyPlaying, ended = false)
         }
     }
 
     private fun resolveAndStart(
         id: String,
         ticket: Long,
-        posMs: Long,
-        final: Boolean,
-        flushPaused: Boolean,
+        posSec: Double,
+        flushFinal: Boolean,
+        ended: Boolean,
     ) {
         if (!Account.signedIn || WatchHistorySettings.paused) return
         startRequested = true
         resolving = true
-        val dur = max(durationSec, (currentDurProvider().takeIf { it > 0 } ?: 0L) / 1000.0)
-        io.execute {
-            val resolved = runCatching { InnerTube.resolveWatchSession(id) }
+        val capturedStartSec = segmentStartSec
+        val capturedMusic = activeIsMusic
+        val dur = effectiveDurationSec()
+        val elapsed = elapsedRealSec()
+        scope.launch {
+            val resolved = runCatching {
+                if (capturedMusic) {
+                    com.yuno.music.YouTubeMusicApi.resolveMusicWatchSession(id)
+                        ?: InnerTube.resolveWatchSession(id)
+                } else {
+                    InnerTube.resolveWatchSession(id)
+                }
+            }
                 .onFailure { Log.w(TAG, "watch tracking resolve failed for $id", it) }
                 .getOrNull()
             if (resolved != null) {
-                runCatching { InnerTube.pingPlaybackStart(resolved) }
+                runCatching { InnerTube.pingPlaybackStart(resolved, elapsedSec = elapsed, durationSec = dur) }
                     .onFailure { Log.w(TAG, "stats/playback failed for $id", it) }
             }
             main.post {
-                if (ticket != generation || activeId != id) return@post
+                if (ticket != generation || activeId != id) {
+                    // User already moved on while resolving: flush final watchtime for old track if valid!
+                    val deferred = pendingEndReport
+                    if (resolved != null && deferred != null && deferred.positionSec >= deferred.startSec) {
+                        sendWatchtimeAsync(
+                            s = resolved,
+                            posSec = deferred.positionSec,
+                            st = deferred.startSec,
+                            et = max(deferred.startSec, deferred.positionSec),
+                            playing = deferred.playing,
+                            elapsedSec = deferred.elapsedSec,
+                            final = true,
+                            dur = deferred.durationSec,
+                            ended = deferred.ended,
+                        )
+                    }
+                    return@post
+                }
                 resolving = false
                 session = resolved
                 if (resolved != null) {
                     playbackPingSent = true
                     if (dur > 0.0 && durationSec <= 0.0) durationSec = dur
-                    if (flushPaused || starts.isNotEmpty() || final) {
-                        flushWatchtime(posMs, playing = isCurrentlyPlaying, final = final)
+                    val curPosSec = max(posSec, currentPosProvider() / 1000.0)
+                    if (flushFinal && curPosSec > capturedStartSec + MIN_SEGMENT_SEC) {
+                        sendWatchtimeAsync(
+                            s = resolved,
+                            posSec = curPosSec,
+                            st = capturedStartSec,
+                            et = curPosSec,
+                            playing = isCurrentlyPlaying,
+                            elapsedSec = elapsedRealSec(),
+                            final = true,
+                            dur = effectiveDurationSec(),
+                            ended = ended,
+                        )
+                        segmentStartSec = curPosSec
                     }
                 }
             }
@@ -195,57 +272,81 @@ class HistorySyncReporter {
         val id = activeId ?: return
         val durMs = currentDurProvider()
         if (durMs > 0) durationSec = durMs / 1000.0
-        val nowMs = currentPosProvider()
+        val nowSec = max(0.0, currentPosProvider() / 1000.0)
         if (isCurrentlyPlaying) {
-            endStretch(nowMs)
-            stretchFromMs = nowMs.coerceAtLeast(0L)
             if (!playbackPingSent && !startRequested) {
                 checkStartSync()
-            } else if (playbackPingSent) {
-                flushWatchtime(nowMs, playing = true, final = false)
+            } else if (playbackPingSent && nowSec > segmentStartSec + MIN_SEGMENT_SEC) {
+                flushSegment(nowSec, playing = true, final = false, ended = false, forceFlushEvenIfShort = false)
+                segmentStartSec = nowSec
             }
             schedulePeriodicTick()
         }
     }
 
-    private fun flushWatchtime(positionMs: Long, playing: Boolean, final: Boolean) {
-        if (!Account.signedIn || WatchHistorySettings.paused) {
-            starts.clear(); ends.clear()
-            return
-        }
+    private fun flushSegment(
+        endSec: Double,
+        playing: Boolean,
+        final: Boolean,
+        ended: Boolean,
+        forceFlushEvenIfShort: Boolean,
+    ) {
+        if (!Account.signedIn || WatchHistorySettings.paused) return
         val s = session ?: return
-        if (starts.isEmpty() && !final) return
-        val posSec = max(0.0, positionMs / 1000.0)
-        val elapsedSec = max(0.1, (SystemClock.elapsedRealtime() - startedElapsedMs) / 1000.0)
-        val st = starts.toList()
-        val et = ends.toList()
-        starts.clear()
-        ends.clear()
-        val dur = max(durationSec, (currentDurProvider().takeIf { it > 0 } ?: 0L) / 1000.0)
-        io.execute {
+        val safeEnd = max(segmentStartSec, endSec)
+        if (!forceFlushEvenIfShort && safeEnd <= segmentStartSec + MIN_SEGMENT_SEC) return
+        if (!final && safeEnd <= segmentStartSec + MIN_SEGMENT_SEC) return
+        val st = segmentStartSec
+        val dur = effectiveDurationSec()
+        val elapsed = elapsedRealSec()
+        segmentStartSec = safeEnd
+        sendWatchtimeAsync(
+            s = s,
+            posSec = safeEnd,
+            st = st,
+            et = safeEnd,
+            playing = playing,
+            elapsedSec = elapsed,
+            final = final,
+            dur = dur,
+            ended = ended,
+        )
+    }
+
+    private fun sendWatchtimeAsync(
+        s: InnerTube.WatchSession,
+        posSec: Double,
+        st: Double,
+        et: Double,
+        playing: Boolean,
+        elapsedSec: Double,
+        final: Boolean,
+        dur: Double,
+        ended: Boolean,
+    ) {
+        scope.launch {
             runCatching {
                 InnerTube.pingWatchtime(
                     session = s,
                     positionSec = posSec,
-                    starts = st,
-                    ends = et,
+                    starts = listOf(st),
+                    ends = listOf(max(st, et)),
                     playing = playing,
                     elapsedSec = elapsedSec,
                     final = final,
                     durationSec = dur,
+                    ended = ended,
                 )
             }.onFailure { Log.w(TAG, "stats/watchtime failed for ${s.videoId}", it) }
         }
     }
 
-    private fun endStretch(atMs: Long) {
-        val from = stretchFromMs ?: return
-        stretchFromMs = null
-        val safeAt = atMs.coerceAtLeast(0L)
-        if (safeAt > from + 250L) {
-            starts += from / 1000.0
-            ends += safeAt / 1000.0
-        }
+    private fun elapsedRealSec(): Double =
+        if (startedElapsedMs > 0L) max(0.1, (SystemClock.elapsedRealtime() - startedElapsedMs) / 1000.0) else 0.1
+
+    private fun effectiveDurationSec(): Double {
+        val provDur = (currentDurProvider().takeIf { it > 0 } ?: 0L) / 1000.0
+        return max(durationSec, provDur)
     }
 
     private fun scheduleStartThreshold() {
@@ -260,6 +361,7 @@ class HistorySyncReporter {
 
     private fun resetInternal() {
         activeId = null
+        activeIsMusic = false
         durationSec = 0.0
         session = null
         resolving = false
@@ -269,27 +371,27 @@ class HistorySyncReporter {
         playAccumulatedMs = 0L
         lastPlayResumeMs = 0L
         isCurrentlyPlaying = false
-        starts.clear()
-        ends.clear()
-        stretchFromMs = null
+        segmentStartSec = 0.0
+        pendingEndReport = null
     }
 
     companion object {
         private const val TAG = "HistorySyncReporter"
         private const val START_PLAY_THRESHOLD_MS = 2_000L
-        private const val PERIODIC_WATCHTIME_MS = 30_000L
+        private const val PERIODIC_WATCHTIME_MS = 15_000L
+        private const val MIN_SEGMENT_SEC = 0.5
 
         private val shortScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-        /** Reports a Short playback cleanly on [Dispatchers.IO] without touching [Net]. */
+        /** Reports a Short playback cleanly inside [shortScope] without touching [Net]. */
         fun reportShortPlay(videoId: String, playedMs: Long, durationMs: Long) {
             if (!Account.signedIn || WatchHistorySettings.paused || videoId.isBlank()) return
             shortScope.launch {
                 runCatching {
                     val s = InnerTube.resolveWatchSession(videoId) ?: return@runCatching
-                    InnerTube.pingPlaybackStart(s)
                     val endSec = (playedMs.coerceAtLeast(2_000L) / 1000.0)
                     val durSec = (durationMs.takeIf { it > 0L } ?: playedMs) / 1000.0
+                    InnerTube.pingPlaybackStart(s, elapsedSec = endSec, durationSec = durSec)
                     InnerTube.pingWatchtime(
                         session = s,
                         positionSec = endSec,
@@ -299,6 +401,7 @@ class HistorySyncReporter {
                         elapsedSec = endSec,
                         final = true,
                         durationSec = durSec,
+                        ended = durationMs > 0L && playedMs >= (durationMs * 0.92f).toLong(),
                     )
                 }.onFailure { Log.w(TAG, "short history sync failed for $videoId", it) }
             }

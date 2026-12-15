@@ -297,6 +297,8 @@ class PlayerState(
     private var pendingStart: VideoItem? = null
     /** Optional explicit start offset (e.g. from a YouTube `?t=` deep link). */
     private var pendingStartMs: Pair<String, Long>? = null
+    private var explicitTimestampRequestedForId: String? = null
+    private var cloudResumeAppliedForId: String? = null
     /** A playlist picked before the connection finished, with the row it should start on. */
     private var pendingList: List<VideoItem>? = null
     private var pendingIndex = 0
@@ -330,10 +332,14 @@ class PlayerState(
         watchedPercent: Float?,
         isMusic: Boolean = false,
     ) {
-        val localPos = ResumeStore.startPosition(item.id)
-        val cloudPos = if (localPos == 0L && watchedPercent != null && watchedPercent in 0.02f..0.95f && item.durationSec > 10L) {
-            (watchedPercent * item.durationSec * 1000L).toLong()
-        } else null
+        if (watchedPercent != null) {
+            CloudResumeStore.put(item.id, startTimeSec = null, percentWatched = watchedPercent, durationSec = item.durationSec)
+        }
+        val reconciled = CloudResumeStore.resolveAuthoritativeStartMs(
+            videoId = item.id,
+            durationMs = if (item.durationSec > 0L) item.durationSec * 1000L else 0L,
+        )
+        val cloudPos = reconciled.takeIf { it >= 5_000L }
         if (isMusic) {
             playMusicTrack(
                 com.yuno.music.MusicTrack(
@@ -480,6 +486,8 @@ class PlayerState(
         if (!preserveQueue) QueueManager.clearQueue()
         known[item.id] = item
         pendingStartMs = startMs?.let { item.id to it }
+        explicitTimestampRequestedForId = if (startMs != null) item.id else null
+        cloudResumeAppliedForId = null
         show(item, startPlayback = true)
     }
 
@@ -824,11 +832,28 @@ class PlayerState(
         // A Recents swipe discards the saved playlist. Opening a video starts keeping it again.
         SavedSession.resumeSaving()
         val player = controller ?: run { pendingStart = item; return }
-        // Pick up where this video was left off (ResumeStore; written by the service),
-        // unless an explicit `?t=` timestamp came from a deep link.
+        // Pick up where this video was left off (reconciling fresher Cloud vs Local progress),
+        // unless an explicit `?t=` timestamp came from a deep link or chapter tap.
         val explicit = pendingStartMs?.takeIf { it.first == item.id }?.second
         if (explicit != null) pendingStartMs = null
-        val start = explicit ?: if (details?.live == true) C.TIME_UNSET else ResumeStore.startPosition(item.id)
+        val durMs = details?.item?.durationSec?.takeIf { it > 0L }?.times(1000L)
+            ?: item.durationSec.takeIf { it > 0L }?.times(1000L)
+            ?: 0L
+        val start = when {
+            explicit != null -> {
+                cloudResumeAppliedForId = item.id
+                explicit
+            }
+            details?.live == true -> {
+                cloudResumeAppliedForId = item.id
+                C.TIME_UNSET
+            }
+            else -> {
+                val resolved = CloudResumeStore.resolveAuthoritativeStartMs(item.id, durMs)
+                if (resolved >= 5_000L) cloudResumeAppliedForId = item.id
+                resolved
+            }
+        }
         replaceCurrent(player, item, positionMs = start)
         player.play()
     }
@@ -1299,7 +1324,8 @@ class PlayerState(
 
     fun setLike(target: LikeStatus) {
         val cur = current ?: return
-        if (playbackMode == PlaybackMode.MUSIC_AUDIO_ONLY && target == LikeStatus.Like) {
+        val isMusic = playbackMode == PlaybackMode.MUSIC_AUDIO_ONLY
+        if (isMusic && target == LikeStatus.Like) {
             val musicTrack = com.yuno.music.MusicTrack(
                 videoId = cur.id,
                 title = cur.title,
@@ -1319,12 +1345,21 @@ class PlayerState(
         }
         if (!Account.signedIn) { actionMessage = "Sign in to like videos."; return }
         val id = cur.id
-        val before = accountState ?: return
+        val before = accountState ?: VideoAccountState(LikeStatus.None, null, null)
         val next = if (before.like == target) LikeStatus.None else target
         accountState = before.copy(like = next)
         scope.launch {
-            runCatching { InnerTube.setLike(id, next) }
-                .onFailure { accountState = before; actionMessage = "Couldn't update your like." }
+            runCatching {
+                if (isMusic) {
+                    com.yuno.music.YouTubeMusicApi.setSongLike(id, next)
+                    com.yuno.music.MusicLibrarySync.bump()
+                } else {
+                    InnerTube.setLike(id, next)
+                }
+            }.onFailure {
+                accountState = before
+                actionMessage = "Couldn't update your like."
+            }
         }
     }
 
@@ -1367,22 +1402,57 @@ class PlayerState(
         }
     }
 
+    data class PendingFeedbackUndo(
+        val video: VideoItem,
+        val token: String,
+        val channel: Boolean,
+        val label: String,
+        val commitJob: Job,
+    )
+
+    var pendingFeedbackUndo by mutableStateOf<PendingFeedbackUndo?>(null)
+
     fun notInterested(video: VideoItem) = sendFeedback(video, video.feedback?.notInterested, channel = false)
 
     fun dontRecommendChannel(video: VideoItem) = sendFeedback(video, video.feedback?.dontRecommend, channel = true)
 
+    fun undoPendingFeedback() {
+        val pending = pendingFeedbackUndo ?: return
+        pendingFeedbackUndo = null
+        val wasPending = pending.commitJob.isActive
+        pending.commitJob.cancel()
+        Dismissed.restore(pending.video, pending.channel)
+        if (!wasPending) {
+            InnerTube.undoTokenFor(pending.token)?.let { undoTok ->
+                scope.launch { runCatching { InnerTube.sendFeedback(undoTok) } }
+            }
+        }
+        actionMessage = "Restored"
+    }
+
     private fun sendFeedback(video: VideoItem, token: String?, channel: Boolean) {
         token ?: return
+        pendingFeedbackUndo?.let { prev ->
+            if (prev.commitJob.isActive) {
+                prev.commitJob.cancel()
+                scope.launch { runCatching { InnerTube.sendFeedback(prev.token) } }
+            }
+        }
         Dismissed.hide(video, channel)
-        scope.launch {
+        val label = if (channel) "Channel hidden from recommendations" else "Not interested — we'll show fewer like this"
+        val job = scope.launch {
+            delay(3_500L)
             runCatching { InnerTube.sendFeedback(token) }
-                .onSuccess { actionMessage = if (channel) "Channel hidden from recommendations" else "Got it — we'll show fewer like this" }
                 .onFailure {
                     Dismissed.restore(video, channel)
                     actionMessage = "Couldn't send feedback."
                     Log.w(TAG, "feedback for ${video.id} (channel: $channel)", it)
                 }
+            if (pendingFeedbackUndo?.token == token) {
+                pendingFeedbackUndo = null
+            }
         }
+        pendingFeedbackUndo = PendingFeedbackUndo(video, token, channel, label, job)
     }
 
     /** The setting changed: stored in [FullscreenZoom]; active fullscreen sessions react via [FullscreenZoom.fill]. */
@@ -1776,6 +1846,8 @@ class PlayerState(
         upNextVideo = null
         ended = false
         pendingStartMs = null
+        explicitTimestampRequestedForId = null
+        cloudResumeAppliedForId = null
         previousItems.clear()
         QueueManager.clearQueue()
         hasPrevious = false
@@ -2019,6 +2091,29 @@ class PlayerState(
                 suppressBufferingForVideoResume = false
                 if (error != null) { error = null; errorDetail = null }
                 cancelAutoplayCountdown(rememberDismissal = false)
+                val readyId = current?.id
+                val player = controller
+                if (readyId != null &&
+                    player != null &&
+                    !live &&
+                    details?.live != true &&
+                    explicitTimestampRequestedForId != readyId &&
+                    cloudResumeAppliedForId != readyId
+                ) {
+                    val realDurMs = player.duration.takeIf { it > 0L && it != C.TIME_UNSET }
+                        ?: details?.item?.durationSec?.takeIf { it > 0L }?.times(1000L)
+                        ?: 0L
+                    if (realDurMs > 10_000L) {
+                        cloudResumeAppliedForId = readyId
+                        val resolvedMs = CloudResumeStore.resolveAuthoritativeStartMs(readyId, realDurMs)
+                        if (resolvedMs >= 5_000L &&
+                            resolvedMs < (realDurMs * 0.95f).toLong() &&
+                            player.currentPosition < 3_500L
+                        ) {
+                            player.seekTo(resolvedMs)
+                        }
+                    }
+                }
             } else if (playbackState == Player.STATE_ENDED) {
                 if (abLoopActive) {
                     val start = abLoopStartMs ?: 0L
