@@ -1322,27 +1322,17 @@ object YouTubeMusicApi {
         true
     }
 
-    /**
-     * Resolves signed-in YouTube Music (`WEB_REMIX`) playback tracking URLs so Music Mode
-     * listens & skips report `stats/playback` and `stats/watchtime` (`c=WEB_REMIX`).
-     */
-    fun resolveMusicWatchSession(videoId: String): com.yuno.InnerTube.WatchSession? {
-        if (!Account.signedIn || videoId.isBlank()) return null
-        val tracking = runCatching {
-            postMusic("player", JSONObject().put("videoId", videoId), anonymous = false)
-                .optJSONObject("playbackTracking")
-        }.getOrNull() ?: return null
-        val playbackUrl = tracking.optJSONObject("videostatsPlaybackUrl")?.optString("baseUrl")?.ifBlank { null }
-        val watchtime = tracking.optJSONObject("videostatsWatchtimeUrl")?.optString("baseUrl")?.ifBlank { null } ?: return null
-        return com.yuno.InnerTube.WatchSession(
-            videoId = videoId,
-            watchtimeUrl = watchtime,
-            cpn = com.yuno.InnerTube.newCpn(),
-            playbackUrl = playbackUrl,
-            isMusic = true,
-            clientVersion = cachedWebRemixVersion,
-        )
+    internal fun currentWebRemixVersion(): String {
+        refreshShellConfigIfNeeded()
+        return cachedWebRemixVersion
     }
+
+    /**
+     * Resolves signed-in YouTube Music (`WEB_REMIX` -> `TVHTML5` -> `WatchPage`) playback tracking URLs
+     * so Music Mode listens & skips report `stats/playback` and `stats/watchtime`.
+     */
+    fun resolveMusicWatchSession(videoId: String): com.yuno.InnerTube.WatchSession? =
+        com.yuno.InnerTube.resolveWatchSession(videoId, isMusic = true)
 
     /**
      * Lazily fetches `playerConfig.audioConfig.loudnessDb` from `WEB_REMIX /player` for Music Mode

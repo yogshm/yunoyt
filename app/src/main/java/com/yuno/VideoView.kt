@@ -323,7 +323,7 @@ fun VideoContent(
                 stage = it
                 activeZoom?.syncDimensions(it, state.videoAspect)
             }
-            .onGloballyPositioned { pip?.videoBounds = it.boundsInWindow() }
+            .onGloballyPositioned { if (pip?.active != true) pip?.videoBounds = it.boundsInWindow() }
             .then(if (!fullscreen || activeZoom == null) Modifier else Modifier.pointerInput(state, activeZoom) {
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
@@ -772,10 +772,12 @@ fun VideoContent(
                             if (!toggleDrop(DropKind.Quality, 1)) state.sheet = PlayerSheet.Quality
                         }
                     }
-                    if (pip?.supported == true) {
+                    if (pip?.supported == true && state.playbackMode == PlaybackMode.VIDEO) {
                         OverlayTile(stringResource(R.string.video_pip), enabled, tool, onClick = {
                             controlsVisible = false
-                            if (!pip.enter(state.videoAspect)) state.actionMessage = str(R.string.video_pip_off)
+                            if (!pip.enter(state.videoWidth, state.videoHeight, state.videoAspect)) {
+                                state.actionMessage = str(R.string.video_pip_off)
+                            }
                         }) { ink -> Icon(Icons.Rounded.PictureInPictureAlt, null, tint = ink, modifier = Modifier.size(tool * 0.5f)) }
                     }
                     OverlayTile(

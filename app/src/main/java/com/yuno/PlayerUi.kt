@@ -98,6 +98,7 @@ import kotlin.math.exp
 import androidx.compose.ui.graphics.lerp as lerpColor
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
@@ -1127,7 +1128,13 @@ fun FloatingMiniPlayer(
                         }
                     },
             ) {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                val pip = LocalPictureInPicture.current
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .onGloballyPositioned { if (pip?.active != true && showVideo) pip?.videoBounds = it.boundsInWindow() },
+                    contentAlignment = Alignment.Center,
+                ) {
                     if (state.blankUntilFrame) {
                         Box(Modifier.fillMaxSize().background(Color.Black))
                     } else if (HeldFrame.image != null && !state.hidesStaleVideo) {

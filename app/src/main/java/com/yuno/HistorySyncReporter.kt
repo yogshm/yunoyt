@@ -211,12 +211,7 @@ class HistorySyncReporter {
         val elapsed = elapsedRealSec()
         scope.launch {
             val resolved = runCatching {
-                if (capturedMusic) {
-                    com.yuno.music.YouTubeMusicApi.resolveMusicWatchSession(id)
-                        ?: InnerTube.resolveWatchSession(id)
-                } else {
-                    InnerTube.resolveWatchSession(id)
-                }
+                InnerTube.resolveWatchSession(id, isMusic = capturedMusic)
             }
                 .onFailure { Log.w(TAG, "watch tracking resolve failed for $id", it) }
                 .getOrNull()

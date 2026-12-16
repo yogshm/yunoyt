@@ -1,15 +1,22 @@
 package com.yuno
 
 import android.app.Activity
+import android.app.PendingIntent
 import android.app.PictureInPictureParams
+import android.app.RemoteAction
+import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.graphics.drawable.Icon
 import android.util.Rational
 import androidx.activity.ComponentActivity
 import androidx.core.app.MultiWindowModeChangedInfo
 import androidx.core.app.PictureInPictureModeChangedInfo
 import androidx.core.util.Consumer
 import androidx.lifecycle.Lifecycle
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import android.provider.Settings
 import android.view.OrientationEventListener
 import androidx.compose.runtime.Composable
@@ -204,47 +211,164 @@ fun SystemBarsHidden(hidden: Boolean) {
  */
 @Stable
 class PipController(private val activity: ComponentActivity) {
+    companion object {
+        const val ACTION_PIP_PREV = "com.yuno.pip.PREV"
+        const val ACTION_PIP_TOGGLE = "com.yuno.pip.TOGGLE"
+        const val ACTION_PIP_NEXT = "com.yuno.pip.NEXT"
+        private const val REQ_PREV = 701
+        private const val REQ_TOGGLE = 702
+        private const val REQ_NEXT = 703
+    }
+
+    private val _isInPipMode = MutableStateFlow(activity.isInPictureInPictureMode)
+    val isInPipMode: StateFlow<Boolean> = _isInPipMode.asStateFlow()
+
     var active by mutableStateOf(activity.isInPictureInPictureMode)
         private set
     val supported = activity.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
-    /** The video's bounds in the window, so the floating window grows out of it. */
-    var videoBounds: Rect? = null
+    /** The video's bounds in the window, so the floating window grows smoothly out of it. */
+    var videoBounds: Rect? by mutableStateOf(null)
 
-    /** False when the system refused (PiP switched off for the app in Settings). */
-    fun enter(videoAspect: Float): Boolean {
-        if (!supported) return false
-        return activity.enterPictureInPictureMode(params(videoAspect).build())
+    private var latestAutoEnter = false
+    private var latestPlaying = false
+    private var latestWidth = 0
+    private var latestHeight = 0
+    private var latestFallbackAspect = 16f / 9f
+
+    fun handleModeChanged(isInPip: Boolean, onClosed: () -> Unit) {
+        active = isInPip
+        _isInPipMode.value = isInPip
+        if (!isInPip && !activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            onClosed()
+        }
     }
 
-    private fun params(videoAspect: Float): PictureInPictureParams.Builder {
-        // Android accepts 1:2.39 to 2.39:1; anything outside it would throw.
-        val ratio = videoAspect.coerceIn(0.42f, 2.38f)
-        return PictureInPictureParams.Builder()
-            .setAspectRatio(Rational((ratio * 1000).toInt(), 1000))
-            .apply {
-                videoBounds?.let { b -> setSourceRectHint(android.graphics.Rect(b.left.toInt(), b.top.toInt(), b.right.toInt(), b.bottom.toInt())) }
-            }
+    fun handleUserLeaveHint() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S && latestAutoEnter && !active && supported) {
+            enter(latestWidth, latestHeight, latestFallbackAspect, latestPlaying)
+        }
+    }
+
+    /** False when the system refused (PiP switched off for the app in System Settings). */
+    fun enter(
+        aspectWidth: Int,
+        aspectHeight: Int,
+        fallbackAspect: Float = 16f / 9f,
+        isPlaying: Boolean = true,
+    ): Boolean {
+        if (!supported) return false
+        latestWidth = aspectWidth
+        latestHeight = aspectHeight
+        latestFallbackAspect = fallbackAspect
+        latestPlaying = isPlaying
+        return runCatching {
+            activity.enterPictureInPictureMode(
+                buildPipParams(
+                    isPlaying = isPlaying,
+                    aspectWidth = aspectWidth,
+                    aspectHeight = aspectHeight,
+                    fallbackAspect = fallbackAspect,
+                    sourceRect = videoBounds,
+                    autoEnter = latestAutoEnter,
+                ),
+            )
+        }.getOrDefault(false)
+    }
+
+    fun buildPipParams(
+        isPlaying: Boolean,
+        aspectWidth: Int,
+        aspectHeight: Int,
+        fallbackAspect: Float = 16f / 9f,
+        sourceRect: Rect? = videoBounds,
+        autoEnter: Boolean = latestAutoEnter,
+    ): PictureInPictureParams {
+        val rawRatio = when {
+            aspectWidth > 0 && aspectHeight > 0 -> aspectWidth.toFloat() / aspectHeight.toFloat()
+            fallbackAspect > 0f && fallbackAspect.isFinite() -> fallbackAspect
+            else -> 16f / 9f
+        }
+        // Clamp strictly within Android's hard 1:2.39 .. 2.39:1 bounds (vertical Shorts & ultrawide safe).
+        val ratio = rawRatio.coerceIn(0.42f, 2.38f)
+        val builder = PictureInPictureParams.Builder()
+            .setAspectRatio(Rational((ratio * 1000).toInt().coerceAtLeast(420), 1000))
+            .setActions(remoteActions(isPlaying))
+        if (sourceRect != null && !sourceRect.isEmpty) {
+            builder.setSourceRectHint(
+                android.graphics.Rect(
+                    sourceRect.left.toInt(),
+                    sourceRect.top.toInt(),
+                    sourceRect.right.toInt(),
+                    sourceRect.bottom.toInt(),
+                ),
+            )
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setAutoEnterEnabled(autoEnter)
+            builder.setSeamlessResizeEnabled(true)
+        }
+        return builder.build()
+    }
+
+    private fun remoteActions(isPlaying: Boolean): List<RemoteAction> {
+        fun pending(action: String, code: Int): PendingIntent = PendingIntent.getBroadcast(
+            activity,
+            code,
+            Intent(action).setPackage(activity.packageName),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val prev = RemoteAction(
+            Icon.createWithResource(activity, R.drawable.ic_pip_prev),
+            "Previous",
+            "Previous or rewind 10 seconds",
+            pending(ACTION_PIP_PREV, REQ_PREV),
+        )
+        val toggle = RemoteAction(
+            Icon.createWithResource(activity, if (isPlaying) R.drawable.ic_pip_pause else R.drawable.ic_pip_play),
+            if (isPlaying) "Pause" else "Play",
+            if (isPlaying) "Pause playback" else "Resume playback",
+            pending(ACTION_PIP_TOGGLE, REQ_TOGGLE),
+        )
+        val next = RemoteAction(
+            Icon.createWithResource(activity, R.drawable.ic_pip_next),
+            "Next",
+            "Next video",
+            pending(ACTION_PIP_NEXT, REQ_NEXT),
+        )
+        return listOf(prev, toggle, next)
     }
 
     /**
-     * Picture-in-picture by itself (#42, [AutoPip]): while [wanted] (a video playing with its picture),
-     * leaving the app turns it into the floating window. Android 12+ does it as part of the swipe home
-     * (auto-enter); older versions on the user-leave hint (Home / Recents pressed).
+     * Reactively keeps `setPictureInPictureParams` synced with `isPlaying`, `playbackMode == VIDEO`,
+     * video dimensions, `AutoPip.on`, and `videoBounds`.
      */
     @Composable
-    fun AutoEnter(wanted: Boolean, videoAspect: Float) {
+    fun SyncParams(
+        autoEnter: Boolean,
+        isPlaying: Boolean,
+        width: Int,
+        height: Int,
+        fallbackAspect: Float,
+    ) {
         if (!supported) return
-        val currentWanted by rememberUpdatedState(wanted)
-        val currentAspect by rememberUpdatedState(videoAspect)
-        if (Build.VERSION.SDK_INT >= 31) {
-            LaunchedEffect(wanted, videoAspect) {
-                activity.setPictureInPictureParams(params(videoAspect).setAutoEnterEnabled(wanted).build())
-            }
-        } else {
-            DisposableEffect(activity) {
-                val listener = Runnable { if (currentWanted && !active) enter(currentAspect) }
-                activity.addOnUserLeaveHintListener(listener)
-                onDispose { activity.removeOnUserLeaveHintListener(listener) }
+        latestAutoEnter = autoEnter
+        latestPlaying = isPlaying
+        latestWidth = width
+        latestHeight = height
+        latestFallbackAspect = fallbackAspect
+        val bounds = videoBounds
+        LaunchedEffect(autoEnter, isPlaying, width, height, fallbackAspect, bounds) {
+            runCatching {
+                activity.setPictureInPictureParams(
+                    buildPipParams(
+                        isPlaying = isPlaying,
+                        aspectWidth = width,
+                        aspectHeight = height,
+                        fallbackAspect = fallbackAspect,
+                        sourceRect = bounds,
+                        autoEnter = autoEnter,
+                    ),
+                )
             }
         }
     }
@@ -253,9 +377,7 @@ class PipController(private val activity: ComponentActivity) {
     fun Bind(onClosed: () -> Unit) {
         DisposableEffect(activity) {
             val listener = Consumer<PictureInPictureModeChangedInfo> { info ->
-                active = info.isInPictureInPictureMode
-                // Closing the window stops the activity; expanding it doesn't.
-                if (!info.isInPictureInPictureMode && !activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) onClosed()
+                handleModeChanged(info.isInPictureInPictureMode, onClosed)
             }
             activity.addOnPictureInPictureModeChangedListener(listener)
             onDispose { activity.removeOnPictureInPictureModeChangedListener(listener) }

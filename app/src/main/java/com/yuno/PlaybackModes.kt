@@ -172,12 +172,12 @@ object AutoPip {
     private const val KEY = "auto_pip"
     private var prefs: SharedPreferences? = null
 
-    var on by mutableStateOf(false)
+    var on by mutableStateOf(true)
         private set
 
     fun init(context: Context) {
         prefs = context.getSharedPreferences("playback", Context.MODE_PRIVATE)
-        on = prefs?.getBoolean(KEY, false) == true
+        on = prefs?.getBoolean(KEY, true) != false
     }
 
     fun set(value: Boolean) {

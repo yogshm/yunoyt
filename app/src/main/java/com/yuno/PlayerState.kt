@@ -102,6 +102,10 @@ class PlayerState(
     var liveDvr by mutableStateOf(false)
         private set
     /** The player's playback speed (see [PlaybackSpeed]). */
+    var videoWidth by mutableIntStateOf(0)
+        private set
+    var videoHeight by mutableIntStateOf(0)
+        private set
     var speed by mutableFloatStateOf(1f)
         private set
     var muted by mutableStateOf(false)
@@ -1059,6 +1063,15 @@ class PlayerState(
         controller?.play()
     }
 
+    /** PiP Previous / Rewind-10s action: jumps back if history/queue has a previous item, else rewinds 10s. */
+    fun pipPreviousOrRewind() {
+        if (hasPrevious || QueueManager.hasPrevious()) {
+            playPrevious()
+        } else {
+            seekBy(-10_000L)
+        }
+    }
+
     /** The bar's Next: advances QueueManager first, then falls back to Autoplay recommendation. */
     fun playNextUp() {
         if (playbackMode == PlaybackMode.MUSIC_AUDIO_ONLY) {
@@ -1873,6 +1886,8 @@ class PlayerState(
         sheet = null
         current = null
         details = null
+        videoWidth = 0
+        videoHeight = 0
         heatmapMarkers = emptyList()
         chapterInfos = emptyList()
         baseDislikes = null
@@ -2158,10 +2173,12 @@ class PlayerState(
 
     private fun takeVideoSize(videoSize: VideoSize) {
         if (videoSize.width <= 0 || videoSize.height <= 0) return
-        videoAspect = videoSize.width * videoSize.pixelWidthHeightRatio / videoSize.height
+        val w = (videoSize.width * videoSize.pixelWidthHeightRatio).roundToInt().coerceAtLeast(1)
+        videoWidth = w
+        videoHeight = videoSize.height
+        videoAspect = w.toFloat() / videoSize.height.toFloat()
         aspectFromFrames = true
         // Auto switches resolution mid-play; the label follows the real frames.
-        val w = (videoSize.width * videoSize.pixelWidthHeightRatio).roundToInt()
         describeFormat(w, videoSize.height)
     }
 

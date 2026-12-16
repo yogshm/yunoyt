@@ -267,9 +267,9 @@ private fun PlaybackBody(player: PlayerState, search: SettingsSearch) {
             }
         }
         if (pipSupported) {
-            val pipTitle = stringResource(R.string.settings_auto_pip_title)
-            val pipLine = stringResource(R.string.settings_auto_pip_line)
-            row(pipTitle, pipLine, "picture") {
+            val pipTitle = "Picture-in-Picture"
+            val pipLine = "Continue watching in a floating window when you leave GYTube"
+            row(pipTitle, pipLine, "picture", "pip", "floating") {
                 ToggleRow(Icons.Rounded.PictureInPictureAlt, pipTitle, pipLine, AutoPip.on) { AutoPip.set(it) }
             }
         }
@@ -861,7 +861,7 @@ private fun AccountBody(onSignIn: () -> Unit, onSignedOut: () -> Unit) {
                 ageSec < 3600L -> "${ageSec / 60L}m ago"
                 else -> "${ageSec / 3600L}h ago"
             }
-            "Watch history sync: ${syncStatus.detail} · $ageLabel"
+            "Watch history sync: ${syncStatus.detail} • $ageLabel"
         } else {
             "Watch history sync: ${syncStatus.detail}"
         }

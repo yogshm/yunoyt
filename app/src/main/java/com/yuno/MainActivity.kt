@@ -2,8 +2,10 @@ package com.yuno
 
 import android.Manifest
 import android.app.Activity
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.res.Configuration
 import android.content.pm.PackageManager
 import android.os.Build
@@ -61,6 +63,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -102,6 +105,14 @@ import com.yuno.icons.SfIcons
 
 class MainActivity : ComponentActivity() {
     private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
+    private var pipController: PipController? = null
+    private var pipPlayer: PlayerState? = null
+    private var pipActionReceiver: BroadcastReceiver? = null
+
+    internal fun attachPipSession(controller: PipController, player: PlayerState) {
+        pipController = controller
+        pipPlayer = player
+    }
 
     override fun attachBaseContext(newBase: Context) {
         super.attachBaseContext(AppLanguage.wrap(newBase))
@@ -129,6 +140,24 @@ class MainActivity : ComponentActivity() {
         ) {
             notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                val ps = pipPlayer ?: return
+                when (intent?.action) {
+                    PipController.ACTION_PIP_PREV -> ps.pipPreviousOrRewind()
+                    PipController.ACTION_PIP_TOGGLE -> ps.togglePlay()
+                    PipController.ACTION_PIP_NEXT -> ps.playNextUp()
+                }
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(PipController.ACTION_PIP_PREV)
+            addAction(PipController.ACTION_PIP_TOGGLE)
+            addAction(PipController.ACTION_PIP_NEXT)
+        }
+        ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        pipActionReceiver = receiver
+
         if (!DeepLinks.takeFrom(intent)) {
             NewVideos.takeVideo(intent)?.let { NewVideos.opening = it }
         }
@@ -154,7 +183,28 @@ class MainActivity : ComponentActivity() {
         AppUpdate.onWindowResumed(this)
     }
 
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+            pipController?.handleUserLeaveHint()
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration,
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        pipController?.handleModeChanged(isInPictureInPictureMode) {
+            pipPlayer?.controller?.pause()
+        }
+    }
+
     override fun onDestroy() {
+        pipActionReceiver?.let { runCatching { unregisterReceiver(it) } }
+        pipActionReceiver = null
+        pipController = null
+        pipPlayer = null
         if (current?.get() === this) current = null
         super.onDestroy()
     }
@@ -392,14 +442,27 @@ fun YunoApp() {
     }
     orientation.Bind(playerOpen, landscape)
     val pip = remember(activity) { PipController(activity) }
+    val isInPip by pip.isInPipMode.collectAsState()
+    SideEffect { (activity as? MainActivity)?.attachPipSession(pip, player) }
     // Closing the picture-in-picture window pauses (expanding it just comes back).
     pip.Bind(onClosed = { player.controller?.pause() })
-    pip.AutoEnter(AutoPip.on && player.isPlaying && player.current != null, player.videoAspect)
+    val shouldAutoEnterPip = AutoPip.on &&
+        player.playbackMode == PlaybackMode.VIDEO &&
+        player.current != null &&
+        player.isPlaying &&
+        tab != Tab.Shorts
+    pip.SyncParams(
+        autoEnter = shouldAutoEnterPip,
+        isPlaying = player.isPlaying,
+        width = player.videoWidth,
+        height = player.videoHeight,
+        fallbackAspect = player.videoAspect,
+    )
     // The PiP window can be any shape: hold whatever was showing when it opened.
     val fullscreenBeforePip = remember { mutableStateOf(false) }
-    val tabletop = windowLayout.tabletopY != null && playerOpen && !pip.active
-    val showFullscreen = !tabletop && if (pip.active) fullscreenBeforePip.value else orientation.showsFullscreen(playerOpen, landscape)
-    SideEffect { if (!pip.active) fullscreenBeforePip.value = showFullscreen }
+    val tabletop = windowLayout.tabletopY != null && playerOpen && !isInPip
+    val showFullscreen = !tabletop && if (isInPip) fullscreenBeforePip.value else orientation.showsFullscreen(playerOpen, landscape)
+    SideEffect { if (!isInPip) fullscreenBeforePip.value = showFullscreen }
     LaunchedEffect(showFullscreen, windowLandscape) {
         player.fullscreen = showFullscreen
         player.reassertVideoSurface()
@@ -616,7 +679,7 @@ fun YunoApp() {
             { slot, m -> VideoSurface(player.controller, slot, m) }
         }
         CompositionLocalProvider(
-            LocalVideoSurface provides if (pip.active) NoVideoSurface else slotVideoSurface,
+            LocalVideoSurface provides if (isInPip) NoVideoSurface else slotVideoSurface,
             LocalPictureInPicture provides pip,
             LocalVideoMenu provides { video ->
                 optionsHeld = LongPressOrigin.consume()
@@ -682,7 +745,7 @@ fun YunoApp() {
                             isMusicMiniVisible = player.current != null &&
                                 !showNowPlaying &&
                                 !showFullscreen &&
-                                !pip.active &&
+                                !isInPip &&
                                 (player.playbackMode == PlaybackMode.MUSIC_AUDIO_ONLY || player.openedFromMusicTab),
                             onAccount = openSettingsPage,
                             onOpenAsVideo = { player.open(it) },
@@ -863,7 +926,9 @@ fun YunoApp() {
         // so it covers these the way it covers the tab bar; removing them for
         // showNowPlaying made them vanish at the start of the expand and return
         // only after the collapse.
-        TopChromeLayer(topChrome, Modifier.align(Alignment.TopCenter).fillMaxWidth())
+        if (!isInPip) {
+            TopChromeLayer(topChrome, Modifier.align(Alignment.TopCenter).fillMaxWidth())
+        }
 
         // Ledgii's bottom vignette
         val pageColor = if (shownRoute() is AppRoute.Channel || shownRoute() is AppRoute.Playlist) {
@@ -872,22 +937,24 @@ fun YunoApp() {
             c.background
         }
         val vignette = remember(pageColor) { vignetteBrush(pageColor, opaqueAtTop = false) }
-        Box(
-            Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .height(navBottom + 130.dp)
-                .graphicsLayer { alpha = 1f - shortsMorph.value }
-                .drawBehind { drawRect(vignette) },
-        )
-        BottomGestureGuard(Modifier.align(Alignment.BottomCenter))
+        if (!isInPip) {
+            Box(
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .height(navBottom + 130.dp)
+                    .graphicsLayer { alpha = 1f - shortsMorph.value }
+                    .drawBehind { drawRect(vignette) },
+            )
+            BottomGestureGuard(Modifier.align(Alignment.BottomCenter))
+        }
 
         val playerSheetContext = remember {
             android.view.ContextThemeWrapper(activity, R.style.Theme_Yuno_PlayerSheet)
         }
         CompositionLocalProvider(LocalContext provides playerSheetContext) {
             NowPlayingSheet(
-                visible = showNowPlaying && !pip.active,
+                visible = showNowPlaying && !isInPip,
                 fullscreen = showFullscreen,
                 player = player,
                 motion = playerSheetMotion,
@@ -922,7 +989,7 @@ fun YunoApp() {
                 }
             }
         }
-        if (!wide) {
+        if (!wide && !isInPip) {
             NavPill(
                 selected = tab,
                 onSelect = onSelectTab,
@@ -938,7 +1005,7 @@ fun YunoApp() {
             )
         }
 
-        if (showMini && !pip.active) {
+        if (showMini && !isInPip) {
             val isMusicMini = player.playbackMode == PlaybackMode.MUSIC_AUDIO_ONLY || player.openedFromMusicTab
             val bottomNavClearance = if (wide) stackBottom else navBottom + NavHeight
             if (isMusicMini) {
@@ -1001,11 +1068,16 @@ fun YunoApp() {
             with(density) { TabletopPlayer(player, foldTop = fold.start.toDp(), foldBottom = fold.endInclusive.toDp()) }
         }
         // Confirmations ("Added to queue") when the full player isn't showing its own.
-        if (!showNowPlaying) {
+        if (!showNowPlaying && !isInPip) {
             QueueMessage(player, Modifier.align(Alignment.BottomCenter).padding(bottom = stackBottom + NavHeight + 12.dp))
         }
-        if (pip.active) {
-            Box(Modifier.fillMaxSize().background(Color.Black)) {
+        if (isInPip) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black),
+                contentAlignment = Alignment.Center,
+            ) {
                 Box(Modifier.fillMaxSize().aspectFit(player.videoAspect)) {
                     slotVideoSurface(VideoSurfaceSlot.PIP, Modifier.fillMaxSize())
                     CaptionLayer(player, bottom = 4.dp)

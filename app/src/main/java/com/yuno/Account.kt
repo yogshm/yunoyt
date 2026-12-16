@@ -485,6 +485,15 @@ object Account {
  */
 object InnerTube {
     private const val BASE = "https://www.youtube.com/youtubei/v1/"
+    private const val MUSIC_BASE = "https://music.youtube.com/youtubei/v1/"
+    private const val MUSIC_ORIGIN = "https://music.youtube.com"
+    private const val TV_CLIENT_NAME = "TVHTML5"
+    private const val TV_CLIENT_ID = "7"
+    private const val TV_CLIENT_VERSION = "7.20250901.10.00"
+    private const val CHROME_UA =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    private const val TV_UA =
+        "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"
     private val JSON_TYPE = "application/json".toMediaType()
 
     /** Isolated authenticated OkHttpClient for Watch History (`FEhistory`, `feedback`, `stats/playback`, `stats/watchtime`) — never touches Net.kt. */
@@ -497,7 +506,10 @@ object InnerTube {
             .build()
     }
 
-    private fun buildClientContext(): JSONObject {
+    private fun buildClientContext(
+        clientName: String = "WEB",
+        clientVersion: String = Account.clientVersion(),
+    ): JSONObject {
         val locale = Locale.getDefault()
         val tz = TimeZone.getDefault()
         val hl = locale.language.ifBlank { "en" }
@@ -506,8 +518,8 @@ object InnerTube {
         return JSONObject().put(
             "client",
             JSONObject()
-                .put("clientName", "WEB")
-                .put("clientVersion", Account.clientVersion())
+                .put("clientName", clientName)
+                .put("clientVersion", clientVersion)
                 .put("hl", hl)
                 .put("gl", gl)
                 .put("timeZone", tz.id)
@@ -521,8 +533,9 @@ object InnerTube {
         clientNameId: String = "1",
         clientVer: String = Account.clientVersion(),
         origin: String = Account.ORIGIN,
+        userAgent: String = Net.USER_AGENT,
     ): Request.Builder {
-        header("User-Agent", Net.USER_AGENT)
+        header("User-Agent", userAgent)
         header("Accept-Language", Account.acceptLanguageHeader())
         if (auth != null) {
             header("Cookie", Account.cookieHeader())
@@ -533,8 +546,8 @@ object InnerTube {
         header("Origin", origin)
         header("X-Origin", origin)
         header("Referer", "$origin/")
-        header("X-Youtube-Client-Name", clientNameId)
-        header("X-Youtube-Client-Version", clientVer)
+        header("X-YouTube-Client-Name", clientNameId)
+        header("X-YouTube-Client-Version", clientVer)
         Account.visitorData()?.let { header("X-Goog-Visitor-Id", it) }
         return this
     }
@@ -1718,8 +1731,8 @@ object InnerTube {
         private val _state = MutableStateFlow(Snapshot(null, "Waiting for playback", 0L))
         val state: StateFlow<Snapshot> = _state.asStateFlow()
 
-        fun recordSuccess(httpCode: Int) {
-            _state.value = Snapshot(true, "Active (HTTP $httpCode)", System.currentTimeMillis())
+        fun recordSuccess(httpCode: Int, sourceTag: String) {
+            _state.value = Snapshot(true, "Active (HTTP $httpCode via $sourceTag)", System.currentTimeMillis())
         }
 
         fun recordFailure(reason: String) {
@@ -1731,6 +1744,20 @@ object InnerTube {
         }
     }
 
+    private data class TrackingUrls(
+        val playbackUrl: String?,
+        val watchtimeUrl: String,
+        val clientName: String,
+        val clientNameId: String,
+        val clientVersion: String,
+        val origin: String,
+        val sourceTag: String,
+        val cachedAtMs: Long = System.currentTimeMillis(),
+    )
+
+    private val trackingCache = ConcurrentHashMap<String, TrackingUrls>()
+    private const val TRACKING_CACHE_TTL_MS = 20 * 60_000L
+
     /** One video being watched: the tracking URLs for playback & watch-time pings. */
     class WatchSession(
         val videoId: String,
@@ -1739,50 +1766,248 @@ object InnerTube {
         val playbackUrl: String? = null,
         val isMusic: Boolean = false,
         val clientVersion: String = Account.clientVersion(),
+        val clientName: String = "WEB",
+        val clientNameId: String = "1",
+        val origin: String = Account.ORIGIN,
+        val sourceTag: String = "WEB",
     )
 
     internal fun newCpn(): String =
         (1..16).map { CPN_ALPHABET[Random.nextInt(CPN_ALPHABET.length)] }.joinToString("")
 
-    /**
-     * Resolves signed-in `playbackTracking` (`videostatsPlaybackUrl` + `videostatsWatchtimeUrl`)
-     * over the isolated authenticated client without blocking or altering [Net].
-     */
-    fun resolveWatchSession(videoId: String): WatchSession? {
-        if (!Account.signedIn || videoId.isBlank()) return null
-        val resp = runCatching {
-            postAuthenticatedHistory("player", JSONObject().put("videoId", videoId))
-        }.getOrElse { err ->
-            WatchHistorySyncStatus.recordFailure(err.message ?: "player error")
-            throw err
-        }
-        val startSec = resp.optJSONObject("playerConfig")
+    private fun cleanTrackingUrl(raw: String?): String? =
+        raw?.trim()?.replace("\\u0026", "&")?.replace("\\/", "/")?.ifBlank { null }
+
+    private fun extractTrackingFromJson(
+        root: JSONObject,
+        videoId: String,
+        clientName: String,
+        clientNameId: String,
+        clientVersion: String,
+        origin: String,
+        sourceTag: String,
+    ): TrackingUrls? {
+        val startSec = root.optJSONObject("playerConfig")
             ?.optJSONObject("playbackStartConfig")
             ?.optLong("startSeconds", 0L)
             ?.takeIf { it >= 5L }
-        val durSec = resp.optJSONObject("videoDetails")?.optString("lengthSeconds")?.toLongOrNull() ?: 0L
+        val durSec = root.optJSONObject("videoDetails")?.optString("lengthSeconds")?.toLongOrNull() ?: 0L
         if (startSec != null) {
             CloudResumeStore.put(videoId, startTimeSec = startSec, percentWatched = null, durationSec = durSec)
         }
-        val tracking = resp.optJSONObject("playbackTracking")
-        if (tracking == null) {
-            WatchHistorySyncStatus.recordFailure("missing tracking URL")
-            return null
+        val tracking = root.optJSONObject("playbackTracking") ?: return null
+        val watchtime = cleanTrackingUrl(tracking.optJSONObject("videostatsWatchtimeUrl")?.optString("baseUrl"))
+            ?: return null
+        val playback = cleanTrackingUrl(tracking.optJSONObject("videostatsPlaybackUrl")?.optString("baseUrl"))
+        return TrackingUrls(
+            playbackUrl = playback,
+            watchtimeUrl = watchtime,
+            clientName = clientName,
+            clientNameId = clientNameId,
+            clientVersion = clientVersion,
+            origin = origin,
+            sourceTag = sourceTag,
+        )
+    }
+
+    private fun extractJsonObjectAfterKey(source: String, key: String): JSONObject? {
+        val marker = "\"$key\""
+        var idx = source.indexOf(marker)
+        while (idx >= 0) {
+            var p = idx + marker.length
+            while (p < source.length && source[p].isWhitespace()) p++
+            if (p < source.length && source[p] == ':') {
+                p++
+                while (p < source.length && source[p].isWhitespace()) p++
+                if (p < source.length && source[p] == '{') {
+                    val start = p
+                    var depth = 0
+                    var inStr = false
+                    var esc = false
+                    while (p < source.length) {
+                        val ch = source[p]
+                        when {
+                            esc -> esc = false
+                            inStr && ch == '\\' -> esc = true
+                            ch == '"' -> inStr = !inStr
+                            !inStr && ch == '{' -> depth++
+                            !inStr && ch == '}' -> {
+                                depth--
+                                if (depth == 0) {
+                                    return runCatching { JSONObject(source.substring(start, p + 1)) }.getOrNull()
+                                }
+                            }
+                        }
+                        p++
+                    }
+                }
+            }
+            idx = source.indexOf(marker, idx + marker.length)
         }
-        val cpn = newCpn()
-        val playbackUrl = tracking.optJSONObject("videostatsPlaybackUrl")?.optString("baseUrl")?.ifBlank { null }
-        val watchtime = tracking.optJSONObject("videostatsWatchtimeUrl")?.optString("baseUrl")?.ifBlank { null }
-        if (watchtime == null) {
-            WatchHistorySyncStatus.recordFailure("missing tracking URL")
-            return null
+        return null
+    }
+
+    private fun callPlayerForTracking(
+        url: String,
+        videoId: String,
+        clientName: String,
+        clientNameId: String,
+        clientVersion: String,
+        origin: String,
+        userAgent: String,
+    ): Pair<Int, JSONObject?> {
+        val auth = Account.authorization(origin) ?: throw NotSignedInException()
+        val body = JSONObject()
+            .put("context", buildClientContext(clientName, clientVersion))
+            .put("videoId", videoId)
+            .put("contentCheckOk", true)
+            .put("racyCheckOk", true)
+        val request = Request.Builder()
+            .url(url)
+            .post(body.toString().toRequestBody(JSON_TYPE))
+            .applyAccountHeaders(
+                auth = auth,
+                clientNameId = clientNameId,
+                clientVer = clientVersion,
+                origin = origin,
+                userAgent = userAgent,
+            )
+            .build()
+        historyHttpClient.newCall(request).execute().use { r ->
+            Account.absorbSetCookies(r.headers("Set-Cookie"))
+            val text = r.body?.string().orEmpty()
+            if (!r.isSuccessful) return r.code to null
+            val json = runCatching { JSONObject(text) }.getOrNull()
+            json?.optJSONObject("responseContext")?.optString("visitorData")?.ifBlank { null }?.let {
+                Account.updateVisitorData(it)
+            }
+            return r.code to json
         }
+    }
+
+    private fun fetchPlaybackTracking(videoId: String, isMusic: Boolean): TrackingUrls? {
+        val cacheKey = "${if (isMusic) "M" else "V"}:$videoId"
+        val now = System.currentTimeMillis()
+        trackingCache[cacheKey]?.takeIf { now - it.cachedAtMs < TRACKING_CACHE_TTL_MS }?.let { return it }
+
+        // Tier 1: Signed-in WEB (or WEB_REMIX in Music Mode) /youtubei/v1/player
+        val t1Client = if (isMusic) "WEB_REMIX" else "WEB"
+        val t1ClientId = if (isMusic) "67" else "1"
+        val t1Version = if (isMusic) com.yuno.music.YouTubeMusicApi.currentWebRemixVersion() else Account.clientVersion()
+        val t1Origin = if (isMusic) MUSIC_ORIGIN else Account.ORIGIN
+        val t1Endpoint = if (isMusic) "${MUSIC_BASE}player?prettyPrint=false" else "${BASE}player?prettyPrint=false"
+        val t1Status: String = try {
+            val (code, json) = callPlayerForTracking(
+                url = t1Endpoint,
+                videoId = videoId,
+                clientName = t1Client,
+                clientNameId = t1ClientId,
+                clientVersion = t1Version,
+                origin = t1Origin,
+                userAgent = CHROME_UA,
+            )
+            val parsed = json?.let {
+                extractTrackingFromJson(it, videoId, t1Client, t1ClientId, t1Version, t1Origin, t1Client)
+            }
+            if (parsed != null) {
+                trackingCache[cacheKey] = parsed
+                return parsed
+            }
+            if (code !in 200..299) code.toString() else "no-track"
+        } catch (t: Throwable) {
+            t.message?.take(12) ?: "err"
+        }
+
+        // Tier 2: Signed-in TVHTML5 /youtubei/v1/player (no Web BotGuard required)
+        val t2Status: String = try {
+            val (code, json) = callPlayerForTracking(
+                url = "${BASE}player?prettyPrint=false",
+                videoId = videoId,
+                clientName = TV_CLIENT_NAME,
+                clientNameId = TV_CLIENT_ID,
+                clientVersion = TV_CLIENT_VERSION,
+                origin = Account.ORIGIN,
+                userAgent = TV_UA,
+            )
+            val parsed = json?.let {
+                extractTrackingFromJson(it, videoId, TV_CLIENT_NAME, TV_CLIENT_ID, TV_CLIENT_VERSION, Account.ORIGIN, "TVHTML5")
+            }
+            if (parsed != null) {
+                trackingCache[cacheKey] = parsed
+                return parsed
+            }
+            if (code !in 200..299) code.toString() else "no-track"
+        } catch (t: Throwable) {
+            t.message?.take(12) ?: "err"
+        }
+
+        // Tier 3: Authenticated Watch Page HTML -> extract playbackTracking from ytInitialPlayerResponse
+        val t3Status: String = try {
+            val watchReq = Request.Builder()
+                .url("${Account.ORIGIN}/watch?v=$videoId&bpctr=9999999999&has_verified=1")
+                .header("User-Agent", CHROME_UA)
+                .header("Accept-Language", "en-US,en;q=0.9")
+                .header("Cookie", Account.cookieHeader())
+                .header("X-Goog-AuthUser", "0")
+                .apply { Account.pageId()?.let { header("X-Goog-PageId", it) } }
+                .build()
+            historyHttpClient.newCall(watchReq).execute().use { r ->
+                Account.absorbSetCookies(r.headers("Set-Cookie"))
+                val html = r.body?.string().orEmpty()
+                if (!r.isSuccessful) {
+                    r.code.toString()
+                } else {
+                    val trackingObj = extractJsonObjectAfterKey(html, "playbackTracking")
+                    if (trackingObj == null) {
+                        "no-json"
+                    } else {
+                        val syntheticRoot = JSONObject().put("playbackTracking", trackingObj)
+                        extractJsonObjectAfterKey(html, "playerConfig")?.let { syntheticRoot.put("playerConfig", it) }
+                        extractJsonObjectAfterKey(html, "videoDetails")?.let { syntheticRoot.put("videoDetails", it) }
+                        val parsed = extractTrackingFromJson(
+                            syntheticRoot,
+                            videoId,
+                            clientName = "WEB",
+                            clientNameId = "1",
+                            clientVersion = Account.clientVersion(),
+                            origin = Account.ORIGIN,
+                            sourceTag = "WatchPage",
+                        )
+                        if (parsed != null) {
+                            trackingCache[cacheKey] = parsed
+                            return parsed
+                        }
+                        "no-track"
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            t.message?.take(12) ?: "err"
+        }
+
+        WatchHistorySyncStatus.recordFailure("T1:$t1Status/T2:$t2Status/T3:$t3Status")
+        return null
+    }
+
+    /**
+     * Resolves signed-in `playbackTracking` (`videostatsPlaybackUrl` + `videostatsWatchtimeUrl`)
+     * via the 3-tier authenticated resolver (`WEB`/`WEB_REMIX` -> `TVHTML5` -> WatchPage HTML)
+     * without blocking or altering [Net].
+     */
+    fun resolveWatchSession(videoId: String, isMusic: Boolean = false): WatchSession? {
+        if (!Account.signedIn || videoId.isBlank()) return null
+        val urls = fetchPlaybackTracking(videoId, isMusic = isMusic) ?: return null
         return WatchSession(
             videoId = videoId,
-            watchtimeUrl = watchtime,
-            cpn = cpn,
-            playbackUrl = playbackUrl,
-            isMusic = false,
-            clientVersion = Account.clientVersion(),
+            watchtimeUrl = urls.watchtimeUrl,
+            cpn = newCpn(),
+            playbackUrl = urls.playbackUrl,
+            isMusic = isMusic,
+            clientVersion = urls.clientVersion,
+            clientName = urls.clientName,
+            clientNameId = urls.clientNameId,
+            origin = urls.origin,
+            sourceTag = urls.sourceTag,
         )
     }
 
@@ -1796,19 +2021,26 @@ object InnerTube {
         val locale = Locale.getDefault()
         val hl = "${locale.language.ifBlank { "en" }}_${locale.country.ifBlank { "IN" }}"
         val cr = locale.country.ifBlank { "IN" }
-        val clientName = if (session.isMusic) "WEB_REMIX" else "WEB"
         fun f(x: Double) = String.format(Locale.US, "%.3f", x.coerceAtLeast(0.0))
-        val query = buildString {
-            append("ver=2&c=").append(clientName)
-            append("&cver=").append(session.clientVersion)
-            append("&cpn=").append(session.cpn)
-            append("&el=detailpage&ns=yt&docid=").append(session.videoId)
-            if (durationSec > 0.0) append("&len=").append(f(durationSec))
-            append("&rt=").append(f(elapsedSec))
-            append("&hl=").append(hl).append("&cr=").append(cr)
-            append("&muted=0&volume=100")
-        }
-        ping(base, query, session)
+        val query = buildMissingQueryParams(
+            baseUrl = base,
+            params = buildList {
+                add("ver" to "2")
+                add("c" to session.clientName)
+                add("cver" to session.clientVersion)
+                add("cpn" to session.cpn)
+                add("el" to "detailpage")
+                add("ns" to "yt")
+                add("docid" to session.videoId)
+                if (durationSec > 0.0) add("len" to f(durationSec))
+                add("rt" to f(elapsedSec))
+                add("hl" to hl)
+                add("cr" to cr)
+                add("muted" to "0")
+                add("volume" to "100")
+            },
+        )
+        ping(base, query, session, endpointLabel = "playback")
     }
 
     /** Convenience wrapper for legacy callers: resolves and immediately fires `stats/playback`. */
@@ -1839,65 +2071,88 @@ object InnerTube {
         val locale = Locale.getDefault()
         val hl = "${locale.language.ifBlank { "en" }}_${locale.country.ifBlank { "IN" }}"
         val cr = locale.country.ifBlank { "IN" }
-        val clientName = if (session.isMusic) "WEB_REMIX" else "WEB"
         val stateStr = when {
             ended -> "ended"
             playing -> "playing"
             else -> "paused"
         }
-        val query = buildString {
-            append("ver=2&cpn=").append(session.cpn)
-            append("&docid=").append(session.videoId)
-            append("&cmt=").append(f(positionSec))
-            if (durationSec > 0.0) append("&len=").append(f(durationSec))
-            append("&st=").append(starts.joinToString(",") { f(it) })
-            append("&et=").append(ends.joinToString(",") { f(it) })
-            append("&state=").append(stateStr)
-            append("&rt=").append(rt).append("&rtn=").append(rt).append("&rti=").append(elapsedSec.toInt())
-            append("&lact=").append(Random.nextInt(800, 4000))
-            append("&volume=100&muted=0&fs=0&hl=").append(hl).append("&cr=").append(cr)
-            append("&c=").append(clientName).append("&cver=").append(session.clientVersion)
-            append("&el=detailpage&ns=yt")
-            if (final) append("&final=1")
-        }
-        ping(session.watchtimeUrl, query, session)
+        val query = buildMissingQueryParams(
+            baseUrl = session.watchtimeUrl,
+            params = buildList {
+                add("ver" to "2")
+                add("cpn" to session.cpn)
+                add("docid" to session.videoId)
+                add("cmt" to f(positionSec))
+                if (durationSec > 0.0) add("len" to f(durationSec))
+                add("st" to starts.joinToString(",") { f(it) })
+                add("et" to ends.joinToString(",") { f(it) })
+                add("state" to stateStr)
+                add("rt" to rt)
+                add("rtn" to rt)
+                add("rti" to elapsedSec.toInt().toString())
+                add("lact" to Random.nextInt(800, 4000).toString())
+                add("volume" to "100")
+                add("muted" to "0")
+                add("fs" to "0")
+                add("hl" to hl)
+                add("cr" to cr)
+                add("c" to session.clientName)
+                add("cver" to session.clientVersion)
+                add("el" to "detailpage")
+                add("ns" to "yt")
+                if (final) add("final" to "1")
+            },
+        )
+        ping(session.watchtimeUrl, query, session, endpointLabel = "watchtime")
     }
 
-    private fun normalizeStatsUrl(rawBase: String, extraQuery: String, isMusic: Boolean): String {
-        val targetHost = if (isMusic) "https://music.youtube.com" else Account.ORIGIN
+    private fun buildMissingQueryParams(baseUrl: String, params: List<Pair<String, String>>): String {
+        val existingQuery = baseUrl.substringAfter('?', "")
+        val existingKeys = existingQuery
+            .split('&')
+            .mapNotNull { it.substringBefore('=').takeIf { k -> k.isNotBlank() } }
+            .toHashSet()
+        return params
+            .filter { (k, _) -> k !in existingKeys }
+            .joinToString("&") { (k, v) -> "$k=${java.net.URLEncoder.encode(v, "UTF-8")}" }
+    }
+
+    private fun normalizeStatsUrl(rawBase: String, extraQuery: String, origin: String): String {
         val normalizedBase = rawBase.replaceFirst(
             Regex("^https?://s\\.youtube\\.com", RegexOption.IGNORE_CASE),
-            targetHost,
+            origin,
         )
+        if (extraQuery.isBlank()) return normalizedBase
         return normalizedBase + (if ('?' in normalizedBase) "&" else "?") + extraQuery
     }
 
-    private fun ping(base: String, query: String, session: WatchSession) {
-        val origin = if (session.isMusic) "https://music.youtube.com" else Account.ORIGIN
+    private fun ping(base: String, query: String, session: WatchSession, endpointLabel: String) {
+        val origin = session.origin
         val auth = Account.authorization(origin)
-        val clientId = if (session.isMusic) "67" else "1"
-        val finalUrl = normalizeStatsUrl(base, query, session.isMusic)
+        val ua = if (session.clientName == TV_CLIENT_NAME) TV_UA else CHROME_UA
+        val finalUrl = normalizeStatsUrl(base, query, origin)
         val request = Request.Builder().url(finalUrl)
             .applyAccountHeaders(
                 auth = auth,
-                clientNameId = clientId,
+                clientNameId = session.clientNameId,
                 clientVer = session.clientVersion,
                 origin = origin,
+                userAgent = ua,
             )
             .build()
         try {
             historyHttpClient.newCall(request).execute().use { r ->
                 Account.absorbSetCookies(r.headers("Set-Cookie"))
                 if (r.isSuccessful) {
-                    WatchHistorySyncStatus.recordSuccess(r.code)
+                    WatchHistorySyncStatus.recordSuccess(r.code, session.sourceTag)
                 } else {
-                    WatchHistorySyncStatus.recordFailure("HTTP ${r.code}")
+                    WatchHistorySyncStatus.recordFailure("HTTP ${r.code} on $endpointLabel")
                     throw IOException("stats ping ${r.code}")
                 }
             }
         } catch (t: Throwable) {
             if (t !is IOException || !t.message.orEmpty().startsWith("stats ping ")) {
-                WatchHistorySyncStatus.recordFailure(t.message ?: "network error")
+                WatchHistorySyncStatus.recordFailure("${t.message ?: "net error"} on $endpointLabel")
             }
             throw t
         }
