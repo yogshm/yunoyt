@@ -319,7 +319,7 @@ object PlayerAudioEngine {
     }
 
     fun setUltraBoostMb(mb: Int) {
-        val clamped = mb.coerceIn(0, 1200)
+        val clamped = mb.coerceIn(0, 1500)
         if (clamped == _ultraBoostMb) return
         _ultraBoostMb = clamped
         onBoostChanged?.invoke()

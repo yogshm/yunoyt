@@ -93,6 +93,8 @@ class FloatingMiniPlayerState(private val scope: CoroutineScope) {
     var widthFraction by mutableFloatStateOf(MiniPlayerSize.widthFraction)
         private set
 
+    var chromeBottomDrop: () -> Float = { 0f }
+
     private var containerSize = IntSize.Zero
     private var cardSize = IntSize.Zero
     private var minX = 0f
@@ -131,6 +133,12 @@ class FloatingMiniPlayerState(private val scope: CoroutineScope) {
         }
     }
 
+    private fun isBottomCorner(c: MiniCorner): Boolean =
+        c == MiniCorner.BottomLeft || c == MiniCorner.BottomRight
+
+    fun activeBottomDropPx(): Float =
+        if (!dragging && !dismissing && isBottomCorner(corner)) chromeBottomDrop() else 0f
+
     private fun anchorFor(c: MiniCorner): Offset = when (c) {
         MiniCorner.TopLeft -> Offset(minX, minY)
         MiniCorner.TopRight -> Offset(maxX, minY)
@@ -158,10 +166,12 @@ class FloatingMiniPlayerState(private val scope: CoroutineScope) {
     fun onDrag(delta: Offset) {
         if (pinching || dismissing) return
         animJob?.cancel()
+        val wasDragging = dragging
         dragging = true
-        scope.launch {
+        val absorbed = if (!wasDragging && isBottomCorner(corner)) chromeBottomDrop() else 0f
+        scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
             posX.snapTo(posX.value + delta.x)
-            posY.snapTo(posY.value + delta.y)
+            posY.snapTo(posY.value + absorbed + delta.y)
         }
     }
 
@@ -171,7 +181,6 @@ class FloatingMiniPlayerState(private val scope: CoroutineScope) {
         onExpand: () -> Unit,
     ) {
         if (!dragging || dismissing) return
-        dragging = false
         val w = cardSize.width.toFloat().coerceAtLeast(1f)
         val x = posX.value
         val y = posY.value
@@ -182,10 +191,11 @@ class FloatingMiniPlayerState(private val scope: CoroutineScope) {
             (velocity.x < -1100f && x <= midX && abs(velocity.x) > abs(velocity.y))
         val dismissRight = x > maxX + w * 0.25f ||
             (velocity.x > 1100f && x >= midX && abs(velocity.x) > abs(velocity.y))
-        val dismissDown = y > maxY + 96f ||
+        val dismissDown = y > maxY + chromeBottomDrop() + 96f ||
             (velocity.y > 1400f && y >= midY && abs(velocity.y) > abs(velocity.x))
 
         if (dismissLeft || dismissRight || dismissDown) {
+            dragging = false
             dismissing = true
             animJob?.cancel()
             animJob = scope.launch {
@@ -207,6 +217,13 @@ class FloatingMiniPlayerState(private val scope: CoroutineScope) {
         val expandUp = y < minY - 72f ||
             (velocity.y < -1600f && abs(velocity.y) > abs(velocity.x) * 1.8f)
         if (expandUp) {
+            val drop = if (isBottomCorner(corner)) chromeBottomDrop() else 0f
+            dragging = false
+            if (drop != 0f) {
+                scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                    posY.snapTo(posY.value - drop)
+                }
+            }
             snapAnimated(corner, Offset.Zero)
             onExpand()
             return
@@ -216,9 +233,17 @@ class FloatingMiniPlayerState(private val scope: CoroutineScope) {
         val projY = y + velocity.y * 0.08f
         val nearest = MiniCorner.entries.minByOrNull { c ->
             val a = anchorFor(c)
-            hypot(projX - a.x, projY - a.y)
+            val dropC = if (isBottomCorner(c)) chromeBottomDrop() else 0f
+            hypot(projX - a.x, projY - (a.y + dropC))
         } ?: corner
+        val dropAtEnd = if (isBottomCorner(nearest)) chromeBottomDrop() else 0f
         corner = nearest
+        dragging = false
+        if (dropAtEnd != 0f) {
+            scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                posY.snapTo(posY.value - dropAtEnd)
+            }
+        }
         snapAnimated(nearest, velocity)
     }
 

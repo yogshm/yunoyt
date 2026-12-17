@@ -93,6 +93,15 @@ data class MusicArtistItem(
     val thumbnailUrl: String? = null,
 )
 
+enum class MusicShelfStyle {
+    SPEED_DIAL,
+    QUICK_PICKS_LIST,
+    SQUARE_CAROUSEL,
+    ARTIST_CIRCLES,
+    VIDEO_CAROUSEL,
+    MOODS_AND_GENRES_GRID,
+}
+
 @Immutable
 data class MusicShelfItem(
     val id: String,
@@ -111,6 +120,7 @@ data class MusicShelfItem(
     val artistId: String? = null,
     val albumName: String? = null,
     val albumId: String? = null,
+    val colorStripe: Long? = null,
 ) {
     fun toTrack(): MusicTrack? {
         val vid = videoId ?: return null
@@ -164,6 +174,12 @@ data class MusicShelf(
     val isQuickPicks: Boolean = false,
     val browseId: String? = null,
     val params: String? = null,
+    val style: MusicShelfStyle = if (isQuickPicks) MusicShelfStyle.QUICK_PICKS_LIST else MusicShelfStyle.SQUARE_CAROUSEL,
+    val headerThumbUrl: String? = null,
+    val headerArtistBrowseId: String? = null,
+    val actionLabel: String? = null,
+    val actionWatchPlaylistId: String? = null,
+    val actionWatchVideoId: String? = null,
 )
 
 @Immutable
@@ -179,7 +195,10 @@ data class MusicHomePage(
     val chips: List<MusicMoodChip>,
     val shelves: List<MusicShelf>,
     val continuation: String? = null,
-)
+) {
+    val moodChips: List<MusicMoodChip> get() = chips
+    val continuationToken: String? get() = continuation
+}
 
 @Immutable
 data class MusicSearchResult(
@@ -622,6 +641,17 @@ object YouTubeMusicApi {
         }
         parseHomeResponse(resp)
     }
+
+    suspend fun fetchMusicHome(
+        browseId: String = "FEmusic_home",
+        params: String? = null,
+    ): MusicHomePage = fetchHome(browseId = browseId, params = params, continuation = null)
+
+    suspend fun fetchMusicHomeContinuation(continuationToken: String): MusicHomePage =
+        fetchHome(continuation = continuationToken)
+
+    suspend fun fetchMusicExplore(): MusicHomePage =
+        fetchHome(browseId = "FEmusic_explore")
 
     suspend fun searchMusic(query: String, filter: MusicSearchFilter = MusicSearchFilter.ALL): MusicSearchResult =
         withContext(Dispatchers.IO) {
@@ -1438,34 +1468,81 @@ object YouTubeMusicApi {
             }
         }
 
-        val sections = sectionList?.optJSONArray("contents")
-            ?: root.optJSONObject("continuationContents")?.optJSONObject("sectionListContinuation")?.optJSONArray("contents")
-            ?: root.optJSONArray("onResponseReceivedActions")?.optJSONObject(0)
-                ?.optJSONObject("appendContinuationItemsAction")?.optJSONArray("continuationItems")
+        val sectionArrays = mutableListOf<JSONArray>()
+        sectionList?.optJSONArray("contents")?.let(sectionArrays::add)
+        root.optJSONObject("continuationContents")
+            ?.optJSONObject("sectionListContinuation")
+            ?.optJSONArray("contents")
+            ?.let(sectionArrays::add)
+        root.optJSONArray("onResponseReceivedActions")?.let { actions ->
+            for (i in 0 until actions.length()) {
+                val action = actions.optJSONObject(i) ?: continue
+                action.optJSONObject("appendContinuationItemsAction")
+                    ?.optJSONArray("continuationItems")
+                    ?.let(sectionArrays::add)
+                action.optJSONObject("reloadContinuationItemsCommand")
+                    ?.optJSONArray("continuationItems")
+                    ?.let(sectionArrays::add)
+            }
+        }
 
-        if (sections != null) {
+        var inlineContToken: String? = null
+        for (sections in sectionArrays) {
             for (i in 0 until sections.length()) {
                 val obj = sections.optJSONObject(i) ?: continue
                 obj.optJSONObject("musicCarouselShelfRenderer")?.let { parseCarouselShelf(it)?.let(shelves::add) }
                 obj.optJSONObject("musicShelfRenderer")?.let { parsePlainShelf(it)?.let(shelves::add) }
                 obj.optJSONObject("gridRenderer")?.let { parseGridShelf(it)?.let(shelves::add) }
+                obj.optJSONObject("musicCardShelfRenderer")?.let { card ->
+                    parseCardShelf(card)?.let { item ->
+                        shelves += MusicShelf(
+                            title = card.optJSONObject("header")?.optJSONObject("musicCardShelfHeaderBasicRenderer")
+                                ?.optJSONObject("title").runsText().ifBlank { "Featured" },
+                            tracks = listOfNotNull(item.toTrack()),
+                            items = listOf(item),
+                            style = MusicShelfStyle.SQUARE_CAROUSEL,
+                        )
+                    }
+                }
+                if (inlineContToken == null) {
+                    inlineContToken = extractContinuationFromRenderer(obj)
+                }
             }
         }
 
-        val contToken = sectionList?.optJSONArray("continuations")
-            ?.optJSONObject(0)
-            ?.optJSONObject("nextContinuationData")
-            ?.optString("continuation")
-            ?.takeIf { it.isNotBlank() }
-            ?: root.optJSONObject("continuationContents")
-                ?.optJSONObject("sectionListContinuation")
-                ?.optJSONArray("continuations")
-                ?.optJSONObject(0)
-                ?.optJSONObject("nextContinuationData")
-                ?.optString("continuation")
-                ?.takeIf { it.isNotBlank() }
+        val contToken = extractNextContinuationToken(sectionList?.optJSONArray("continuations"))
+            ?: extractNextContinuationToken(
+                root.optJSONObject("continuationContents")
+                    ?.optJSONObject("sectionListContinuation")
+                    ?.optJSONArray("continuations"),
+            )
+            ?: inlineContToken
 
         return MusicHomePage(chips = chips, shelves = shelves, continuation = contToken)
+    }
+
+    private fun extractNextContinuationToken(continuations: JSONArray?): String? {
+        if (continuations == null) return null
+        for (i in 0 until continuations.length()) {
+            val item = continuations.optJSONObject(i) ?: continue
+            val token = item.optJSONObject("nextContinuationData")?.optString("continuation")?.takeIf { it.isNotBlank() }
+                ?: item.optJSONObject("reloadContinuationData")?.optString("continuation")?.takeIf { it.isNotBlank() }
+            if (token != null) return token
+        }
+        return null
+    }
+
+    private fun extractContinuationFromRenderer(obj: JSONObject): String? {
+        val cir = obj.optJSONObject("continuationItemRenderer") ?: return null
+        val ep = cir.optJSONObject("continuationEndpoint") ?: return null
+        return ep.optJSONObject("continuationCommand")?.optString("token")?.takeIf { it.isNotBlank() }
+            ?: ep.optJSONObject("nextContinuationData")?.optString("continuation")?.takeIf { it.isNotBlank() }
+            ?: ep.optJSONObject("commandExecutorCommand")?.optJSONArray("commands")?.let { cmds ->
+                (0 until cmds.length()).firstNotNullOfOrNull { idx ->
+                    cmds.optJSONObject(idx)?.optJSONObject("continuationCommand")
+                        ?.optString("token")?.takeIf { it.isNotBlank() }
+                }
+            }
     }
 
     private fun parseGridShelf(grid: JSONObject): MusicShelf? {
@@ -1474,8 +1551,15 @@ object YouTubeMusicApi {
         val contents = grid.optJSONArray("items") ?: return null
         val tracks = mutableListOf<MusicTrack>()
         val items = mutableListOf<MusicShelfItem>()
+        var hasNavButtons = false
         for (i in 0 until contents.length()) {
             val entry = contents.optJSONObject(i) ?: continue
+            entry.optJSONObject("musicNavigationButtonRenderer")?.let { btn ->
+                parseNavigationButton(btn)?.let { item ->
+                    items += item
+                    hasNavButtons = true
+                }
+            }
             entry.optJSONObject("musicTwoRowItemRenderer")?.let { r ->
                 parseTwoRowItem(r)?.let { item ->
                     items += item
@@ -1487,95 +1571,288 @@ object YouTubeMusicApi {
             entry.optJSONObject("musicResponsiveListItemRenderer")?.let { r ->
                 parseResponsiveListItem(r)?.let { track ->
                     tracks += track
-                    items += MusicShelfItem(
-                        id = track.videoId,
-                        title = track.title,
-                        subtitle = track.artist,
-                        thumbnailUrl = track.thumbnailUrl,
-                        videoId = track.videoId,
-                        isVideo = track.isVideo,
-                    )
+                    items += trackToShelfItem(track)
+                }
+            }
+            entry.optJSONObject("musicMultiRowListItemRenderer")?.let { r ->
+                parseMultiRowListItem(r)?.let { item ->
+                    items += item
+                    item.toTrack()?.let(tracks::add)
                 }
             }
         }
         if (items.isEmpty() && tracks.isEmpty()) return null
-        return MusicShelf(title = title, tracks = tracks, items = items, isQuickPicks = false)
+        val style = classifyShelfStyle(
+            title = title,
+            items = items,
+            tracks = tracks,
+            hasListRows = false,
+            hasNavButtons = hasNavButtons,
+        )
+        return MusicShelf(
+            title = title,
+            tracks = tracks,
+            items = items,
+            isQuickPicks = style == MusicShelfStyle.QUICK_PICKS_LIST,
+            style = style,
+        )
     }
 
     private fun parseCarouselShelf(carousel: JSONObject): MusicShelf? {
         val header = carousel.optJSONObject("header")?.optJSONObject("musicCarouselShelfBasicHeaderRenderer")
         val title = header?.optJSONObject("title").runsText().ifBlank { "Listen again" }
         val strapline = header?.optJSONObject("strapline").runsText()
-        val moreEp = header?.optJSONObject("moreContentButton")?.optJSONObject("buttonRenderer")
-            ?.optJSONObject("navigationEndpoint")?.optJSONObject("browseEndpoint")
+        val headerThumbUrl = header?.optJSONObject("thumbnail")
+            ?.optJSONObject("musicThumbnailRenderer")
+            ?.optJSONObject("thumbnail")
+            ?.optJSONArray("thumbnails")
+            ?.bestThumb()
+            ?.let { squareArtworkUrl(it, 300) }
+        val headerArtistBrowseId = extractArtistIdFromRuns(header?.optJSONObject("title")?.optJSONArray("runs"))
+            ?: extractArtistIdFromRuns(header?.optJSONObject("strapline")?.optJSONArray("runs"))
+
+        val moreBtn = header?.optJSONObject("moreContentButton")?.optJSONObject("buttonRenderer")
+        val actionLabel = moreBtn?.optJSONObject("text").runsText().takeIf { it.isNotBlank() }
+        val moreNav = moreBtn?.optJSONObject("navigationEndpoint") ?: moreBtn?.optJSONObject("command")
+        val moreBrowseEp = moreNav?.optJSONObject("browseEndpoint")
+        val moreWatchPlEp = moreNav?.optJSONObject("watchPlaylistEndpoint")
+        val moreWatchEp = moreNav?.optJSONObject("watchEndpoint")
+        val actionWatchPlaylistId = moreWatchPlEp?.optString("playlistId")?.takeIf { it.isNotBlank() }
+            ?: moreWatchEp?.optString("playlistId")?.takeIf { it.isNotBlank() }
+        val actionWatchVideoId = moreWatchEp?.optString("videoId")?.takeIf { it.isNotBlank() }
+
         val contents = carousel.optJSONArray("contents") ?: return null
         val tracks = mutableListOf<MusicTrack>()
         val items = mutableListOf<MusicShelfItem>()
+        var hasListRows = false
+        var hasNavButtons = false
 
         for (i in 0 until contents.length()) {
             val entry = contents.optJSONObject(i) ?: continue
             entry.optJSONObject("musicResponsiveListItemRenderer")?.let { r ->
                 parseResponsiveListItem(r)?.let { track ->
+                    hasListRows = true
                     tracks += track
-                    items += MusicShelfItem(
-                        id = track.videoId,
-                        title = track.title,
-                        subtitle = track.artist,
-                        thumbnailUrl = track.thumbnailUrl,
-                        videoId = track.videoId,
-                        isVideo = track.isVideo,
-                    )
+                    items += trackToShelfItem(track)
+                }
+            }
+            entry.optJSONObject("musicMultiRowListItemRenderer")?.let { r ->
+                parseMultiRowListItem(r)?.let { item ->
+                    hasListRows = true
+                    items += item
+                    item.toTrack()?.let(tracks::add)
+                }
+            }
+            entry.optJSONObject("musicNavigationButtonRenderer")?.let { btn ->
+                parseNavigationButton(btn)?.let { item ->
+                    hasNavButtons = true
+                    items += item
                 }
             }
             entry.optJSONObject("musicTwoRowItemRenderer")?.let { r ->
                 parseTwoRowItem(r)?.let { item ->
                     items += item
                     if (item.videoId != null && !item.isAlbum && !item.isPlaylist && !item.isArtist) {
-                        tracks += MusicTrack(
-                            videoId = item.videoId,
-                            title = item.title,
-                            artist = item.subtitle.substringBefore(" • ").ifBlank { item.subtitle },
-                            thumbnailUrl = item.thumbnailUrl,
-                            isVideo = item.isVideo,
-                        )
+                        item.toTrack()?.let(tracks::add)
                     }
                 }
             }
         }
         if (tracks.isEmpty() && items.isEmpty()) return null
-        val quickPicks = title.contains("quick pick", ignoreCase = true) ||
-            (tracks.size >= 4 && items.all { it.videoId != null && !it.isAlbum && !it.isPlaylist })
+
+        val style = classifyShelfStyle(
+            title = title,
+            items = items,
+            tracks = tracks,
+            hasListRows = hasListRows,
+            hasNavButtons = hasNavButtons,
+        )
         return MusicShelf(
             title = title,
             subtitle = strapline,
             tracks = tracks,
             items = items,
-            isQuickPicks = quickPicks,
-            browseId = moreEp?.optString("browseId")?.takeIf { it.isNotBlank() },
-            params = moreEp?.optString("params")?.takeIf { it.isNotBlank() },
+            isQuickPicks = style == MusicShelfStyle.QUICK_PICKS_LIST,
+            browseId = moreBrowseEp?.optString("browseId")?.takeIf { it.isNotBlank() },
+            params = moreBrowseEp?.optString("params")?.takeIf { it.isNotBlank() }
+                ?: moreWatchPlEp?.optString("params")?.takeIf { it.isNotBlank() },
+            style = style,
+            headerThumbUrl = headerThumbUrl,
+            headerArtistBrowseId = headerArtistBrowseId,
+            actionLabel = actionLabel,
+            actionWatchPlaylistId = actionWatchPlaylistId,
+            actionWatchVideoId = actionWatchVideoId,
         )
     }
 
     private fun parsePlainShelf(shelf: JSONObject): MusicShelf? {
         val title = shelf.optJSONObject("title").runsText().ifBlank { "Tracks" }
+        val strapline = shelf.optJSONObject("strapline").runsText()
+        val bottomEp = shelf.optJSONObject("bottomEndpoint")?.optJSONObject("browseEndpoint")
         val contents = shelf.optJSONArray("contents") ?: return null
         val tracks = mutableListOf<MusicTrack>()
         val items = mutableListOf<MusicShelfItem>()
+        var hasNavButtons = false
         for (i in 0 until contents.length()) {
             val entry = contents.optJSONObject(i) ?: continue
-            val track = entry.optJSONObject("musicResponsiveListItemRenderer")?.let(::parseResponsiveListItem) ?: continue
-            tracks += track
-            items += MusicShelfItem(
-                id = track.videoId,
-                title = track.title,
-                subtitle = track.artist,
-                thumbnailUrl = track.thumbnailUrl,
-                videoId = track.videoId,
-                isVideo = track.isVideo,
-            )
+            entry.optJSONObject("musicResponsiveListItemRenderer")?.let(::parseResponsiveListItem)?.let { track ->
+                tracks += track
+                items += trackToShelfItem(track)
+            }
+            entry.optJSONObject("musicMultiRowListItemRenderer")?.let(::parseMultiRowListItem)?.let { item ->
+                items += item
+                item.toTrack()?.let(tracks::add)
+            }
+            entry.optJSONObject("musicTwoRowItemRenderer")?.let(::parseTwoRowItem)?.let { item ->
+                items += item
+                if (item.videoId != null && !item.isAlbum && !item.isPlaylist && !item.isArtist) {
+                    item.toTrack()?.let(tracks::add)
+                }
+            }
+            entry.optJSONObject("musicNavigationButtonRenderer")?.let(::parseNavigationButton)?.let { item ->
+                hasNavButtons = true
+                items += item
+            }
         }
-        if (tracks.isEmpty()) return null
-        return MusicShelf(title = title, tracks = tracks, items = items, isQuickPicks = true)
+        if (items.isEmpty() && tracks.isEmpty()) return null
+        val style = classifyShelfStyle(
+            title = title,
+            items = items,
+            tracks = tracks,
+            hasListRows = tracks.isNotEmpty(),
+            hasNavButtons = hasNavButtons,
+        )
+        return MusicShelf(
+            title = title,
+            subtitle = strapline,
+            tracks = tracks,
+            items = items,
+            isQuickPicks = style == MusicShelfStyle.QUICK_PICKS_LIST,
+            browseId = bottomEp?.optString("browseId")?.takeIf { it.isNotBlank() },
+            params = bottomEp?.optString("params")?.takeIf { it.isNotBlank() },
+            style = style,
+        )
+    }
+
+    private fun classifyShelfStyle(
+        title: String,
+        items: List<MusicShelfItem>,
+        tracks: List<MusicTrack>,
+        hasListRows: Boolean,
+        hasNavButtons: Boolean,
+    ): MusicShelfStyle {
+        if (hasNavButtons || (items.isNotEmpty() && items.all { it.colorStripe != null })) {
+            return MusicShelfStyle.MOODS_AND_GENRES_GRID
+        }
+        val lower = title.lowercase(Locale.ROOT)
+        if (items.isNotEmpty() && items.count { it.isArtist } >= (items.size + 1) / 2) {
+            return MusicShelfStyle.ARTIST_CIRCLES
+        }
+        if (lower.contains("speed dial") ||
+            ((lower.contains("listen again") || lower.contains("your favorites")) && items.size >= 6 && !hasListRows)
+        ) {
+            return MusicShelfStyle.SPEED_DIAL
+        }
+        if (items.isNotEmpty() && (
+                items.count { it.isVideo } >= (items.size + 1) / 2 ||
+                    lower.contains("music video") ||
+                    lower.contains("live performance")
+                )
+        ) {
+            return MusicShelfStyle.VIDEO_CAROUSEL
+        }
+        if (hasListRows || lower.contains("quick pick") ||
+            ((lower.contains("trending") || lower.contains("recommended songs")) && tracks.size >= 4)
+        ) {
+            return MusicShelfStyle.QUICK_PICKS_LIST
+        }
+        return MusicShelfStyle.SQUARE_CAROUSEL
+    }
+
+    private fun trackToShelfItem(track: MusicTrack): MusicShelfItem = MusicShelfItem(
+        id = track.videoId,
+        title = track.title,
+        subtitle = track.artist,
+        thumbnailUrl = track.thumbnailUrl,
+        videoId = track.videoId,
+        isVideo = track.isVideo,
+        artistId = track.artistId,
+        albumName = track.album,
+        albumId = track.albumId,
+    )
+
+    private fun extractArtistIdFromRuns(runs: JSONArray?): String? {
+        if (runs == null) return null
+        for (i in 0 until runs.length()) {
+            val ep = runs.optJSONObject(i)?.optJSONObject("navigationEndpoint")?.optJSONObject("browseEndpoint") ?: continue
+            val bid = ep.optString("browseId").takeIf { it.isNotBlank() } ?: continue
+            val pt = ep.optJSONObject("browseEndpointContextSupportedConfigs")
+                ?.optJSONObject("browseEndpointContextMusicConfig")
+                ?.optString("pageType").orEmpty()
+            if (bid.startsWith("UC") || pt == "MUSIC_PAGE_TYPE_ARTIST") return bid
+        }
+        return null
+    }
+
+    private fun parseNavigationButton(btn: JSONObject): MusicShelfItem? {
+        val label = btn.optJSONObject("buttonText").runsText().trim().takeIf { it.isNotBlank() } ?: return null
+        val ep = btn.optJSONObject("clickCommand")?.optJSONObject("browseEndpoint") ?: return null
+        val browseId = ep.optString("browseId").takeIf { it.isNotBlank() } ?: return null
+        val params = ep.optString("params").takeIf { it.isNotBlank() }
+        val stripe = btn.optJSONObject("solid")?.optLong("leftStripeColor", 0L)?.takeIf { it != 0L }
+            ?: 0xFFFF2A55L
+        return MusicShelfItem(
+            id = "nav_${label}_${params.orEmpty()}",
+            title = label,
+            subtitle = "",
+            thumbnailUrl = null,
+            browseId = browseId,
+            params = params,
+            colorStripe = stripe,
+        )
+    }
+
+    private fun parseMultiRowListItem(r: JSONObject): MusicShelfItem? {
+        val title = r.optJSONObject("title").runsText().takeIf { it.isNotBlank() } ?: return null
+        val subtitle = r.optJSONObject("subtitle").runsText()
+            .ifBlank { r.optJSONObject("description").runsText() }
+        val thumb = r.optJSONObject("thumbnail")
+            ?.optJSONObject("musicThumbnailRenderer")
+            ?.optJSONObject("thumbnail")
+            ?.optJSONArray("thumbnails")
+            ?.bestThumb()
+        val nav = r.optJSONObject("onTap")
+            ?: r.optJSONObject("overlayPlayButton")?.optJSONObject("musicPlayButtonRenderer")?.optJSONObject("playNavigationEndpoint")
+        val watchEp = nav?.optJSONObject("watchEndpoint")
+        val browseEp = nav?.optJSONObject("browseEndpoint")
+        val videoId = watchEp?.optString("videoId")?.takeIf { it.isNotBlank() }
+        val browseId = browseEp?.optString("browseId")?.takeIf { it.isNotBlank() }
+        val params = browseEp?.optString("params")?.takeIf { it.isNotBlank() }
+        val playlistId = watchEp?.optString("playlistId")?.takeIf { it.isNotBlank() }
+        if (videoId == null && browseId == null) return null
+        val isPodcast = browseId?.startsWith("MPSP") == true
+        val isAlbum = browseId?.startsWith("MPRE") == true
+        val isArtist = browseId?.startsWith("UC") == true
+        val isPlaylist = browseId?.startsWith("VL") == true || browseId?.startsWith("PL") == true || isPodcast
+        return MusicShelfItem(
+            id = videoId ?: browseId ?: title,
+            title = title,
+            subtitle = subtitle,
+            thumbnailUrl = squareArtworkUrl(thumb, 480),
+            browseId = browseId,
+            params = params,
+            videoId = videoId,
+            playlistId = playlistId,
+            isArtist = isArtist,
+            isAlbum = isAlbum,
+            isPlaylist = isPlaylist,
+            collectionType = when {
+                isPodcast -> MusicCollectionType.PODCAST
+                isAlbum -> MusicCollectionType.ALBUM
+                isPlaylist -> MusicCollectionType.PLAYLIST
+                else -> null
+            },
+        )
     }
 
     private fun parseSearchResponse(root: JSONObject): MusicSearchResult {
@@ -1961,8 +2238,10 @@ object YouTubeMusicApi {
             isPlaylist -> MusicCollectionType.PLAYLIST
             else -> null
         }
+        val aspectRatio = r.optString("aspectRatio")
+        val isVideoAspect = aspectRatio.contains("16_9", ignoreCase = true) || aspectRatio.contains("RECTANGLE", ignoreCase = true)
         val isVideo = resolvedVideoId != null && !isAlbum && !isPlaylist && !isArtist &&
-            subtitle.contains("views", ignoreCase = true)
+            (isVideoAspect || subtitle.contains("views", ignoreCase = true) || subtitle.startsWith("video", ignoreCase = true))
 
         val (subArtistId, _, subAlbumId, subAlbumName) = extractIdsFromRuns(
             r.optJSONObject("subtitle")?.optJSONArray("runs"),
@@ -1978,11 +2257,17 @@ object YouTubeMusicApi {
         val finalId = resolvedBrowseId ?: playlistId ?: resolvedVideoId ?: title
         if (resolvedVideoId == null && resolvedBrowseId == null && playlistId == null) return null
 
+        val resolvedThumb = if (isVideoAspect && thumb != null && !thumb.contains("i.ytimg.com", ignoreCase = true)) {
+            thumb
+        } else {
+            squareArtworkUrl(thumb)
+        }
+
         return MusicShelfItem(
             id = finalId,
             title = title,
             subtitle = subtitle,
-            thumbnailUrl = squareArtworkUrl(thumb),
+            thumbnailUrl = resolvedThumb,
             browseId = resolvedBrowseId,
             params = params,
             videoId = resolvedVideoId,

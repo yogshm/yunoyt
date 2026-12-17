@@ -459,6 +459,8 @@ fun FeedList(
     filterScrollKey: Any? = null,
     /** Subscription channel avatars to avoid extra lookups on playlist rows. */
     channelAvatarSeed: Map<String, String?> = emptyMap(),
+    /** Optional modifier for the inner LazyColumn (e.g. chrome scroll collapse). */
+    modifier: Modifier = Modifier,
 ) {
     val listVideos = videos ?: feed.videos
     val scope = rememberCoroutineScope()
@@ -482,7 +484,7 @@ fun FeedList(
     LaunchedEffect(nearEnd, listVideos.size) { if (nearEnd && listVideos.isNotEmpty()) feed.loadMore() }
     val columns = gridColumns()
     PullToRefresh(enabled = pullToRefresh, refreshing = feed.refreshing, onRefresh = feed::refresh, topPadding = indicatorTop) {
-    LazyColumn(state = list, contentPadding = contentPadding) {
+    LazyColumn(state = list, contentPadding = contentPadding, modifier = modifier) {
         header()
         videoCards(listVideos, columns, onOpen, extra = gridExtra)
         when {

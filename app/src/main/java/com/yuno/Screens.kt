@@ -17,6 +17,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.contentColorFor
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -117,7 +119,17 @@ fun HomeScreen(
         }
     }
     val listState = feed.scroll
-    BarPullRefresh(refreshing = feed.refreshing, onRefresh = feed::refresh, state = pullState) {
+    val chromeScroll = LocalChromeScrollState.current
+    chromeScroll?.BindListState(listState)
+    val pullEnabled by remember(chromeScroll) {
+        derivedStateOf { (chromeScroll?.collapseProgress ?: 0f) <= 0.001f }
+    }
+    BarPullRefresh(
+        refreshing = feed.refreshing,
+        onRefresh = feed::refresh,
+        enabled = pullEnabled,
+        state = pullState,
+    ) {
         Box(Modifier.fillMaxSize()) {
             FeedList(
                 feed,
@@ -126,8 +138,12 @@ fun HomeScreen(
                 scrollToTop = scrollToTop,
                 pullToRefresh = false,
                 listState = listState,
+                modifier = if (chromeScroll != null) {
+                    Modifier.fillMaxSize().nestedScroll(chromeScroll.nestedScrollConnection)
+                } else {
+                    Modifier.fillMaxSize()
+                },
             )
-            PageTopFade(listState)
         }
     }
 }
@@ -152,11 +168,25 @@ fun SubscriptionsScreen(
         }
     }
     val listState = lib.subscriptions.scroll
+    val chromeScroll = LocalChromeScrollState.current
+    chromeScroll?.BindListState(listState)
+    val pullEnabled by remember(chromeScroll) {
+        derivedStateOf { (chromeScroll?.collapseProgress ?: 0f) <= 0.001f }
+    }
+    val scrollModifier = if (chromeScroll != null) {
+        Modifier.fillMaxSize().nestedScroll(chromeScroll.nestedScrollConnection)
+    } else {
+        Modifier.fillMaxSize()
+    }
     val top = topChipsHeaderHeight() + 6.dp + 46.dp
     val showStrip = signedIn && lib.channels.isNotEmpty()
     if (!signedIn) {
         Box(Modifier.fillMaxSize()) {
-            LazyColumn(state = listState, contentPadding = contentPadding.withTop(top)) {
+            LazyColumn(
+                state = listState,
+                contentPadding = contentPadding.withTop(top),
+                modifier = scrollModifier,
+            ) {
                 item { LargePageTitle("Subscriptions", fontSize = LargePageTitleCompactFontSize) }
                 item {
                     EmptyState(
@@ -167,11 +197,15 @@ fun SubscriptionsScreen(
                     )
                 }
             }
-            PageTopFade(listState)
         }
         return
     }
-    BarPullRefresh(refreshing = lib.subscriptions.refreshing, onRefresh = lib.subscriptions::refresh, state = pullState) {
+    BarPullRefresh(
+        refreshing = lib.subscriptions.refreshing,
+        onRefresh = lib.subscriptions::refresh,
+        enabled = pullEnabled,
+        state = pullState,
+    ) {
         Box(Modifier.fillMaxSize()) {
             FeedList(
                 lib.subscriptions,
@@ -190,8 +224,8 @@ fun SubscriptionsScreen(
                 scrollToTop = scrollToTop,
                 pullToRefresh = false,
                 listState = listState,
+                modifier = scrollModifier,
             )
-            PageTopFade(listState)
         }
     }
 }
@@ -285,10 +319,20 @@ fun LibraryScreen(
     }
 
     val listState = lib.libraryScroll
+    val chromeScroll = LocalChromeScrollState.current
+    chromeScroll?.BindListState(listState)
+    val pullEnabled by remember(chromeScroll) {
+        derivedStateOf { (chromeScroll?.collapseProgress ?: 0f) <= 0.001f }
+    }
     val libraryList: @Composable () -> Unit = {
         LazyColumn(
             state = rememberScrollToTop(scrollToTop, listState),
             contentPadding = contentPadding.withTop(pageContentTop()),
+            modifier = if (chromeScroll != null) {
+                Modifier.fillMaxSize().nestedScroll(chromeScroll.nestedScrollConnection)
+            } else {
+                Modifier.fillMaxSize()
+            },
         ) {
             item(key = "page-title") { LargePageTitle("You", fontSize = LargePageTitleCompactFontSize) }
             item(key = "historyTitle") {
@@ -409,6 +453,7 @@ fun LibraryScreen(
     BarPullRefresh(
         refreshing = historyState.refreshing,
         onRefresh = { historyState.refresh(); lib.loadPlaylists() },
+        enabled = pullEnabled,
         state = pullState,
     ) {
         Box(Modifier.fillMaxSize()) {

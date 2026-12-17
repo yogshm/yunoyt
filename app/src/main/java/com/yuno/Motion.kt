@@ -82,6 +82,7 @@ fun Modifier.pressable(
     onLongClick: (() -> Unit)? = null,
     onClick: () -> Unit,
 ): Modifier = composed {
+    val effectiveEnabled = enabled && LocalChromeInteractive.current
     val view = LocalView.current
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
@@ -101,13 +102,13 @@ fun Modifier.pressable(
     // Disabled: no click handling at all, so taps fall through to what's underneath
     // (a disabled combinedClickable still swallows them — e.g. hidden video controls
     // blocking the tap that should bring them back).
-    if (!enabled) return@composed layer
+    if (!effectiveEnabled) return@composed layer
     layer
         .then(if (lift) Modifier.captureHold(capture) else Modifier)
         .combinedClickable(
             interactionSource = interaction,
             indication = null,
-            enabled = enabled,
+            enabled = effectiveEnabled,
             onLongClick = onLongClick?.let { long ->
                 {
                     view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)

@@ -40,6 +40,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.only
@@ -78,9 +79,12 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.onSizeChanged
+import kotlin.math.roundToInt
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -198,6 +202,13 @@ class MainActivity : ComponentActivity() {
         pipController?.handleModeChanged(isInPictureInPictureMode) {
             pipPlayer?.controller?.pause()
         }
+    }
+
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        if (pipController?.active != true && FullscreenVolumeKeys.dispatchKeyEvent(event)) {
+            return true
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     override fun onDestroy() {
@@ -672,6 +683,18 @@ fun YunoApp() {
     BackHandler(enabled = tab == Tab.Shorts && shorts.channelMenu) { shorts.channelMenu = false }
 
     val topChrome = remember { TopChromeHost() }
+    val chromeScroll = rememberChromeScrollState()
+    val currentRoute = shownRoute()
+    LaunchedEffect(tab, currentRoute, wide) {
+        val onRootTab = currentRoute == null
+        chromeScroll.enabled = onRootTab && tab != Tab.Shorts
+        chromeScroll.collapseTopBar = onRootTab && (tab == Tab.Home || tab == Tab.Subscriptions || tab == Tab.Music)
+        chromeScroll.collapseBottomBar = !wide && onRootTab && tab != Tab.Shorts
+        chromeScroll.resetExpanded()
+    }
+    LaunchedEffect(lib.activeHomeChipToken) {
+        chromeScroll.resetExpanded()
+    }
     BoxWithConstraints(Modifier.fillMaxSize().background(c.background)) {
         val stageFloor = maxOf(StageMinAspect, constraints.maxWidth / (constraints.maxHeight * StageMaxHeightShare))
         SideEffect { player.stageFloor = stageFloor }
@@ -689,6 +712,7 @@ fun YunoApp() {
             LocalWindowLayout provides windowLayout,
             LocalSortMenu provides remember { SortMenuHost() },
             LocalTopChrome provides topChrome,
+            LocalChromeScrollState provides chromeScroll,
         ) {
         Box(Modifier.fillMaxSize().padding(start = pagesStart)) {
         // BitChord's page switcher (MainActivity, "content"). Tabs swap outright;
@@ -912,7 +936,10 @@ fun YunoApp() {
                     dropStack()
                     when {
                         t == tab && covered -> Unit
-                        t == tab -> scrollToTop[t] = (scrollToTop[t] ?: 0) + 1
+                        t == tab -> {
+                            chromeScroll.resetExpanded()
+                            scrollToTop[t] = (scrollToTop[t] ?: 0) + 1
+                        }
                         else -> {
                             if (t == Tab.Shorts) shortsFrom = tab
                             tab = t
@@ -926,26 +953,66 @@ fun YunoApp() {
         // so it covers these the way it covers the tab bar; removing them for
         // showNowPlaying made them vanish at the start of the expand and return
         // only after the collapse.
+        val routeNow = shownRoute()
+        val collapseTopNow = routeNow == null && (tab == Tab.Home || tab == Tab.Subscriptions)
+        if (!isInPip && routeNow == null && tab != Tab.Shorts) {
+            StatusBarScrim(Modifier.align(Alignment.TopCenter))
+        }
         if (!isInPip) {
-            TopChromeLayer(topChrome, Modifier.align(Alignment.TopCenter).fillMaxWidth())
+            TopChromeLayer(
+                host = topChrome,
+                interactive = !(collapseTopNow && chromeScroll.isCollapsedForInput),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .onSizeChanged { if (collapseTopNow) chromeScroll.updateTopBarHeight(it.height.toFloat()) }
+                    .graphicsLayer {
+                        val p = if (collapseTopNow) chromeScroll.collapseProgress else 0f
+                        translationY = -p * chromeScroll.topBarHeightPx
+                        alpha = (1f - p * 1.15f).coerceIn(0f, 1f)
+                    },
+            )
         }
 
         // Ledgii's bottom vignette
-        val pageColor = if (shownRoute() is AppRoute.Channel || shownRoute() is AppRoute.Playlist) {
+        val pageColor = if (routeNow is AppRoute.Channel || routeNow is AppRoute.Playlist) {
             channelFoot ?: c.background
         } else {
             c.background
         }
         val vignette = remember(pageColor) { vignetteBrush(pageColor, opaqueAtTop = false) }
         if (!isInPip) {
+            val collapseBottomNow = !wide && routeNow == null && tab != Tab.Shorts
             Box(
                 Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
                     .height(navBottom + 130.dp)
-                    .graphicsLayer { alpha = 1f - shortsMorph.value }
+                    .graphicsLayer {
+                        val collapseFade = if (collapseBottomNow && chromeScroll.collapseBottomBar) {
+                            1f - chromeScroll.collapseProgress
+                        } else {
+                            1f
+                        }
+                        alpha = (1f - shortsMorph.value) * collapseFade
+                    }
                     .drawBehind { drawRect(vignette) },
             )
+            if (navBottom > 0.dp && !(routeNow == null && tab == Tab.Shorts)) {
+                val gestureScrim = remember(c.background) {
+                    Brush.verticalGradient(
+                        0f to Color.Transparent,
+                        1f to c.background.copy(alpha = 0.72f),
+                    )
+                }
+                Box(
+                    Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .height(navBottom + 14.dp)
+                        .drawBehind { drawRect(gestureScrim) },
+                )
+            }
             BottomGestureGuard(Modifier.align(Alignment.BottomCenter))
         }
 
@@ -982,7 +1049,10 @@ fun YunoApp() {
             dropStack()
             when {
                 selected == tab && covered -> Unit
-                selected == tab -> scrollToTop[selected] = (scrollToTop[selected] ?: 0) + 1
+                selected == tab -> {
+                    chromeScroll.resetExpanded()
+                    scrollToTop[selected] = (scrollToTop[selected] ?: 0) + 1
+                }
                 else -> {
                     if (selected == Tab.Shorts) shortsFrom = tab
                     tab = selected
@@ -990,17 +1060,24 @@ fun YunoApp() {
             }
         }
         if (!wide && !isInPip) {
+            val navAsidePx = with(density) { (NavHeight + navBottom + 24.dp).toPx() }
             NavPill(
                 selected = tab,
                 onSelect = onSelectTab,
                 shorts = { 0f },
-                tabsEnabled = true,
+                tabsEnabled = !(chromeScroll.collapseBottomBar && chromeScroll.isCollapsedForInput),
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
+                    .onSizeChanged { chromeScroll.updateBottomBarHeight(it.height.toFloat()) }
                     .graphicsLayer {
-                        translationY = navAside * (NavHeight + navBottom + 24.dp).toPx()
-                        alpha = 1f - navAside
+                        val bottomCollapse = if (chromeScroll.collapseBottomBar) chromeScroll.collapseProgress else 0f
+                        val measuredH = chromeScroll.bottomBarHeightPx.takeIf { it > 0f }
+                            ?: (NavHeight + navBottom).toPx()
+                        val asideY = navAside * navAsidePx
+                        val collapseY = bottomCollapse * (measuredH + 4.dp.toPx())
+                        translationY = maxOf(asideY, collapseY)
+                        alpha = (1f - navAside) * (1f - bottomCollapse * 1.15f).coerceIn(0f, 1f)
                     },
             )
         }
@@ -1008,6 +1085,8 @@ fun YunoApp() {
         if (showMini && !isInPip) {
             val isMusicMini = player.playbackMode == PlaybackMode.MUSIC_AUDIO_ONLY || player.openedFromMusicTab
             val bottomNavClearance = if (wide) stackBottom else navBottom + NavHeight
+            val miniCollapseDropPx = with(density) { (NavHeight - 2.dp).toPx() }
+            val floatingCollapseDropPx = with(density) { (NavHeight + 4.dp).toPx() }
             if (isMusicMini) {
                 com.yuno.music.MusicMiniPlayer(
                     state = player,
@@ -1017,6 +1096,10 @@ fun YunoApp() {
                     dockOpenFraction = { activeDock?.openFraction() ?: 0f },
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
+                        .offset {
+                            val p = if (!wide && chromeScroll.collapseBottomBar) chromeScroll.collapseProgress else 0f
+                            IntOffset(0, (p * miniCollapseDropPx).roundToInt())
+                        }
                         .padding(bottom = bottomNavClearance + 6.dp),
                 )
             } else {
@@ -1037,6 +1120,10 @@ fun YunoApp() {
                     onDismiss = player::close,
                     showVideo = !showNowPlaying && !showFullscreen && !playerDock.coversMiniArt,
                     dock = activeDock,
+                    chromeBottomDrop = {
+                        val p = if (!wide && chromeScroll.collapseBottomBar) chromeScroll.collapseProgress else 0f
+                        p * floatingCollapseDropPx
+                    },
                 )
             }
         }

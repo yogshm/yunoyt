@@ -167,7 +167,12 @@ private fun PlayerSheetWindow(
     val composition = rememberCompositionContext()
     val currentContent by rememberUpdatedState(content)
     val dialog = remember(parentView, context) {
-        ComponentDialog(context, R.style.Theme_Yuno_PlayerSheet).apply {
+        object : ComponentDialog(context, R.style.Theme_Yuno_PlayerSheet) {
+            override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+                if (FullscreenVolumeKeys.dispatchKeyEvent(event)) return true
+                return super.dispatchKeyEvent(event)
+            }
+        }.apply {
             val window = window ?: error("Player sheet has no window")
             window.requestFeature(android.view.Window.FEATURE_NO_TITLE)
             window.setBackgroundDrawable(ColorDrawable(android.graphics.Color.TRANSPARENT))

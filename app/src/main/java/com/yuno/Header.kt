@@ -417,11 +417,18 @@ internal val LocalSearchChipsCompact = staticCompositionLocalOf { false }
 private val LocalTopChromeDrawing = staticCompositionLocalOf { false }
 
 @Composable
-internal fun TopChromeLayer(host: TopChromeHost, modifier: Modifier = Modifier) {
+internal fun TopChromeLayer(
+    host: TopChromeHost,
+    modifier: Modifier = Modifier,
+    interactive: Boolean = true,
+) {
     host.tick
     val top = host.entries.lastOrNull() ?: return
     Box(modifier) {
-        CompositionLocalProvider(LocalTopChromeDrawing provides true) {
+        CompositionLocalProvider(
+            LocalTopChromeDrawing provides true,
+            LocalChromeInteractive provides interactive,
+        ) {
             top.content?.invoke()
         }
     }

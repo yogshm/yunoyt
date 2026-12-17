@@ -1045,7 +1045,9 @@ fun FloatingMiniPlayer(
     modifier: Modifier = Modifier,
     showVideo: Boolean = true,
     dock: PlayerDock? = null,
+    chromeBottomDrop: () -> Float = { 0f },
 ) {
+    SideEffect { miniState.chromeBottomDrop = chromeBottomDrop }
     val c = MaterialTheme.colorScheme
     val item = state.current ?: return
     val density = LocalDensity.current
@@ -1092,7 +1094,7 @@ fun FloatingMiniPlayer(
             .offset {
                 IntOffset(
                     miniState.posX.value.roundToInt(),
-                    miniState.posY.value.roundToInt(),
+                    (miniState.posY.value + miniState.activeBottomDropPx()).roundToInt(),
                 )
             }
             .width(cardWidth)

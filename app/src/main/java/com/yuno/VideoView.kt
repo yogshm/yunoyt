@@ -1123,6 +1123,29 @@ fun FullscreenPlayer(state: PlayerState, onExit: () -> Unit) {
         playerProvider = { state.controller },
         isMuted = { state.muted },
     )
+    val fullscreenView = androidx.compose.ui.platform.LocalView.current
+    val pipController = LocalPictureInPicture.current
+    DisposableEffect(sliders, state, pipController, fullscreenView) {
+        val prev = FullscreenVolumeKeys.handler
+        val handler: (Int, Boolean) -> Boolean = { direction, isDown ->
+            val active = state.current != null && pipController?.active != true
+            if (!active) {
+                false
+            } else if (!isDown) {
+                true
+            } else {
+                sliders.stepVolumeByKey(direction) {
+                    fullscreenView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                }
+            }
+        }
+        FullscreenVolumeKeys.handler = handler
+        onDispose {
+            if (FullscreenVolumeKeys.handler === handler) {
+                FullscreenVolumeKeys.handler = prev
+            }
+        }
+    }
     val zoomState = rememberFullscreenZoomState(state)
     val screenW = LocalConfiguration.current.screenWidthDp.dp
     val targetPanelW = maxOf(340.dp, screenW * 0.42f).coerceAtMost(420.dp)
@@ -1156,7 +1179,7 @@ fun FullscreenPlayer(state: PlayerState, onExit: () -> Unit) {
                         .fillMaxSize()
                         .fullscreenGestures(
                             sliders = sliders,
-                            isLocked = { state.screenLocked || state.moreVideosOpen || sidePanelModalBlock },
+                            isLocked = { state.screenLocked || state.moreVideosOpen || sidePanelModalBlock || state.holdSpeedActive },
                             isZoomed = { zoomState.isZoomedForPan },
                             isPinching = { zoomState.pinching },
                             onPan = { zoomState.panBy(it) },
@@ -1166,6 +1189,9 @@ fun FullscreenPlayer(state: PlayerState, onExit: () -> Unit) {
                             onPull = { drag = it },
                             onSwipeDown = {
                                 if (!state.screenLocked && !state.moreVideosOpen && !sidePanelModalBlock) onExit()
+                            },
+                            onBoundaryHaptic = {
+                                fullscreenView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                             },
                         )
                         .then(
@@ -1177,7 +1203,7 @@ fun FullscreenPlayer(state: PlayerState, onExit: () -> Unit) {
                 )
                 if (!state.screenLocked && !state.moreVideosOpen) {
                     ZoomHudPill(zoomState, reduced, Modifier.align(Alignment.TopCenter))
-                    SliderLevel(sliders)
+                    BrightnessVolumeHud(sliders = sliders, valueProvider = { sliders.level })
                 }
                 if (state.screenLocked && lockPillVisible) {
                     ScreenLockedPill(
