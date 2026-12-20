@@ -37,6 +37,12 @@ jobs:
           else
             echo "::warning::RELEASE_KEYSTORE_BASE64 secret not set; APK signed with ephemeral debug key (cannot update over local release APK)."
           fi
+      - name: Check runner resources & free unused disk space
+        run: |
+          df -h
+          free -h
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          df -h
       - name: Compute build version
         run: |
           CI_CODE=$((10 + GITHUB_RUN_NUMBER))
@@ -44,17 +50,25 @@ jobs:
           echo "CI_CODE=$CI_CODE" >> "$GITHUB_ENV"
           echo "CI_VER=$CI_VER" >> "$GITHUB_ENV"
           echo "CI_TAG=v${CI_VER}" >> "$GITHUB_ENV"
-      - name: Assemble debug and release
+      - name: Assemble debug APK
+        run: |
+          chmod +x ./gradlew
+          ./gradlew assembleDebug \
+            -PyunoVersionCode="$CI_CODE" \
+            -PyunoVersionName="$CI_VER" \
+            -Dorg.gradle.jvmargs="-Xmx4096m -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8" \
+            --no-daemon --stacktrace --console=plain
+      - name: Assemble release APK
         env:
           RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
           RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
           RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
         run: |
-          chmod +x ./gradlew
-          ./gradlew assembleDebug assembleRelease \
+          ./gradlew assembleRelease \
             -PyunoVersionCode="$CI_CODE" \
             -PyunoVersionName="$CI_VER" \
-            --console=plain --quiet
+            -Dorg.gradle.jvmargs="-Xmx4096m -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8" \
+            --no-daemon --stacktrace --console=plain
       - name: Prepare release APK alias
         run: cp app/build/outputs/apk/release/app-release.apk app/build/outputs/apk/release/Yuno.apk
       - uses: actions/upload-artifact@v4
