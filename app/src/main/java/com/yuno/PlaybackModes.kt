@@ -350,6 +350,8 @@ object MusicAudioSettings {
     private const val KEY_ANIMATED_AMBIENT = "music_animated_ambient"
     private const val KEY_SHOW_LYRICS_PREVIEW = "music_show_lyrics_preview"
     private const val KEY_SHOW_TOTAL_DURATION = "music_show_total_duration"
+    private const val KEY_RECENT_QUERIES = "music_recent_queries"
+    private const val MAX_RECENT_QUERIES = 15
 
     val CROSSFADE_PRESETS = listOf(0, 2, 4, 6, 8, 12)
 
@@ -382,6 +384,9 @@ object MusicAudioSettings {
     private var _showTotalDuration by mutableStateOf(false)
     val showTotalDuration: Boolean get() = _showTotalDuration
 
+    private var _recentQueries by mutableStateOf<List<String>>(emptyList())
+    val recentQueries: List<String> get() = _recentQueries
+
     fun init(context: Context) {
         val sp = context.getSharedPreferences("playback", Context.MODE_PRIVATE)
         prefs = sp
@@ -395,6 +400,46 @@ object MusicAudioSettings {
         _animatedAmbientBackground = sp.getBoolean(KEY_ANIMATED_AMBIENT, true)
         _showLyricsPreview = sp.getBoolean(KEY_SHOW_LYRICS_PREVIEW, true)
         _showTotalDuration = sp.getBoolean(KEY_SHOW_TOTAL_DURATION, false)
+        _recentQueries = decodeRecentQueries(sp.getString(KEY_RECENT_QUERIES, null))
+    }
+
+    fun addRecentQuery(query: String) {
+        val clean = query.trim()
+        if (clean.isEmpty()) return
+        val next = listOf(clean) + _recentQueries.filterNot { it.equals(clean, ignoreCase = true) }
+        val capped = next.take(MAX_RECENT_QUERIES)
+        _recentQueries = capped
+        prefs?.edit()?.putString(KEY_RECENT_QUERIES, encodeRecentQueries(capped))?.apply()
+    }
+
+    fun removeRecentQuery(query: String) {
+        val clean = query.trim()
+        if (clean.isEmpty()) return
+        val next = _recentQueries.filterNot { it.equals(clean, ignoreCase = true) }
+        if (next.size == _recentQueries.size) return
+        _recentQueries = next
+        prefs?.edit()?.putString(KEY_RECENT_QUERIES, encodeRecentQueries(next))?.apply()
+    }
+
+    private fun decodeRecentQueries(raw: String?): List<String> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching {
+            val arr = org.json.JSONArray(raw)
+            buildList<String> {
+                for (i in 0 until arr.length()) {
+                    val q = arr.optString(i).trim()
+                    if (q.isNotEmpty() && none { it.equals(q, ignoreCase = true) }) {
+                        add(q)
+                    }
+                }
+            }.take(MAX_RECENT_QUERIES)
+        }.getOrDefault(emptyList())
+    }
+
+    private fun encodeRecentQueries(items: List<String>): String {
+        val arr = org.json.JSONArray()
+        items.forEach { arr.put(it) }
+        return arr.toString()
     }
 
     fun setArtworkStyle(style: MusicArtworkStyle) {
@@ -835,5 +880,98 @@ object AutoplayEngine {
         return valid.firstOrNull { it.id !in session && it.id !in history }
             ?: valid.firstOrNull { it.id !in session }
             ?: valid.firstOrNull()
+    }
+}
+
+enum class PreferredVideoCodec(val label: String, val subtitle: String) {
+    AUTO("Auto (Best Hardware)", "Prefers hardware AV1, then VP9, then H.264"),
+    AV1("AV1", "Up to ~30% smaller streams (falls back cleanly if unavailable)"),
+    VP9("VP9", "Wide compatibility up to 4K HDR"),
+    H264("H.264 / AVC", "Lowest decode latency on older devices"),
+}
+
+/**
+ * Hardware decoder probe (`MediaCodecList(REGULAR_CODECS)`) + preferred video codec setting
+ * stored in `"playback"` SharedPreferences (`preferred_video_codec`).
+ */
+object VideoCodecPreference {
+    private const val PREF_KEY = "preferred_video_codec"
+    private const val MIME_AV1 = "video/av01"
+    private const val MIME_VP9 = "video/x-vnd.on2.vp9"
+    private const val MIME_AVC = "video/avc"
+
+    private var prefs: SharedPreferences? = null
+
+    var mode by mutableStateOf(PreferredVideoCodec.AUTO)
+        private set
+
+    var hasHardwareAv1 by mutableStateOf(false)
+        private set
+    var hasHardwareVp9 by mutableStateOf(false)
+        private set
+    var hasHardwareAvc by mutableStateOf(true)
+        private set
+
+    var onChanged: (() -> Unit)? = null
+
+    fun init(context: Context) {
+        val sp = context.getSharedPreferences("playback", Context.MODE_PRIVATE)
+        prefs = sp
+        val raw = sp.getString(PREF_KEY, PreferredVideoCodec.AUTO.name)
+        mode = PreferredVideoCodec.entries.firstOrNull { it.name == raw } ?: PreferredVideoCodec.AUTO
+        detectHardwareCodecs()
+    }
+
+    fun set(next: PreferredVideoCodec) {
+        if (mode == next) return
+        mode = next
+        prefs?.edit()?.putString(PREF_KEY, next.name)?.apply()
+        onChanged?.invoke()
+    }
+
+    fun hardwareSummary(): String = when {
+        hasHardwareAv1 -> "Hardware AV1, VP9 & H.264 detected"
+        hasHardwareVp9 -> "Hardware VP9 & H.264 detected (no hardware AV1)"
+        else -> "Hardware H.264 detected"
+    }
+
+    fun resolvedMimePreferences(): Array<String> = when (mode) {
+        PreferredVideoCodec.AUTO -> when {
+            hasHardwareAv1 -> arrayOf(MIME_AV1, MIME_VP9, MIME_AVC)
+            hasHardwareVp9 -> arrayOf(MIME_VP9, MIME_AVC)
+            else -> arrayOf(MIME_AVC, MIME_VP9)
+        }
+        PreferredVideoCodec.AV1 -> arrayOf(MIME_AV1, MIME_VP9, MIME_AVC)
+        PreferredVideoCodec.VP9 -> arrayOf(MIME_VP9, MIME_AVC, MIME_AV1)
+        PreferredVideoCodec.H264 -> arrayOf(MIME_AVC, MIME_VP9)
+    }
+
+    private fun detectHardwareCodecs() {
+        var av1 = false
+        var vp9 = false
+        var avc = false
+        runCatching {
+            val list = android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS)
+            for (info in list.codecInfos) {
+                if (info.isEncoder) continue
+                val name = info.name.lowercase(Locale.ROOT)
+                val isSoft = if (android.os.Build.VERSION.SDK_INT >= 29) {
+                    info.isSoftwareOnly || !info.isHardwareAccelerated
+                } else {
+                    name.startsWith("omx.google.") || name.startsWith("c2.android.") || name.contains(".sw.")
+                }
+                if (isSoft) continue
+                for (type in info.supportedTypes) {
+                    when (type.lowercase(Locale.ROOT)) {
+                        MIME_AV1 -> av1 = true
+                        MIME_VP9 -> vp9 = true
+                        MIME_AVC -> avc = true
+                    }
+                }
+            }
+        }
+        hasHardwareAv1 = av1
+        hasHardwareVp9 = vp9
+        hasHardwareAvc = avc || true
     }
 }

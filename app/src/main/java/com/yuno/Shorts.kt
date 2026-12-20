@@ -389,6 +389,15 @@ class ShortsState(context: Context, private val scope: CoroutineScope) {
     /** How many shorts past this one get a player loading them; 1 once the device runs out of video decoders. */
     private var maxAhead = 2
     private val decoderFailures = HashMap<String, Int>()
+    private var lookaheadJob: Job? = null
+    private var lookaheadId: String? = null
+    private val lookaheadUpstream by lazy {
+        val client = Net.client.newBuilder().dns(com.yuno.engine.FastDns).build()
+        androidx.media3.datasource.DefaultDataSource.Factory(
+            app,
+            androidx.media3.datasource.okhttp.OkHttpDataSource.Factory(client).setUserAgent(Net.USER_AGENT),
+        )
+    }
     /** When the short on screen came on screen, and what was ready then (for the timing log). */
     private var onScreenAt = 0L
     private var readyWhenShown = ""
@@ -519,6 +528,9 @@ class ShortsState(context: Context, private val scope: CoroutineScope) {
         active = false
         loop?.cancel()
         loop = null
+        lookaheadJob?.cancel()
+        lookaheadJob = null
+        lookaheadId = null
         commentsOpen = false
         channelMenu = false
         covered = false
@@ -552,6 +564,33 @@ class ShortsState(context: Context, private val scope: CoroutineScope) {
             while (retired.isNotEmpty()) {
                 retired.removeAt(0).release()
                 delay(32)
+            }
+        }
+    }
+
+    private fun scheduleNextLookahead(nextId: String?) {
+        if (nextId.isNullOrBlank() || !active || !foreground || nextId in failed || ShortsBank.has(nextId)) {
+            lookaheadJob?.cancel()
+            lookaheadJob = null
+            lookaheadId = null
+            return
+        }
+        if (nextId == lookaheadId && lookaheadJob?.isActive == true) return
+        lookaheadJob?.cancel()
+        lookaheadId = nextId
+        lookaheadJob = scope.launch {
+            delay(350L)
+            runCatching {
+                val info = withContext(Dispatchers.IO) {
+                    BotCheck.withoutWaiting(nextId) { StreamCache.getOrLoad(nextId) }
+                }
+                val tracks = ShortsBank.tracks(info) ?: return@runCatching
+                com.yuno.engine.MediaCacheManager.precachePrefix(
+                    context = app,
+                    upstream = lookaheadUpstream,
+                    videoUrl = tracks.first.url,
+                    audioUrl = tracks.second.url,
+                )
             }
         }
     }
@@ -776,6 +815,7 @@ class ShortsState(context: Context, private val scope: CoroutineScope) {
         }
         // The bank may use the connection once what's playing and the previews don't need it.
         bankMay = started && previewBefore && (now == null || now.banked || now.loaded || now.lead >= LeadMs)
+        scheduleNextLookahead(if (started && nowOk) list.getOrNull(cur + 1)?.id else null)
         pool.forEach { it.noteLoaded() }
         if (cur >= list.size - 4) loadMore()
 

@@ -55,6 +55,7 @@ class FeedState(
      * on into the recommendation stream and keeps only videos not yet shown this session.
      */
     private val freshOnRefresh: Boolean = false,
+    private val onFirstPageLoaded: ((FeedPage) -> Unit)? = null,
     private val loader: suspend (next: String?) -> FeedPage,
 ) {
     var videos by mutableStateOf<List<VideoItem>>(emptyList())
@@ -107,6 +108,13 @@ class FeedState(
 
     fun ensureLoaded() { if (!loaded && !loading) refresh() }
 
+    /** Hydrates cold-start cards in <20ms before the live background refresh lands. */
+    fun seedSnapshot(snapshot: FeedPage) {
+        if (loaded || videos.isNotEmpty() || snapshot.videos.isEmpty()) return
+        videos = snapshot.videos
+        if (snapshot.chips.isNotEmpty()) chips = snapshot.chips
+    }
+
     /** The first page shown landed more than [ms] ago (false while nothing has). */
     fun olderThan(ms: Long) = landedAt != 0L && android.os.SystemClock.elapsedRealtime() - landedAt > ms
 
@@ -154,6 +162,7 @@ class FeedState(
                     if (pick == null) {
                         chips = it.chips
                         if (freshOnRefresh) it.videos.forEach { v -> shown += v.id }
+                        onFirstPageLoaded?.invoke(it)
                     }
                     // A continuation of a chosen filter often has no chip bar. Keep the one already shown.
                     if (pick == null || it.filters.isNotEmpty()) filters = it.filters
@@ -238,8 +247,16 @@ class FeedState(
  */
 @Stable
 class LibraryData(scope: CoroutineScope, context: Context) {
-    val home = FeedState(scope, prefetchTop = 2, freshOnRefresh = true) { next ->
+    private val appContext = context.applicationContext
+    val home = FeedState(
+        scope = scope,
+        prefetchTop = 2,
+        freshOnRefresh = true,
+        onFirstPageLoaded = { page -> com.yuno.engine.FeedDiskCache.saveHomeSnapshot(appContext, page) },
+    ) { next ->
         if (Account.signedIn) InnerTube.home(next) else InnerTube.guestHome(next)
+    }.apply {
+        com.yuno.engine.FeedDiskCache.loadHomeSnapshot(appContext)?.let(::seedSnapshot)
     }
     private val categories = mutableMapOf<String, FeedState>()
 
@@ -333,6 +350,7 @@ class LibraryData(scope: CoroutineScope, context: Context) {
         channelsJob?.cancel(); channelsJob = null; subscriptionsShown = false
         channels = emptyList(); playlists = emptyList()
         prefs.edit().remove(KEY_CHANNELS).apply()
+        com.yuno.engine.FeedDiskCache.clearSnapshots(appContext)
     }
 
     private fun readChannels(): List<ChannelRef> = runCatching {

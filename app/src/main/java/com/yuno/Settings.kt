@@ -6,11 +6,14 @@ import android.content.pm.verify.domain.DomainVerificationManager
 import android.content.pm.verify.domain.DomainVerificationUserState
 import android.net.Uri
 import android.os.Build
+import android.widget.Toast
 import androidx.annotation.StringRes
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -34,7 +37,11 @@ import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.ClosedCaption
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.HighQuality
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.MusicNote
@@ -43,14 +50,22 @@ import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.SystemUpdateAlt
 import androidx.compose.material.icons.rounded.Translate
+import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material.icons.rounded.ZoomOutMap
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.window.Dialog
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.ui.text.font.FontWeight
@@ -70,6 +85,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -90,6 +106,7 @@ import kotlinx.coroutines.withContext
  */
 enum class SettingsPage(@StringRes val titleRes: Int, val icon: ImageVector) {
     Playback(R.string.settings_playback, SfIcons.PlayCircle),
+    Storage(R.string.settings_storage, Icons.Rounded.Storage),
     Captions(R.string.captions_title, Icons.Rounded.ClosedCaption),
     SponsorBlock(R.string.settings_sponsorblock, SfIcons.FastForward),
     Shorts(R.string.ui_shorts, SfIcons.Shorts),
@@ -100,7 +117,7 @@ enum class SettingsPage(@StringRes val titleRes: Int, val icon: ImageVector) {
     Account(R.string.settings_account, SfIcons.Person),
 }
 
-private const val SourceUrl = "https://github.com/danielkanan/Yuno"
+private const val SourceUrl = com.yuno.update.UpdateConfig.REPO_HTML_URL
 
 
 @Composable
@@ -179,6 +196,7 @@ private fun MainPage(
     // A query lays the matching rows out here, on the main page.
     if (searching) {
         PlaybackBody(player, search)
+        StorageBody(player, search)
         CaptionsBody(search)
         SponsorBlockBody(search)
         ShortsBody(search)
@@ -208,6 +226,7 @@ private fun PageBody(
     val search = SettingsSearch("", inPage = true)
     when (page) {
         SettingsPage.Playback -> PlaybackBody(player, search)
+        SettingsPage.Storage -> StorageBody(player, search)
         SettingsPage.Captions -> CaptionsBody(search)
         SettingsPage.SponsorBlock -> SponsorBlockBody(search)
         SettingsPage.Shorts -> ShortsBody(search)
@@ -361,8 +380,496 @@ private fun PlaybackBody(player: PlayerState, search: SettingsSearch) {
                 com.yuno.engine.SabrCache.invalidateAll()
             }
         }
+        val codecModes = PreferredVideoCodec.entries
+        val currentCodec = VideoCodecPreference.mode
+        val codecTitle = "Preferred video codec"
+        val codecLine = "${currentCodec.label} · ${VideoCodecPreference.hardwareSummary()}"
+        row(codecTitle, codecLine, "codec", "av1", "vp9", "h264", "hardware", "video") {
+            ChoiceRow(
+                icon = Icons.Rounded.HighQuality,
+                title = codecTitle,
+                subtitle = codecLine,
+                options = codecModes.map { it.label },
+                selectedIndex = codecModes.indexOf(currentCodec).coerceAtLeast(0),
+            ) {
+                VideoCodecPreference.set(codecModes[it])
+            }
+        }
+        val dnsModes = com.yuno.engine.DnsResolverMode.entries
+        val currentDns = com.yuno.engine.FastDns.mode
+        val dnsTitle = "DNS resolver"
+        val dnsLine = "${currentDns.label} · Faster CDN lookup with automatic System fallback"
+        row(dnsTitle, dnsLine, "dns", "doh", "cloudflare", "quad9", "network", "1.1.1.1") {
+            ChoiceRow(
+                icon = Icons.Rounded.Dns,
+                title = dnsTitle,
+                subtitle = currentDns.label,
+                options = dnsModes.map { it.label },
+                selectedIndex = dnsModes.indexOf(currentDns).coerceAtLeast(0),
+            ) {
+                com.yuno.engine.FastDns.setMode(dnsModes[it])
+            }
+        }
         DefaultLinksRow(player, search)
         MusicAudioSettingsGroup(search)
+    }
+}
+
+@Composable
+private fun StorageBody(player: PlayerState, search: SettingsSearch) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var stats by remember { mutableStateOf(com.yuno.engine.CacheUsageStats()) }
+    var lowStorage by remember { mutableStateOf(false) }
+    var clearingBucket by remember { mutableStateOf<String?>(null) }
+    var confirmClearAll by remember { mutableStateOf(false) }
+
+    val crimson = Color(0xFFFF1F42)
+    val blue = Color(0xFF3B82F6)
+    val emerald = Color(0xFF10B981)
+
+    fun refreshUsage() {
+        scope.launch {
+            val (nextStats, isLow) = withContext(Dispatchers.IO) {
+                com.yuno.engine.CacheCleaner.measureCacheUsage(context) to
+                    com.yuno.engine.MediaCacheManager.isLowStorage(context)
+            }
+            stats = nextStats
+            lowStorage = isLow
+        }
+    }
+
+    LaunchedEffect(Unit) { refreshUsage() }
+
+    val showSection = search.inPage || search.matches(
+        stringResource(R.string.settings_storage),
+        "storage", "cache", "clear", "media", "video", "audio", "thumbnail",
+        "thumbnails", "feed", "network", "dns", "route", "limit", "free", "mb",
+    )
+    if (!showSection) return
+
+    val totalBytes = stats.totalBytes
+    val totalFormatted = com.yuno.engine.CacheCleaner.formatBytes(totalBytes)
+    val limitOptions = com.yuno.engine.MediaCacheManager.LIMIT_OPTIONS_MB
+    val currentLimit = com.yuno.engine.MediaCacheManager.limitMb
+    val limitHelper = if (lowStorage) {
+        "Automatically shrinks on low-storage devices (clamped to 50 MB)"
+    } else {
+        "Automatically shrinks on low-storage devices"
+    }
+    val anyClearing = clearingBucket != null
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = GROUP_INSET),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        if (!search.inPage) {
+            Text(
+                text = stringResource(R.string.settings_storage).uppercase(java.util.Locale.ROOT),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 4.dp, top = 12.dp),
+            )
+        }
+
+        // Live Storage Summary Header Card (AMOLED dark surface + segmented split bar).
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            color = Color(0xFF0E0E13),
+            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.10f)),
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.Bottom,
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "Cache usage",
+                            color = Color.White.copy(alpha = 0.65f),
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                        Text(
+                            text = "$totalFormatted used",
+                            color = Color.White,
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                    Text(
+                        text = "Temporary only",
+                        color = Color.White.copy(alpha = 0.48f),
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                }
+
+                // Segmented horizontal usage bar.
+                val barDenominator = totalBytes.coerceAtLeast(1L).toFloat()
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(8.dp)
+                        .clip(CircleShape)
+                        .background(Color.White.copy(alpha = 0.10f)),
+                ) {
+                    if (totalBytes > 0L) {
+                        val mFrac = (stats.mediaBytes / barDenominator).coerceIn(0f, 1f)
+                        val tFrac = (stats.thumbnailBytes / barDenominator).coerceIn(0f, 1f)
+                        val fFrac = (stats.feedAndTempBytes / barDenominator).coerceIn(0f, 1f)
+                        if (mFrac > 0f) Box(Modifier.weight(mFrac).height(8.dp).background(crimson))
+                        if (tFrac > 0f) Box(Modifier.weight(tFrac).height(8.dp).background(blue))
+                        if (fFrac > 0f) Box(Modifier.weight(fFrac).height(8.dp).background(emerald))
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    CacheLegendChip(crimson, "Media", com.yuno.engine.CacheCleaner.formatBytes(stats.mediaBytes))
+                    CacheLegendChip(blue, "Thumbnails", com.yuno.engine.CacheCleaner.formatBytes(stats.thumbnailBytes))
+                    CacheLegendChip(emerald, "Feeds/Other", com.yuno.engine.CacheCleaner.formatBytes(stats.feedAndTempBytes))
+                }
+            }
+        }
+
+        // Auto Cache Limit Selector ("playback" SharedPreferences).
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            color = Color(0xFF0E0E13),
+            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.10f)),
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Storage,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(22.dp),
+                    )
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = "Video & audio cache limit",
+                            color = Color.White,
+                            style = MaterialTheme.typography.bodyLarge,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = limitHelper,
+                            color = Color.White.copy(alpha = 0.62f),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+                SegmentedControl(
+                    options = limitOptions.map { "$it MB" },
+                    selectedIndex = limitOptions.indexOf(currentLimit).coerceAtLeast(0),
+                    onSelect = { idx ->
+                        com.yuno.engine.MediaCacheManager.setLimitMb(context, limitOptions[idx])
+                        refreshUsage()
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+
+        // Granular Clear Rows.
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            color = Color(0xFF0E0E13),
+            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.10f)),
+        ) {
+            Column(Modifier.fillMaxWidth()) {
+                CacheClearRow(
+                    icon = Icons.Rounded.VideoLibrary,
+                    dotColor = crimson,
+                    title = "Video & audio cache",
+                    sizeLabel = com.yuno.engine.CacheCleaner.formatBytes(stats.mediaBytes),
+                    subtitle = "Cached YouTube video, Shorts & song segments",
+                    clearing = clearingBucket == "media",
+                    enabled = !anyClearing,
+                ) {
+                    clearingBucket = "media"
+                    scope.launch {
+                        com.yuno.engine.CacheCleaner.clearMediaCache(context)
+                        clearingBucket = null
+                        refreshUsage()
+                        Toast.makeText(context, "Video & audio cache cleared", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                RowDivider()
+                CacheClearRow(
+                    icon = Icons.Rounded.Image,
+                    dotColor = blue,
+                    title = "Thumbnails & cover art",
+                    sizeLabel = com.yuno.engine.CacheCleaner.formatBytes(stats.thumbnailBytes),
+                    subtitle = "Cached video thumbnails & album covers (100 MB max)",
+                    clearing = clearingBucket == "thumbs",
+                    enabled = !anyClearing,
+                ) {
+                    clearingBucket = "thumbs"
+                    scope.launch {
+                        com.yuno.engine.CacheCleaner.clearThumbnailCache(context)
+                        clearingBucket = null
+                        refreshUsage()
+                        Toast.makeText(context, "Thumbnail cache cleared", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                RowDivider()
+                CacheClearRow(
+                    icon = Icons.Rounded.Dns,
+                    dotColor = emerald,
+                    title = "Feed & network cache",
+                    sizeLabel = com.yuno.engine.CacheCleaner.formatBytes(stats.feedAndTempBytes),
+                    subtitle = "Home/Music snapshots, DNS & playback route cache",
+                    clearing = clearingBucket == "feed",
+                    enabled = !anyClearing,
+                ) {
+                    clearingBucket = "feed"
+                    scope.launch {
+                        com.yuno.engine.CacheCleaner.clearFeedAndNetworkCache(context)
+                        clearingBucket = null
+                        refreshUsage()
+                        Toast.makeText(context, "Feed & network cache cleared", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }
+
+        // Primary 1-tap "Clear all cache" Button.
+        Button(
+            onClick = { if (!anyClearing) confirmClearAll = true },
+            enabled = !anyClearing,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(50.dp),
+            shape = RoundedCornerShape(14.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = crimson,
+                contentColor = Color.White,
+                disabledContainerColor = crimson.copy(alpha = 0.45f),
+                disabledContentColor = Color.White.copy(alpha = 0.8f),
+            ),
+        ) {
+            if (clearingBucket == "all") {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    color = Color.White,
+                    strokeWidth = 2.dp,
+                )
+                Spacer(Modifier.width(10.dp))
+                Text("Clearing cache…", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+            } else {
+                Icon(
+                    imageVector = Icons.Rounded.DeleteSweep,
+                    contentDescription = null,
+                    modifier = Modifier.size(20.dp),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text("Clear all cache", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+            }
+        }
+
+        Text(
+            text = "Never clears your signed-in Google account, watch history, playlists, equalizer presets, or settings.",
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.padding(horizontal = 4.dp),
+        )
+    }
+
+    if (confirmClearAll) {
+        Dialog(onDismissRequest = { confirmClearAll = false }) {
+            Surface(
+                shape = RoundedCornerShape(22.dp),
+                color = Color(0xFF0E0E13),
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+            ) {
+                Column(
+                    modifier = Modifier.padding(22.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Text(
+                        text = "Clear GYTube cache?",
+                        color = Color.White,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = "Frees up to $totalFormatted of temporary video, thumbnail, and feed cache. Your YouTube account, watch history, playlists, and settings will NOT be affected.",
+                        color = Color.White.copy(alpha = 0.80f),
+                        fontSize = 14.sp,
+                        lineHeight = 20.sp,
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp),
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        TextButton(onClick = { confirmClearAll = false }) {
+                            Text("Cancel", color = Color.White.copy(alpha = 0.78f))
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Button(
+                            onClick = {
+                                confirmClearAll = false
+                                clearingBucket = "all"
+                                scope.launch {
+                                    val freedBytes = com.yuno.engine.CacheCleaner.clearAllCaches(context)
+                                    val freedLabel = com.yuno.engine.CacheCleaner.formatBytes(freedBytes)
+                                    clearingBucket = null
+                                    refreshUsage()
+                                    val msg = "Cleared $freedLabel of cache"
+                                    player.actionMessage = msg
+                                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = crimson,
+                                contentColor = Color.White,
+                            ),
+                        ) {
+                            Text("Clear cache", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CacheLegendChip(color: Color, label: String, value: String) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Box(
+                Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(color),
+            )
+            Text(
+                text = label,
+                color = Color.White.copy(alpha = 0.65f),
+                style = MaterialTheme.typography.labelSmall,
+            )
+        }
+        Text(
+            text = value,
+            color = Color.White,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.SemiBold,
+        )
+    }
+}
+
+@Composable
+private fun CacheClearRow(
+    icon: ImageVector,
+    dotColor: Color,
+    title: String,
+    sizeLabel: String,
+    subtitle: String,
+    clearing: Boolean,
+    enabled: Boolean,
+    onClear: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(dotColor.copy(alpha = 0.16f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = dotColor,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = title,
+                    color = Color.White,
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                Text(
+                    text = sizeLabel,
+                    color = dotColor,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                )
+            }
+            Text(
+                text = subtitle,
+                color = Color.White.copy(alpha = 0.62f),
+                style = MaterialTheme.typography.bodySmall,
+                maxLines = 2,
+            )
+        }
+        Spacer(Modifier.width(10.dp))
+        Box(
+            modifier = Modifier
+                .clip(CircleShape)
+                .background(Color.White.copy(alpha = if (enabled) 0.11f else 0.05f))
+                .border(1.dp, Color.White.copy(alpha = 0.12f), CircleShape)
+                .clickable(enabled = enabled, onClick = onClear)
+                .padding(horizontal = 14.dp, vertical = 7.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (clearing) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(14.dp),
+                    color = Color.White,
+                    strokeWidth = 1.8.dp,
+                )
+            } else {
+                Text(
+                    text = "Clear",
+                    color = Color.White.copy(alpha = if (enabled) 0.94f else 0.45f),
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
     }
 }
 
@@ -798,15 +1305,85 @@ private fun NotificationsBody(player: PlayerState, search: SettingsSearch) {
 @Composable
 private fun AboutBody(player: PlayerState, search: SettingsSearch) {
     val context = LocalContext.current
-    var whatsNew by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val shareTitle = stringResource(R.string.settings_crash_share)
+    val updateState by com.yuno.update.AppUpdater.uiState.collectAsState()
+    val autoCheck by com.yuno.update.AppUpdater.autoCheckEnabled.collectAsState()
+
     SearchableSettingsGroup(search, header = stringResource(R.string.settings_about)) {
-        val versionTitle = "GYTube " + stringResource(R.string.settings_version, BuildConfig.VERSION_NAME)
-        row(versionTitle, updateStatus(), "update") {
-            SettingsRow(icon = Icons.Rounded.SystemUpdateAlt, title = versionTitle, subtitle = updateStatus(), onClick = {
-                if (AppUpdate.available != null) whatsNew = true else AppUpdate.checkNow()
-            })
+        val versionTitle = "GYTube v${BuildConfig.VERSION_NAME}"
+        val buildLine = "Build ${BuildConfig.VERSION_CODE}"
+        row(versionTitle, buildLine, "version", "build") {
+            SettingsRow(
+                icon = Icons.Rounded.Info,
+                title = versionTitle,
+                subtitle = buildLine,
+                showChevron = false,
+            )
+        }
+        val autoCheckTitle = "Auto-check for updates"
+        val autoCheckLine = "Check GitHub releases every 12 hours on launch"
+        row(autoCheckTitle, autoCheckLine, "update", "auto", "github") {
+            ToggleRow(
+                icon = Icons.Rounded.SystemUpdateAlt,
+                title = autoCheckTitle,
+                subtitle = autoCheckLine,
+                checked = autoCheck,
+            ) { com.yuno.update.AppUpdater.setAutoCheckEnabled(it) }
+        }
+        val checkTitle = "Check for updates"
+        val availableInfo = when (val st = updateState) {
+            is com.yuno.update.UpdateUiState.Available -> st.info
+            is com.yuno.update.UpdateUiState.Downloading -> st.info
+            is com.yuno.update.UpdateUiState.Verifying -> st.info
+            is com.yuno.update.UpdateUiState.Installing -> st.info
+            is com.yuno.update.UpdateUiState.PermissionRequired -> st.info
+            is com.yuno.update.UpdateUiState.Error -> st.info
+            else -> null
+        }
+        val checkSubtitle = when (val st = updateState) {
+            is com.yuno.update.UpdateUiState.Checking -> "Checking GitHub releases…"
+            is com.yuno.update.UpdateUiState.UpToDate -> st.message ?: "You're on the latest version"
+            is com.yuno.update.UpdateUiState.Available -> "Update available (v${st.info.version}) · tap to update"
+            is com.yuno.update.UpdateUiState.Downloading -> "Downloading ${(st.progress * 100f).toInt()}%…"
+            is com.yuno.update.UpdateUiState.Verifying -> "Verifying APK package…"
+            is com.yuno.update.UpdateUiState.Installing -> "Installing update…"
+            is com.yuno.update.UpdateUiState.PermissionRequired -> "Permission required · tap to continue"
+            is com.yuno.update.UpdateUiState.Error -> st.message
+            is com.yuno.update.UpdateUiState.Idle -> "Tap to check yogshm/yunoyt"
+        }
+        row(checkTitle, checkSubtitle, "update", "check", "latest", "github") {
+            SettingsRow(
+                icon = Icons.Rounded.SystemUpdateAlt,
+                title = checkTitle,
+                subtitle = checkSubtitle,
+                enabled = updateState !is com.yuno.update.UpdateUiState.Checking,
+                trailing = availableInfo?.let { info ->
+                    {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(Color(0xFFFF1F42))
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                        ) {
+                            Text(
+                                text = "Update available (v${info.version})",
+                                color = Color.White,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                },
+                onClick = {
+                    if (availableInfo != null) {
+                        com.yuno.update.AppUpdater.openDialog()
+                    } else {
+                        com.yuno.update.AppUpdater.checkManually()
+                    }
+                },
+            )
         }
         val crashTitle = stringResource(R.string.settings_crash_title)
         val crashLine = stringResource(if (CrashLog.newest > 0L) R.string.settings_crash_saved else R.string.settings_crash_none)
@@ -830,7 +1407,6 @@ private fun AboutBody(player: PlayerState, search: SettingsSearch) {
             })
         }
     }
-    if (whatsNew) AppUpdate.available?.let { WhatsNewSheet(it, onDismiss = { whatsNew = false }) }
 }
 
 @Composable
@@ -964,10 +1540,6 @@ private fun phoneLanguageLabel(): String {
         ?: phone.getDisplayLanguage(phone).replaceFirstChar { it.titlecase(phone) }
     return stringResource(R.string.language_phone_named, name)
 }
-
-@Composable
-private fun updateStatus(): String = AppUpdate.available?.let { stringResource(R.string.settings_update_available, it.version) }
-    ?: stringResource(if (AppUpdate.checking) R.string.settings_checking else R.string.settings_up_to_date)
 
 private fun android.content.Context.openOrSay(intent: Intent, onMessage: (String) -> Unit) {
     try {

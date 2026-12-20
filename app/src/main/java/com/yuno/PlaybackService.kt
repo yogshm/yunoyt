@@ -86,51 +86,49 @@ class PlaybackService : MediaSessionService() {
             .build()
         // The video renderer runs on AvSync's clock offset (TextureView lip sync).
         val sources = YouTubeMediaSourceFactory(this, bandwidthMeter)
-        val hasHwAv1 = runCatching {
-            MediaCodecUtil.getDecoderInfos(MimeTypes.VIDEO_AV1, false, false).any { it.hardwareAccelerated }
-        }.getOrDefault(false)
         val loadControl = DefaultLoadControl.Builder()
             .setAllocator(DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE))
             .setTargetBufferBytes(64 * 1024 * 1024)
             .setBufferDurationsMs(
-                /* minBufferMs = */ 30_000,
+                /* minBufferMs = */ 15_000,
                 /* maxBufferMs = */ 60_000,
-                /* bufferForPlaybackMs = */ 1_000,
-                /* bufferForPlaybackAfterRebufferMs = */ 2_000,
+                /* bufferForPlaybackMs = */ 500,
+                /* bufferForPlaybackAfterRebufferMs = */ 1_500,
             )
             .setPrioritizeTimeOverSizeThresholds(false)
             .setBackBuffer(180_000, /* retainBackBufferFromKeyframe = */ true)
             .build()
+        val trackSelector = DefaultTrackSelector(
+            this,
+            AdaptiveTrackSelection.Factory(
+                /* minDurationForQualityIncreaseMs = */ 2_000,
+                /* maxDurationForQualityDecreaseMs = */ 25_000,
+                /* minDurationToRetainAfterDiscardMs = */ 25_000,
+                /* bandwidthFraction = */ 0.75f,
+            ),
+        ).apply {
+            // YouTube's 60 fps HD rungs can need a different decoder configuration
+            // than the 30 fps SD rungs; by default the player then drops them from
+            // the adaptive set and Auto is stuck at 480p. Allow switching across them.
+            setParameters(
+                buildUponParameters()
+                    .setAllowVideoMixedDecoderSupportAdaptiveness(true)
+                    .setAllowVideoNonSeamlessAdaptiveness(true)
+                    .setPreferredVideoMimeTypes(*VideoCodecPreference.resolvedMimePreferences()),
+            )
+        }
+        VideoCodecPreference.onChanged = {
+            trackSelector.setParameters(
+                trackSelector.buildUponParameters()
+                    .setPreferredVideoMimeTypes(*VideoCodecPreference.resolvedMimePreferences()),
+            )
+        }
         val player = ExoPlayer.Builder(this, SyncedRenderersFactory(this))
             .setMediaSourceFactory(sources)
             .setBandwidthMeter(bandwidthMeter)
             // Auto quality climbs after 2 s of buffer instead of the default 10 s, so a
             // video that starts low reaches HD within a few seconds (YouTube-like).
-            .setTrackSelector(
-                DefaultTrackSelector(
-                    this,
-                    AdaptiveTrackSelection.Factory(
-                        /* minDurationForQualityIncreaseMs = */ 2_000,
-                        /* maxDurationForQualityDecreaseMs = */ 25_000,
-                        /* minDurationToRetainAfterDiscardMs = */ 25_000,
-                        /* bandwidthFraction = */ 0.75f,
-                    ),
-                ).apply {
-                    // YouTube's 60 fps HD rungs can need a different decoder configuration
-                    // than the 30 fps SD rungs; by default the player then drops them from
-                    // the adaptive set and Auto is stuck at 480p. Allow switching across them.
-                    setParameters(
-                        buildUponParameters()
-                            .setAllowVideoMixedDecoderSupportAdaptiveness(true)
-                            .setAllowVideoNonSeamlessAdaptiveness(true)
-                            .apply {
-                                if (!hasHwAv1) {
-                                    setPreferredVideoMimeTypes(MimeTypes.VIDEO_VP9, MimeTypes.VIDEO_H264)
-                                }
-                            },
-                    )
-                },
-            )
+            .setTrackSelector(trackSelector)
             .setLoadControl(loadControl)
             .setAudioAttributes(
                 AudioAttributes.Builder()
@@ -325,6 +323,7 @@ class PlaybackService : MediaSessionService() {
         com.yuno.music.MusicSeamlessEngine.onLookaheadReady = null
         SleepTimer.onChanged = null
         AutoplayEnabled.onChanged = null
+        VideoCodecPreference.onChanged = null
         QueueManager.onQueueChanged = null
         QueueManager.onRepeatModeChanged = null
         audioEffectsListener = null
@@ -740,8 +739,9 @@ private class MemoryBudgetLoadControl(
     private val budgetBytes: Long = context.getSystemService(ActivityManager::class.java)
         .largeMemoryClass * 1024L * 1024L * 60 / 100,
     private val inner: DefaultLoadControl = DefaultLoadControl.Builder()
-        .setBufferDurationsMs(MIN_AHEAD_MS, Int.MAX_VALUE, 1_000, 2_000)
+        .setBufferDurationsMs(MIN_AHEAD_MS, Int.MAX_VALUE, 500, 1_500)
         .setBackBuffer(BACK_BUFFER_MS, /* retainBackBufferFromKeyframe = */ true)
+        .setPrioritizeTimeOverSizeThresholds(false)
         .setTargetBufferBytes(budgetBytes.toInt())
         .build(),
 ) : LoadControl {
@@ -878,10 +878,13 @@ internal class YouTubeMediaSourceFactory(
     // Dedicated HTTP/1.1 client for Media3 playback (isolated from Net.kt) prevents HTTP/2 head-of-line stalling
     // when streaming parallel 1080p/4K video and audio segments on high-speed Wi-Fi/5G.
     private val playbackClient = Net.client.newBuilder()
+        .dns(com.yuno.engine.FastDns)
         .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
         .connectionPool(okhttp3.ConnectionPool(12, 5, java.util.concurrent.TimeUnit.MINUTES))
         .dispatcher(okhttp3.Dispatcher().apply { maxRequestsPerHost = 12 })
-        .build()
+        .build().also { client ->
+            com.yuno.engine.FastDns.warmPlaybackPool(client)
+        }
     // Uncached, non-redirecting HTTP/1.1 transport dedicated to stateful SABR POST responses.
     private val sabrClient = playbackClient.newBuilder()
         .followRedirects(false)
@@ -892,10 +895,12 @@ internal class YouTubeMediaSourceFactory(
         .callTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
         .build()
     private val activeRoutes = java.util.concurrent.ConcurrentHashMap<String, com.yuno.engine.PlaybackRoute>()
-    private val dataSourceFactory: DataSource.Factory = DefaultDataSource.Factory(
+    private val upstreamDataSourceFactory: DataSource.Factory = DefaultDataSource.Factory(
         appContext,
         OkHttpDataSource.Factory(playbackClient).setUserAgent(Net.USER_AGENT),
     )
+    private val dataSourceFactory: DataSource.Factory =
+        com.yuno.engine.MediaCacheManager.wrapFactory(appContext, upstreamDataSourceFactory)
     private val fallback = DefaultMediaSourceFactory(dataSourceFactory)
 
     fun isSabrActive(videoId: String?): Boolean =
@@ -1012,15 +1017,15 @@ internal class YouTubeMediaSourceFactory(
         return DashMediaSource.Factory(dataSourceFactory).createMediaSource(manifest, mediaItem)
     }
 
-    /** MeeTube's live route: the DASH manifest URL, refreshed by their live parser. */
+    /** MeeTube's live route: the DASH manifest URL, refreshed by their live parser (never cached to disk). */
     private fun liveDash(url: String, mediaItem: MediaItem): MediaSource =
-        DashMediaSource.Factory(DefaultDashChunkSource.Factory(dataSourceFactory), dataSourceFactory)
+        DashMediaSource.Factory(DefaultDashChunkSource.Factory(upstreamDataSourceFactory), upstreamDataSourceFactory)
             .setManifestParser(LiveDashManifestParser())
             .createMediaSource(mediaItem.buildUpon().setUri(url).setMimeType(MimeTypes.APPLICATION_MPD).build())
 
-    /** The HLS playlist, used when the live answer has no DASH url. */
+    /** The HLS playlist, used when the live answer has no DASH url (never cached to disk). */
     private fun liveHls(url: String, mediaItem: MediaItem): MediaSource =
-        HlsMediaSource.Factory(dataSourceFactory)
+        HlsMediaSource.Factory(upstreamDataSourceFactory)
             .setAllowChunklessPreparation(true)
             .createMediaSource(mediaItem.buildUpon().setUri(url).setMimeType(MimeTypes.APPLICATION_M3U8).build())
 

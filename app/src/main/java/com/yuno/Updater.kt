@@ -40,6 +40,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -482,10 +483,16 @@ class UpdateReceiver : BroadcastReceiver() {
  */
 @Composable
 fun UpdateAction() {
-    val release = AppUpdate.available ?: return
+    val updaterState by com.yuno.update.AppUpdater.uiState.collectAsState()
+    val hasActionableUpdate = updaterState is com.yuno.update.UpdateUiState.Available ||
+        updaterState is com.yuno.update.UpdateUiState.Downloading ||
+        updaterState is com.yuno.update.UpdateUiState.Verifying ||
+        updaterState is com.yuno.update.UpdateUiState.Installing ||
+        updaterState is com.yuno.update.UpdateUiState.PermissionRequired
+    if (!hasActionableUpdate) return
+
     val c = MaterialTheme.colorScheme
-    val phase = AppUpdate.phase
-    var sheet by remember { mutableStateOf(false) }
+    val progress = (updaterState as? com.yuno.update.UpdateUiState.Downloading)?.progress ?: 0f
     val appear = remember { Animatable(if (AppUpdate.announced) 1f else 0f) }
     LaunchedEffect(Unit) {
         AppUpdate.announced = true
@@ -499,14 +506,14 @@ fun UpdateAction() {
                 scaleX = 0.6f + 0.4f * v
                 scaleY = 0.6f + 0.4f * v
             }
-            .pressable { sheet = true }
+            .pressable { com.yuno.update.AppUpdater.openDialog() }
             .height(44.dp)
             .widthIn(min = 104.dp)
             .clip(CircleShape)
             .background(c.primary)
             .drawBehind {
-                if (phase == AppUpdate.Phase.Downloading) {
-                    drawRect(c.onPrimary.copy(alpha = 0.22f), size = Size(size.width * AppUpdate.progress, size.height))
+                if (updaterState is com.yuno.update.UpdateUiState.Downloading) {
+                    drawRect(c.onPrimary.copy(alpha = 0.22f), size = Size(size.width * progress, size.height))
                 }
             },
         contentAlignment = Alignment.Center,
@@ -517,17 +524,19 @@ fun UpdateAction() {
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Icon(
-                if (phase == AppUpdate.Phase.Failed) Icons.Rounded.Refresh else Icons.Rounded.SystemUpdateAlt,
+                Icons.Rounded.SystemUpdateAlt,
                 contentDescription = null,
                 tint = c.onPrimary,
                 modifier = Modifier.size(20.dp),
             )
             Text(
-                when (phase) {
-                    AppUpdate.Phase.Ready -> stringResource(R.string.app_update_pill)
-                    AppUpdate.Phase.Downloading -> stringResource(R.string.app_update_percent, (AppUpdate.progress * 100).toInt().toString())
-                    AppUpdate.Phase.Installing -> stringResource(R.string.app_update_pill_installing)
-                    AppUpdate.Phase.Failed -> stringResource(R.string.app_update_pill_retry)
+                when (updaterState) {
+                    is com.yuno.update.UpdateUiState.Downloading ->
+                        stringResource(R.string.app_update_percent, (progress * 100).toInt().toString())
+                    is com.yuno.update.UpdateUiState.Verifying,
+                    is com.yuno.update.UpdateUiState.Installing ->
+                        stringResource(R.string.app_update_pill_installing)
+                    else -> stringResource(R.string.app_update_pill)
                 },
                 color = c.onPrimary,
                 fontFamily = RoundedHeavy,
@@ -537,7 +546,6 @@ fun UpdateAction() {
             )
         }
     }
-    if (sheet) WhatsNewSheet(release, onDismiss = { sheet = false })
 }
 
 /**

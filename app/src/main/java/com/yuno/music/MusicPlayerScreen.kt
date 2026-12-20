@@ -242,11 +242,14 @@ fun MusicPlayerScreen(
         scope.launch { drawerFraction.animateTo(0f, spring(dampingRatio = 0.85f, stiffness = 460f)) }
     }
 
-    LaunchedEffect(item.id) {
+    val needsLyrics = MusicAudioSettings.showLyricsPreview ||
+        showLyrics ||
+        (drawerExpanded && drawerTab == MusicDrawerTab.LYRICS)
+    LaunchedEffect(item.id, needsLyrics) {
         val cached = LyricsRepository.cached(item.id)
         if (cached != null) {
             previewLines = cached.lines
-        } else {
+        } else if (needsLyrics) {
             val loaded = LyricsRepository.getLyrics(
                 videoId = item.id,
                 title = item.title,

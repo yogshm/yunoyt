@@ -10,6 +10,7 @@
     <string name="settings_group_look">Look &amp; language</string>
     <!-- Category names. -->
     <string name="settings_playback">Playback</string>
+    <string name="settings_storage">Storage &amp; Cache</string>
     <string name="settings_notifications">Notifications</string>
     <string name="settings_account">Account</string>
     <string name="settings_about">About</string>

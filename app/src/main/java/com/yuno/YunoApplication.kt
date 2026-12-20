@@ -25,6 +25,10 @@ class YunoApplication : Application(), ImageLoaderFactory {
         ChannelColorSetting.init(this)
         com.yuno.engine.PlaybackEnginePreference.init(this)
         com.yuno.engine.RouteMemory.init(this)
+        com.yuno.engine.MediaCacheManager.init(this)
+        com.yuno.engine.FastDns.init(this)
+        com.yuno.engine.FastDns.warmUpOnStartup()
+        VideoCodecPreference.init(this)
         Onboarding.init(this)
         QualityPreference.init(this)
         PlaybackSpeed.init(this)
@@ -57,7 +61,7 @@ class YunoApplication : Application(), ImageLoaderFactory {
         SponsorBlock.init(this)
         ShortsSetting.init(this)
         ShortsBank.init(this)
-        AppUpdate.init(this)
+        com.yuno.update.AppUpdater.init(this)
         // Stream URLs are bound to the network they were fetched on: forget them on a switch.
         getSystemService(android.net.ConnectivityManager::class.java)?.registerDefaultNetworkCallback(
             object : android.net.ConnectivityManager.NetworkCallback() {
@@ -73,16 +77,16 @@ class YunoApplication : Application(), ImageLoaderFactory {
         )
     }
 
-    // Shared Coil loader tuned for steady 120Hz scrolling: 25% RAM cache, 150MB disk cache, hardware bitmaps.
+    // Shared Coil loader tuned for steady 120Hz scrolling: 25% RAM cache, 100MB disk cache, hardware bitmaps.
     override fun newImageLoader(): ImageLoader = ImageLoader.Builder(this)
-        .okHttpClient(Net.client)
+        .okHttpClient(Net.client.newBuilder().dns(com.yuno.engine.FastDns).build())
         .crossfade(150)
         .allowHardware(true)
         .memoryCache { MemoryCache.Builder(this).maxSizePercent(0.25).build() }
         .diskCache {
             coil.disk.DiskCache.Builder()
                 .directory(cacheDir.resolve("image_cache"))
-                .maxSizeBytes(150L * 1024L * 1024L)
+                .maxSizeBytes(100L * 1024L * 1024L)
                 .build()
         }
         .build()

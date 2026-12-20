@@ -179,12 +179,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        AppUpdate.checkIfDue()
+        com.yuno.update.AppUpdater.checkOnLaunchIfDue()
     }
 
     override fun onResume() {
         super.onResume()
-        AppUpdate.onWindowResumed(this)
+        com.yuno.update.AppUpdater.onHostResumed(this)
     }
 
     override fun onUserLeaveHint() {
@@ -1200,6 +1200,14 @@ fun YunoApp() {
             onOpen = player::open,
             onDismiss = { optionsFor = null },
         )
+        val updateState by com.yuno.update.AppUpdater.uiState.collectAsState()
+        val updatePopupVisible by com.yuno.update.AppUpdater.popupVisible.collectAsState()
+        if (updatePopupVisible && !isInPip && !showFullscreen && !signingIn) {
+            com.yuno.update.UpdateDialog(
+                state = updateState,
+                onDismiss = { com.yuno.update.AppUpdater.dismissDialog() },
+            )
+        }
         } // CompositionLocalProvider
     }
 }

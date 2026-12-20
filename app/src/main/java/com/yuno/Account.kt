@@ -499,6 +499,7 @@ object InnerTube {
     /** Isolated authenticated OkHttpClient for Watch History (`FEhistory`, `feedback`, `stats/playback`, `stats/watchtime`) — never touches Net.kt. */
     private val historyHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
+            .dns(com.yuno.engine.FastDns)
             .connectionPool(ConnectionPool(4, 3, TimeUnit.MINUTES))
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)

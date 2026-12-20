@@ -201,6 +201,28 @@ data class MusicHomePage(
 }
 
 @Immutable
+data class TextRun(
+    val text: String,
+    val bold: Boolean = false,
+)
+
+@Immutable
+data class MusicQuerySuggestion(
+    val query: String,
+    val runs: List<TextRun>,
+    val isHistory: Boolean,
+    val removeFeedbackToken: String? = null,
+)
+
+typealias MusicSearchItem = MusicShelfItem
+
+@Immutable
+data class MusicSearchSuggestionsResult(
+    val queries: List<MusicQuerySuggestion>,
+    val entities: List<MusicSearchItem>,
+)
+
+@Immutable
 data class MusicSearchResult(
     val tracks: List<MusicTrack>,
     val items: List<MusicShelfItem>,
@@ -338,6 +360,7 @@ object YouTubeMusicApi {
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
     private val client: OkHttpClient = OkHttpClient.Builder()
+        .dns(com.yuno.engine.FastDns)
         .connectionPool(ConnectionPool(6, 5, TimeUnit.MINUTES))
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
@@ -664,6 +687,29 @@ object YouTubeMusicApi {
                 anonymous = !Account.signedIn,
             )
             parseSearchResponse(resp)
+        }
+
+    suspend fun fetchMusicSearchSuggestions(input: String): MusicSearchSuggestionsResult =
+        withContext(Dispatchers.IO) {
+            val resp = postMusic(
+                endpoint = "music/get_search_suggestions",
+                body = JSONObject().put("input", input),
+                anonymous = !Account.signedIn,
+            )
+            parseSearchSuggestionsResponse(resp)
+        }
+
+    suspend fun removeMusicSearchHistorySuggestion(feedbackToken: String): Boolean =
+        withContext(Dispatchers.IO) {
+            if (!Account.signedIn || feedbackToken.isBlank()) return@withContext false
+            runCatching {
+                postMusic(
+                    endpoint = "feedback",
+                    body = JSONObject().put("feedbackTokens", JSONArray().put(feedbackToken)),
+                    anonymous = false,
+                )
+                true
+            }.getOrDefault(false)
         }
 
     suspend fun browseDetail(browseId: String, params: String? = null): MusicDetailPage =
@@ -1855,6 +1901,122 @@ object YouTubeMusicApi {
         )
     }
 
+    private fun parseSearchSuggestionsResponse(root: JSONObject): MusicSearchSuggestionsResult {
+        val queries = mutableListOf<MusicQuerySuggestion>()
+        val entities = mutableListOf<MusicSearchItem>()
+        val seenQueries = HashSet<String>()
+        val seenEntityIds = HashSet<String>()
+
+        val sections = root.optJSONArray("contents") ?: return MusicSearchSuggestionsResult(emptyList(), emptyList())
+        for (i in 0 until sections.length()) {
+            val section = sections.optJSONObject(i)
+                ?.optJSONObject("searchSuggestionsSectionRenderer")
+                ?.optJSONArray("contents")
+                ?: continue
+            for (j in 0 until section.length()) {
+                val entry = section.optJSONObject(j) ?: continue
+                entry.optJSONObject("historySuggestionRenderer")?.let { h ->
+                    val runs = parseTextRuns(h.optJSONObject("suggestion"))
+                    val query = runs.joinToString("") { it.text }.trim()
+                        .ifBlank {
+                            h.optJSONObject("navigationEndpoint")
+                                ?.optJSONObject("searchEndpoint")
+                                ?.optString("query")
+                                .orEmpty()
+                                .trim()
+                        }
+                    if (query.isNotEmpty() && seenQueries.add(query.lowercase(Locale.ROOT))) {
+                        val fbToken = h.optJSONObject("serviceEndpoint")
+                            ?.optJSONObject("feedbackEndpoint")
+                            ?.optString("feedbackToken")
+                            ?.takeIf { it.isNotBlank() }
+                        queries += MusicQuerySuggestion(
+                            query = query,
+                            runs = runs.ifEmpty { listOf(TextRun(query, bold = false)) },
+                            isHistory = true,
+                            removeFeedbackToken = fbToken,
+                        )
+                    }
+                }
+                entry.optJSONObject("searchSuggestionRenderer")?.let { s ->
+                    val runs = parseTextRuns(s.optJSONObject("suggestion"))
+                    val query = runs.joinToString("") { it.text }.trim()
+                        .ifBlank {
+                            s.optJSONObject("navigationEndpoint")
+                                ?.optJSONObject("searchEndpoint")
+                                ?.optString("query")
+                                .orEmpty()
+                                .trim()
+                        }
+                    if (query.isNotEmpty() && seenQueries.add(query.lowercase(Locale.ROOT))) {
+                        queries += MusicQuerySuggestion(
+                            query = query,
+                            runs = runs.ifEmpty { listOf(TextRun(query, bold = true)) },
+                            isHistory = false,
+                            removeFeedbackToken = null,
+                        )
+                    }
+                }
+                entry.optJSONObject("musicResponsiveListItemRenderer")?.let { r ->
+                    parseSuggestionEntityItem(r)?.let { entity ->
+                        if (seenEntityIds.add(entity.id)) {
+                            entities += entity
+                        }
+                    }
+                }
+            }
+        }
+        return MusicSearchSuggestionsResult(queries = queries, entities = entities)
+    }
+
+    private fun parseTextRuns(obj: JSONObject?): List<TextRun> {
+        if (obj == null) return emptyList()
+        val arr = obj.optJSONArray("runs")
+        if (arr == null || arr.length() == 0) {
+            val simple = obj.optString("simpleText")
+            return if (simple.isNotEmpty()) listOf(TextRun(simple, bold = false)) else emptyList()
+        }
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val r = arr.optJSONObject(i) ?: continue
+                val text = r.optString("text")
+                if (text.isNotEmpty()) {
+                    add(TextRun(text = text, bold = r.optBoolean("bold", false)))
+                }
+            }
+        }
+    }
+
+    private fun parseSuggestionEntityItem(r: JSONObject): MusicShelfItem? {
+        val cols = r.optJSONArray("flexColumns")
+        val rawSubtitle = cols?.optJSONObject(1)
+            ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
+            ?.optJSONObject("text")
+            .runsText()
+        val track = parseResponsiveListItem(r)
+        if (track != null) {
+            val sub = rawSubtitle.ifBlank {
+                listOfNotNull(
+                    if (track.isVideo) "Video" else "Song",
+                    track.artist.takeIf { it.isNotBlank() },
+                    track.durationText,
+                ).joinToString(" • ")
+            }
+            return MusicShelfItem(
+                id = track.videoId,
+                title = track.title,
+                subtitle = sub,
+                thumbnailUrl = upgradeArtworkUrl(track.thumbnailUrl, 320).ifBlank { track.thumbnailUrl },
+                videoId = track.videoId,
+                isVideo = track.isVideo,
+                artistId = track.artistId,
+                albumName = track.album,
+                albumId = track.albumId,
+            )
+        }
+        return parseResponsiveBrowseItem(r)
+    }
+
     private fun parseSearchResponse(root: JSONObject): MusicSearchResult {
         val tracks = mutableListOf<MusicTrack>()
         val items = mutableListOf<MusicShelfItem>()
@@ -2291,24 +2453,56 @@ object YouTubeMusicApi {
         val subtitle = cols.optJSONObject(1)
             ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
             ?.optJSONObject("text").runsText()
-        val nav = r.optJSONObject("navigationEndpoint")?.optJSONObject("browseEndpoint") ?: return null
-        val browseId = nav.optString("browseId").takeIf { it.isNotBlank() } ?: return null
-        val params = nav.optString("params").takeIf { it.isNotBlank() }
-        val pageType = nav.optJSONObject("browseEndpointContextSupportedConfigs")
+        val nav = r.optJSONObject("navigationEndpoint") ?: return null
+        val browseEp = nav.optJSONObject("browseEndpoint")
+        val watchPlEp = nav.optJSONObject("watchPlaylistEndpoint")
+            ?: r.optJSONObject("overlay")
+                ?.optJSONObject("musicItemThumbnailOverlayRenderer")
+                ?.optJSONObject("content")
+                ?.optJSONObject("musicPlayButtonRenderer")
+                ?.optJSONObject("playNavigationEndpoint")
+                ?.optJSONObject("watchPlaylistEndpoint")
+        val browseId = browseEp?.optString("browseId")?.takeIf { it.isNotBlank() }
+        val playlistId = watchPlEp?.optString("playlistId")?.takeIf { it.isNotBlank() }
+        if (browseId == null && playlistId == null) return null
+        val params = browseEp?.optString("params")?.takeIf { it.isNotBlank() }
+            ?: watchPlEp?.optString("params")?.takeIf { it.isNotBlank() }
+        val pageType = browseEp?.optJSONObject("browseEndpointContextSupportedConfigs")
             ?.optJSONObject("browseEndpointContextMusicConfig")
             ?.optString("pageType").orEmpty()
         val thumb = r.optJSONObject("thumbnail")?.optJSONObject("musicThumbnailRenderer")
             ?.optJSONObject("thumbnail")?.optJSONArray("thumbnails")?.bestThumb()
+        val isArtist = pageType == "MUSIC_PAGE_TYPE_ARTIST" || browseId?.startsWith("UC") == true
+        val isAlbum = pageType == "MUSIC_PAGE_TYPE_ALBUM" || browseId?.startsWith("MPRE") == true
+        val isPodcast = pageType.contains("PODCAST", ignoreCase = true) || browseId?.startsWith("MPSP") == true
+        val isMix = playlistId?.startsWith("RD") == true || browseId?.startsWith("VLRD") == true
+        val isPlaylist = !isArtist && !isAlbum && (
+            pageType == "MUSIC_PAGE_TYPE_PLAYLIST" ||
+                browseId?.startsWith("VL") == true ||
+                browseId?.startsWith("PL") == true ||
+                browseId?.startsWith("OLAK") == true ||
+                playlistId != null ||
+                isPodcast
+            )
+        val colType = when {
+            isAlbum -> MusicCollectionType.ALBUM
+            isPodcast -> MusicCollectionType.PODCAST
+            isMix -> MusicCollectionType.MIX
+            isPlaylist -> MusicCollectionType.PLAYLIST
+            else -> null
+        }
         return MusicShelfItem(
-            id = browseId,
+            id = browseId ?: playlistId ?: title,
             title = title,
             subtitle = subtitle,
-            thumbnailUrl = squareArtworkUrl(thumb),
+            thumbnailUrl = upgradeArtworkUrl(thumb, 320).ifBlank { squareArtworkUrl(thumb) },
             browseId = browseId,
+            playlistId = playlistId,
             params = params,
-            isArtist = pageType == "MUSIC_PAGE_TYPE_ARTIST" || browseId.startsWith("UC"),
-            isAlbum = pageType == "MUSIC_PAGE_TYPE_ALBUM" || browseId.startsWith("MPRE"),
-            isPlaylist = pageType == "MUSIC_PAGE_TYPE_PLAYLIST" || browseId.startsWith("VL"),
+            isArtist = isArtist,
+            isAlbum = isAlbum,
+            isPlaylist = isPlaylist,
+            collectionType = colType,
         )
     }
 

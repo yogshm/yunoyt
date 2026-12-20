@@ -81,6 +81,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -89,9 +92,13 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -99,13 +106,17 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.yuno.Account
 import com.yuno.LocalChromeScrollState
+import com.yuno.MusicAudioSettings
 import com.yuno.PlaybackMode
 import com.yuno.PlayerState
 import com.yuno.VideoItem
 import com.yuno.pressable
 import com.yuno.rememberArtworkPalette
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.yield
 
 private sealed interface MusicNavRoute {
     data class Collection(val item: MusicCollectionItem) : MusicNavRoute
@@ -134,10 +145,13 @@ fun MusicHomeScreen(
 ) {
     val c = MaterialTheme.colorScheme
     val scope = rememberCoroutineScope()
+    val appContext = LocalContext.current.applicationContext
 
-    var homePage by remember { mutableStateOf<MusicHomePage?>(null) }
-    var baseChips by remember { mutableStateOf<List<MusicMoodChip>>(emptyList()) }
-    var loadingHome by remember { mutableStateOf(true) }
+    var homePage by remember {
+        mutableStateOf(com.yuno.engine.FeedDiskCache.loadMusicSnapshot(appContext))
+    }
+    var baseChips by remember { mutableStateOf(homePage?.chips.orEmpty()) }
+    var loadingHome by remember { mutableStateOf(homePage == null) }
     var loadingMore by remember { mutableStateOf(false) }
     var homeError by remember { mutableStateOf<String?>(null) }
     var loadMoreError by remember { mutableStateOf<String?>(null) }
@@ -149,9 +163,18 @@ fun MusicHomeScreen(
     var searchScope by remember { mutableStateOf(MusicSearchScope.YOUTUBE_MUSIC) }
     var searchQuery by remember { mutableStateOf("") }
     var searchFilter by remember { mutableStateOf(MusicSearchFilter.ALL) }
+    var isShowingSuggestions by remember { mutableStateOf(true) }
+    var suggestionsResult by remember { mutableStateOf<MusicSearchSuggestionsResult?>(null) }
+    var libraryLiveResult by remember { mutableStateOf<MusicSearchResult?>(null) }
+    var loadingSuggestions by remember { mutableStateOf(false) }
     var searchResult by remember { mutableStateOf<MusicSearchResult?>(null) }
     var loadingSearch by remember { mutableStateOf(false) }
     var searchError by remember { mutableStateOf<String?>(null) }
+    var searchTicket by remember { mutableIntStateOf(0) }
+    var fillRequestCounter by remember { mutableIntStateOf(0) }
+
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
 
     var navStack by remember { mutableStateOf<List<MusicNavRoute>>(emptyList()) }
     var menuTrack by remember { mutableStateOf<MusicTrack?>(null) }
@@ -169,10 +192,12 @@ fun MusicHomeScreen(
     fun loadHome(
         chip: MusicMoodChip? = subBrowseChip ?: selectedChip,
         recordBaseChips: Boolean = chip == null,
+        scrollToTopAfterLoad: Boolean = true,
     ) {
         val ticket = ++feedTicket
+        val hadPage = homePage != null
         scope.launch {
-            loadingHome = true
+            loadingHome = !hadPage || scrollToTopAfterLoad
             loadingMore = false
             homeError = null
             loadMoreError = null
@@ -191,11 +216,18 @@ fun MusicHomeScreen(
                 if (recordBaseChips && page.chips.isNotEmpty()) {
                     baseChips = page.chips
                 }
+                if (chip == null) {
+                    com.yuno.engine.FeedDiskCache.saveMusicSnapshot(appContext, page)
+                }
                 loadingHome = false
-                homeListState.scrollToItem(0)
+                if (scrollToTopAfterLoad) {
+                    homeListState.scrollToItem(0)
+                }
             }.onFailure { err ->
                 if (ticket != feedTicket) return@onFailure
-                homeError = err.message ?: "Couldn't load YouTube Music"
+                if (homePage == null) {
+                    homeError = err.message ?: "Couldn't load YouTube Music"
+                }
                 loadingHome = false
             }
         }
@@ -236,6 +268,14 @@ fun MusicHomeScreen(
     ) {
         val clean = q.trim()
         if (scopeMode == MusicSearchScope.YOUTUBE_MUSIC && clean.isEmpty()) return
+        if (clean.isNotEmpty()) {
+            MusicAudioSettings.addRecentQuery(clean)
+        }
+        searchQuery = clean
+        isShowingSuggestions = false
+        focusManager.clearFocus()
+        keyboardController?.hide()
+        val ticket = ++searchTicket
         scope.launch {
             loadingSearch = true
             searchError = null
@@ -247,12 +287,66 @@ fun MusicHomeScreen(
                 }
             }
                 .onSuccess { res ->
+                    if (ticket != searchTicket) return@onSuccess
                     searchResult = res
                     loadingSearch = false
                 }
                 .onFailure { err ->
+                    if (ticket != searchTicket) return@onFailure
                     searchError = err.message ?: "Search failed"
                     loadingSearch = false
+                }
+        }
+    }
+
+    fun deleteHistorySuggestion(suggestion: MusicQuerySuggestion) {
+        MusicAudioSettings.removeRecentQuery(suggestion.query)
+        suggestionsResult?.let { cur ->
+            suggestionsResult = cur.copy(
+                queries = cur.queries.filterNot { it.query.equals(suggestion.query, ignoreCase = true) },
+            )
+        }
+        val token = suggestion.removeFeedbackToken
+        if (!token.isNullOrBlank()) {
+            scope.launch {
+                YouTubeMusicApi.removeMusicSearchHistorySuggestion(token)
+            }
+        }
+    }
+
+    LaunchedEffect(searchMode, isShowingSuggestions, searchQuery, searchScope) {
+        if (!searchMode || !isShowingSuggestions) return@LaunchedEffect
+        val trimmed = searchQuery.trim()
+        if (searchScope == MusicSearchScope.YOUTUBE_MUSIC) {
+            if (trimmed.isNotEmpty()) {
+                delay(180L)
+            }
+            loadingSuggestions = true
+            runCatching { YouTubeMusicApi.fetchMusicSearchSuggestions(trimmed) }
+                .onSuccess { res ->
+                    suggestionsResult = res
+                    loadingSuggestions = false
+                }
+                .onFailure {
+                    loadingSuggestions = false
+                }
+        } else {
+            if (!Account.signedIn) {
+                libraryLiveResult = null
+                loadingSuggestions = false
+                return@LaunchedEffect
+            }
+            if (trimmed.isNotEmpty()) {
+                delay(80L)
+            }
+            loadingSuggestions = true
+            runCatching { YouTubeMusicApi.searchLibrary(trimmed, MusicSearchFilter.ALL) }
+                .onSuccess { res ->
+                    libraryLiveResult = res
+                    loadingSuggestions = false
+                }
+                .onFailure {
+                    loadingSuggestions = false
                 }
         }
     }
@@ -327,7 +421,7 @@ fun MusicHomeScreen(
     chromeScroll?.BindListState(homeListState, active = onMusicRoot)
 
     LaunchedEffect(Unit) {
-        if (homePage == null) loadHome(null, recordBaseChips = true)
+        loadHome(null, recordBaseChips = true, scrollToTopAfterLoad = homePage == null)
     }
     val initialScrollSignal = remember { scrollToTop }
     LaunchedEffect(scrollToTop) {
@@ -415,14 +509,18 @@ fun MusicHomeScreen(
                         MusicTopHeader(
                             searchMode = true,
                             searchQuery = searchQuery,
+                            fillRequestCounter = fillRequestCounter,
                             onQueryChange = { q ->
                                 searchQuery = q
-                                if (searchScope == MusicSearchScope.YOUR_LIBRARY) {
-                                    runSearch(q, searchFilter, MusicSearchScope.YOUR_LIBRARY)
-                                }
+                                isShowingSuggestions = true
                             },
+                            onFocusSearchField = { isShowingSuggestions = true },
                             onSearchSubmit = { runSearch(searchQuery, searchFilter, searchScope) },
-                            onBack = { searchMode = false },
+                            onBack = {
+                                focusManager.clearFocus()
+                                keyboardController?.hide()
+                                searchMode = false
+                            },
                             onOpenLibrary = { navStack = navStack + MusicNavRoute.Library },
                             onOpenSearch = {},
                             onAccount = onAccount,
@@ -431,6 +529,11 @@ fun MusicHomeScreen(
                             scopeMode = searchScope,
                             filter = searchFilter,
                             query = searchQuery,
+                            isShowingSuggestions = isShowingSuggestions,
+                            suggestionsResult = suggestionsResult,
+                            libraryLiveResult = libraryLiveResult,
+                            recentQueries = MusicAudioSettings.recentQueries,
+                            loadingSuggestions = loadingSuggestions,
                             result = searchResult,
                             loading = loadingSearch,
                             error = searchError,
@@ -438,10 +541,13 @@ fun MusicHomeScreen(
                             onSelectScope = { nextScope ->
                                 searchScope = nextScope
                                 searchError = null
-                                if (nextScope == MusicSearchScope.YOUR_LIBRARY || searchQuery.isNotBlank()) {
-                                    runSearch(searchQuery, searchFilter, nextScope)
-                                } else {
-                                    searchResult = null
+                                if (!isShowingSuggestions) {
+                                    if (nextScope == MusicSearchScope.YOUR_LIBRARY || searchQuery.isNotBlank()) {
+                                        runSearch(searchQuery, searchFilter, nextScope)
+                                    } else {
+                                        searchResult = null
+                                        isShowingSuggestions = true
+                                    }
                                 }
                             },
                             onSelectFilter = { f ->
@@ -450,7 +556,25 @@ fun MusicHomeScreen(
                                     runSearch(searchQuery, f, searchScope)
                                 }
                             },
-                            onPlayTrack = { player.playMusicTrack(it) },
+                            onSubmitQuery = { q ->
+                                runSearch(q, searchFilter, searchScope)
+                            },
+                            onFillQuery = { q ->
+                                searchQuery = q
+                                isShowingSuggestions = true
+                                fillRequestCounter++
+                            },
+                            onDeleteHistorySuggestion = ::deleteHistorySuggestion,
+                            onScrollHideKeyboard = {
+                                focusManager.clearFocus()
+                                keyboardController?.hide()
+                            },
+                            onPlayTrack = { track ->
+                                focusManager.clearFocus()
+                                keyboardController?.hide()
+                                if (searchQuery.isNotBlank()) MusicAudioSettings.addRecentQuery(searchQuery)
+                                player.playMusicTrack(track)
+                            },
                             onPlayNext = {
                                 player.playNext(it.toVideoItem())
                                 actionToast = "Playing next: ${it.title}"
@@ -459,7 +583,12 @@ fun MusicHomeScreen(
                                 player.addToQueue(it.toVideoItem())
                                 actionToast = "Added to queue: ${it.title}"
                             },
-                            onOpenItem = ::openShelfItem,
+                            onOpenItem = { item ->
+                                focusManager.clearFocus()
+                                keyboardController?.hide()
+                                if (searchQuery.isNotBlank()) MusicAudioSettings.addRecentQuery(searchQuery)
+                                openShelfItem(item)
+                            },
                             onMenuTrack = { menuTrack = it },
                             onAccount = onAccount,
                         )
@@ -585,9 +714,8 @@ fun MusicHomeScreen(
                                 onOpenLibrary = { navStack = navStack + MusicNavRoute.Library },
                                 onOpenSearch = {
                                     searchMode = true
-                                    if (searchScope == MusicSearchScope.YOUR_LIBRARY) {
-                                        runSearch(searchQuery, searchFilter, MusicSearchScope.YOUR_LIBRARY)
-                                    }
+                                    isShowingSuggestions = true
+                                    searchError = null
                                 },
                                 onAccount = onAccount,
                                 interactive = interactive,
@@ -758,7 +886,9 @@ fun MusicHomeScreen(
 private fun MusicTopHeader(
     searchMode: Boolean,
     searchQuery: String,
+    fillRequestCounter: Int = 0,
     onQueryChange: (String) -> Unit,
+    onFocusSearchField: () -> Unit = {},
     onSearchSubmit: () -> Unit,
     onBack: (() -> Unit)?,
     onOpenLibrary: () -> Unit,
@@ -784,6 +914,23 @@ private fun MusicTopHeader(
             }
         }
         if (searchMode) {
+            val focusRequester = remember { FocusRequester() }
+            val keyboard = LocalSoftwareKeyboardController.current
+            var fieldValue by remember {
+                mutableStateOf(TextFieldValue(text = searchQuery, selection = TextRange(searchQuery.length)))
+            }
+            LaunchedEffect(searchQuery, fillRequestCounter) {
+                if (fieldValue.text != searchQuery) {
+                    fieldValue = TextFieldValue(text = searchQuery, selection = TextRange(searchQuery.length))
+                }
+            }
+            LaunchedEffect(searchMode, fillRequestCounter) {
+                if (searchMode) {
+                    yield()
+                    runCatching { focusRequester.requestFocus() }
+                    keyboard?.show()
+                }
+            }
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -797,22 +944,41 @@ private fun MusicTopHeader(
                     Text("Search songs, albums, artists", fontSize = 14.sp, color = c.onSurfaceVariant)
                 }
                 BasicTextField(
-                    value = searchQuery,
-                    onValueChange = onQueryChange,
+                    value = fieldValue,
+                    onValueChange = { next ->
+                        fieldValue = next
+                        if (next.text != searchQuery) {
+                            onQueryChange(next.text)
+                        }
+                    },
                     singleLine = true,
                     textStyle = TextStyle(color = c.onSurface, fontSize = 14.sp),
                     cursorBrush = SolidColor(c.primary),
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                    keyboardActions = KeyboardActions(onSearch = { onSearchSubmit() }),
-                    modifier = Modifier.fillMaxWidth(),
+                    keyboardActions = KeyboardActions(onSearch = {
+                        keyboard?.hide()
+                        onSearchSubmit()
+                    }),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(focusRequester)
+                        .onFocusChanged { if (it.isFocused) onFocusSearchField() },
                 )
             }
             if (searchQuery.isNotEmpty()) {
-                IconButton(onClick = { onQueryChange("") }) {
+                IconButton(onClick = {
+                    fieldValue = TextFieldValue("", TextRange(0))
+                    onQueryChange("")
+                    runCatching { focusRequester.requestFocus() }
+                    keyboard?.show()
+                }) {
                     Icon(Icons.Rounded.Close, "Clear", tint = c.onSurfaceVariant)
                 }
             } else {
-                IconButton(onClick = onSearchSubmit) {
+                IconButton(onClick = {
+                    keyboard?.hide()
+                    onSearchSubmit()
+                }) {
                     Icon(Icons.Rounded.Search, "Search", tint = c.onSurface)
                 }
             }

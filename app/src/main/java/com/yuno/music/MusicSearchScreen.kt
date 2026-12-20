@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -26,13 +27,18 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.NorthWest
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -40,9 +46,12 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -52,13 +61,17 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import com.yuno.Account
 import kotlin.math.roundToInt
 
 /**
@@ -73,12 +86,21 @@ fun MusicSearchScreen(
     scopeMode: MusicSearchScope,
     filter: MusicSearchFilter,
     query: String,
+    isShowingSuggestions: Boolean,
+    suggestionsResult: MusicSearchSuggestionsResult?,
+    libraryLiveResult: MusicSearchResult?,
+    recentQueries: List<String>,
+    loadingSuggestions: Boolean,
     result: MusicSearchResult?,
     loading: Boolean,
     error: String?,
     bottomPad: Dp,
     onSelectScope: (MusicSearchScope) -> Unit,
     onSelectFilter: (MusicSearchFilter) -> Unit,
+    onSubmitQuery: (String) -> Unit,
+    onFillQuery: (String) -> Unit,
+    onDeleteHistorySuggestion: (MusicQuerySuggestion) -> Unit,
+    onScrollHideKeyboard: () -> Unit,
     onPlayTrack: (MusicTrack) -> Unit,
     onPlayNext: (MusicTrack) -> Unit,
     onAddToQueue: (MusicTrack) -> Unit,
@@ -87,6 +109,31 @@ fun MusicSearchScreen(
     onAccount: () -> Unit,
 ) {
     val c = MaterialTheme.colorScheme
+    var pendingDeleteHistory by remember { mutableStateOf<MusicQuerySuggestion?>(null) }
+
+    pendingDeleteHistory?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteHistory = null },
+            title = { Text("Remove from search history?") },
+            text = { Text("\"${target.query}\" will be removed from your recent Music searches.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onDeleteHistorySuggestion(target)
+                        pendingDeleteHistory = null
+                    },
+                ) {
+                    Text("Remove", color = Color(0xFFFF2A55), fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteHistory = null }) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
+
     Column(modifier = Modifier.fillMaxSize()) {
         // Scope Segmented Toggle: YouTube Music | Your Library
         Row(
@@ -119,28 +166,53 @@ fun MusicSearchScreen(
             }
         }
 
-        // Category Filter Chips
-        LazyRow(
-            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            items(MusicSearchFilter.entries, key = { it.name }) { f ->
-                val selected = f == filter
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(20.dp))
-                        .background(if (selected) c.onSurface else c.surfaceContainerHigh)
-                        .clickable { onSelectFilter(f) }
-                        .padding(horizontal = 14.dp, vertical = 7.dp),
-                ) {
-                    Text(
-                        text = f.label,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = if (selected) c.background else c.onSurface,
-                    )
+        // Category Filter Chips stay hidden while actively typing/browsing suggestions
+        if (!isShowingSuggestions) {
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(MusicSearchFilter.entries, key = { it.name }) { f ->
+                    val selected = f == filter
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(if (selected) c.onSurface else c.surfaceContainerHigh)
+                            .clickable { onSelectFilter(f) }
+                            .padding(horizontal = 14.dp, vertical = 7.dp),
+                    ) {
+                        Text(
+                            text = f.label,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (selected) c.background else c.onSurface,
+                        )
+                    }
                 }
             }
+        }
+
+        if (isShowingSuggestions) {
+            MusicSearchSuggestionsContent(
+                scopeMode = scopeMode,
+                query = query,
+                suggestionsResult = suggestionsResult,
+                libraryLiveResult = libraryLiveResult,
+                recentQueries = recentQueries,
+                loadingSuggestions = loadingSuggestions,
+                bottomPad = bottomPad,
+                onSubmitQuery = onSubmitQuery,
+                onFillQuery = onFillQuery,
+                onRequestDeleteHistory = { pendingDeleteHistory = it },
+                onScrollHideKeyboard = onScrollHideKeyboard,
+                onPlayTrack = onPlayTrack,
+                onPlayNext = onPlayNext,
+                onAddToQueue = onAddToQueue,
+                onOpenItem = onOpenItem,
+                onMenuTrack = onMenuTrack,
+                onAccount = onAccount,
+            )
+            return@Column
         }
 
         when {
@@ -269,8 +341,317 @@ fun MusicSearchScreen(
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
+private fun MusicSearchSuggestionsContent(
+    scopeMode: MusicSearchScope,
+    query: String,
+    suggestionsResult: MusicSearchSuggestionsResult?,
+    libraryLiveResult: MusicSearchResult?,
+    recentQueries: List<String>,
+    loadingSuggestions: Boolean,
+    bottomPad: Dp,
+    onSubmitQuery: (String) -> Unit,
+    onFillQuery: (String) -> Unit,
+    onRequestDeleteHistory: (MusicQuerySuggestion) -> Unit,
+    onScrollHideKeyboard: () -> Unit,
+    onPlayTrack: (MusicTrack) -> Unit,
+    onPlayNext: (MusicTrack) -> Unit,
+    onAddToQueue: (MusicTrack) -> Unit,
+    onOpenItem: (MusicShelfItem) -> Unit,
+    onMenuTrack: (MusicTrack) -> Unit,
+    onAccount: () -> Unit,
+) {
+    val c = MaterialTheme.colorScheme
+    val listState = rememberLazyListState()
+    LaunchedEffect(listState.isScrollInProgress) {
+        if (listState.isScrollInProgress) onScrollHideKeyboard()
+    }
+
+    if (scopeMode == MusicSearchScope.YOUR_LIBRARY && !Account.signedIn) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .imePadding()
+                .padding(28.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.LibraryMusic,
+                contentDescription = null,
+                tint = Color(0xFFFF0033),
+                modifier = Modifier.size(44.dp),
+            )
+            Spacer(Modifier.height(12.dp))
+            Text(
+                text = "Sign in to search your YouTube Music Library",
+                fontSize = 14.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = c.onSurface,
+            )
+            Spacer(Modifier.height(14.dp))
+            Button(
+                onClick = onAccount,
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFF0033)),
+            ) {
+                Text("Sign in", color = Color.White)
+            }
+        }
+        return
+    }
+
+    val cleanQuery = query.trim()
+    val mergedQueries = remember(scopeMode, cleanQuery, suggestionsResult, recentQueries) {
+        when (scopeMode) {
+            MusicSearchScope.YOUTUBE_MUSIC -> {
+                val serverQueries = suggestionsResult?.queries.orEmpty()
+                if (cleanQuery.isEmpty()) {
+                    val seen = serverQueries.mapTo(HashSet()) { it.query.lowercase() }
+                    val localHistory = recentQueries
+                        .filter { seen.add(it.lowercase()) }
+                        .map { q ->
+                            MusicQuerySuggestion(
+                                query = q,
+                                runs = listOf(TextRun(q, bold = false)),
+                                isHistory = true,
+                                removeFeedbackToken = null,
+                            )
+                        }
+                    serverQueries + localHistory
+                } else {
+                    serverQueries
+                }
+            }
+            MusicSearchScope.YOUR_LIBRARY -> {
+                if (cleanQuery.isEmpty()) {
+                    recentQueries.map { q ->
+                        MusicQuerySuggestion(
+                            query = q,
+                            runs = listOf(TextRun(q, bold = false)),
+                            isHistory = true,
+                            removeFeedbackToken = null,
+                        )
+                    }
+                } else {
+                    emptyList()
+                }
+            }
+        }
+    }
+
+    val entities = remember(scopeMode, suggestionsResult, libraryLiveResult) {
+        when (scopeMode) {
+            MusicSearchScope.YOUTUBE_MUSIC -> suggestionsResult?.entities.orEmpty()
+            MusicSearchScope.YOUR_LIBRARY -> libraryLiveResult?.items.orEmpty()
+        }
+    }
+
+    if (mergedQueries.isEmpty() && entities.isEmpty()) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .imePadding()
+                .padding(28.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            when {
+                loadingSuggestions -> CircularProgressIndicator(color = Color(0xFFFF0033))
+                scopeMode == MusicSearchScope.YOUR_LIBRARY && cleanQuery.isNotEmpty() -> Text(
+                    text = "No library matches for \"$cleanQuery\".",
+                    fontSize = 14.sp,
+                    color = c.onSurfaceVariant,
+                )
+                else -> Text(
+                    text = if (scopeMode == MusicSearchScope.YOUR_LIBRARY) {
+                        "Type to filter Liked Songs, Saved Albums & Playlists"
+                    } else {
+                        "Search for songs, artists, albums, or playlists"
+                    },
+                    fontSize = 14.sp,
+                    color = c.onSurfaceVariant,
+                )
+            }
+        }
+        return
+    }
+
+    LazyColumn(
+        state = listState,
+        modifier = Modifier
+            .fillMaxSize()
+            .imePadding(),
+        contentPadding = PaddingValues(top = 4.dp, bottom = bottomPad + 28.dp),
+    ) {
+        itemsIndexed(
+            items = mergedQueries,
+            key = { idx, item -> "sq_${idx}_${item.isHistory}_${item.query}" },
+        ) { _, suggestion ->
+            SuggestionQueryRow(
+                suggestion = suggestion,
+                onSubmit = { onSubmitQuery(suggestion.query) },
+                onFill = { onFillQuery(suggestion.query) },
+                onLongPressHistory = if (suggestion.isHistory) {
+                    { onRequestDeleteHistory(suggestion) }
+                } else null,
+            )
+        }
+
+        if (mergedQueries.isNotEmpty() && entities.isNotEmpty()) {
+            item(key = "suggestions_divider") {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                        .height(0.6.dp)
+                        .background(c.outline.copy(alpha = 0.22f)),
+                )
+            }
+        }
+
+        if (entities.isNotEmpty()) {
+            item(key = "entities_label") {
+                Text(
+                    text = if (scopeMode == MusicSearchScope.YOUR_LIBRARY) "From Your Library" else "Top Matches",
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = c.onSurfaceVariant,
+                    letterSpacing = 0.5.sp,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                )
+            }
+        }
+
+        itemsIndexed(
+            items = entities,
+            key = { idx, item -> "ent_${idx}_${item.id}" },
+        ) { _, item ->
+            val isCollectionOrArtist = item.isArtist || item.isAlbum || item.isPlaylist || item.collectionType != null
+            val track = if (!isCollectionOrArtist) item.toTrack() else null
+            Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+                if (track != null) {
+                    SwipeableMusicSearchTrackRow(
+                        track = track,
+                        thumbSize = 48.dp,
+                        onClick = { onPlayTrack(track) },
+                        onPlayNext = { onPlayNext(track) },
+                        onAddToQueue = { onAddToQueue(track) },
+                        onMenu = { onMenuTrack(track) },
+                    )
+                } else if (item.browseId != null || item.playlistId != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { onOpenItem(item) }
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        AsyncImage(
+                            model = YouTubeMusicApi.upgradeArtworkUrl(item.thumbnailUrl, 320).ifBlank { item.thumbnailUrl },
+                            contentDescription = item.title,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(if (item.isArtist) CircleShape else RoundedCornerShape(8.dp))
+                                .background(c.surfaceContainerHigh),
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = item.title,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = c.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (item.subtitle.isNotBlank()) {
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    text = item.subtitle,
+                                    fontSize = 12.sp,
+                                    color = c.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun SuggestionQueryRow(
+    suggestion: MusicQuerySuggestion,
+    onSubmit: () -> Unit,
+    onFill: () -> Unit,
+    onLongPressHistory: (() -> Unit)?,
+) {
+    val c = MaterialTheme.colorScheme
+    val styled = remember(suggestion.runs, c.onSurface) {
+        buildAnnotatedString {
+            suggestion.runs.forEach { run ->
+                if (run.bold) {
+                    withStyle(SpanStyle(fontWeight = FontWeight.Bold, color = c.onSurface)) {
+                        append(run.text)
+                    }
+                } else {
+                    withStyle(SpanStyle(fontWeight = FontWeight.Normal, color = c.onSurface.copy(alpha = 0.78f))) {
+                        append(run.text)
+                    }
+                }
+            }
+        }
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .combinedClickable(
+                onClick = onSubmit,
+                onLongClick = onLongPressHistory,
+            )
+            .padding(start = 16.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            imageVector = if (suggestion.isHistory) Icons.Rounded.History else Icons.Rounded.Search,
+            contentDescription = null,
+            tint = c.onSurfaceVariant,
+            modifier = Modifier.size(20.dp),
+        )
+        Spacer(Modifier.width(14.dp))
+        Text(
+            text = styled,
+            fontSize = 15.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Box(
+            modifier = Modifier
+                .size(44.dp)
+                .clip(CircleShape)
+                .clickable(onClick = onFill),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.NorthWest,
+                contentDescription = "Insert suggestion",
+                tint = c.onSurfaceVariant,
+                modifier = Modifier.size(19.dp),
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
 private fun SwipeableMusicSearchTrackRow(
     track: MusicTrack,
+    thumbSize: Dp = 56.dp,
     onClick: () -> Unit,
     onPlayNext: () -> Unit,
     onAddToQueue: () -> Unit,
@@ -349,7 +730,7 @@ private fun SwipeableMusicSearchTrackRow(
                 contentDescription = track.title,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
-                    .size(56.dp)
+                    .size(thumbSize)
                     .clip(RoundedCornerShape(8.dp))
                     .background(c.surfaceContainerHigh),
             )

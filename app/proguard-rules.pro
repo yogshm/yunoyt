@@ -20,6 +20,7 @@
 -keep class com.yuno.PlayerFallback** { *; }
 -keep class com.yuno.music.** { *; }
 -keep class com.yuno.engine.** { *; }
+-keep class com.yuno.update.** { *; }
 -dontwarn org.schabi.newpipe.extractor.**
 -dontwarn com.grack.nanojson.**
 -dontwarn org.jsoup.**
