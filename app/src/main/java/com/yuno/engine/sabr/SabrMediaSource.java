@@ -59,12 +59,23 @@ public final class SabrMediaSource extends BaseMediaSource {
     private final SabrStreamInfo info;
     private final DataSource.Factory transport;
     private final BandwidthMeter bandwidth;
+    private final long minBandwidthEstimateBps;
     private final MediaItem mediaItem;
 
     public SabrMediaSource(SabrStreamInfo info, DataSource.Factory transport, BandwidthMeter bandwidth) {
+        this(info, transport, bandwidth, 0L);
+    }
+
+    public SabrMediaSource(
+            SabrStreamInfo info,
+            DataSource.Factory transport,
+            BandwidthMeter bandwidth,
+            long minBandwidthEstimateBps
+    ) {
         this.info = info;
         this.transport = transport;
         this.bandwidth = bandwidth;
+        this.minBandwidthEstimateBps = Math.max(0L, minBandwidthEstimateBps);
         this.mediaItem = new MediaItem.Builder()
                 .setMediaId(info.videoId)
                 .setUri("sabr://vod/" + info.videoId)
@@ -89,7 +100,8 @@ public final class SabrMediaSource extends BaseMediaSource {
 
     @Override
     public MediaPeriod createPeriod(MediaPeriodId id, Allocator allocator, long startPositionUs) {
-        return new VodPeriod(info, transport, bandwidth, allocator, createEventDispatcher(id), getPlayerId());
+        return new VodPeriod(
+                info, transport, bandwidth, minBandwidthEstimateBps, allocator, createEventDispatcher(id), getPlayerId());
     }
 
     @Override
@@ -102,6 +114,7 @@ public final class SabrMediaSource extends BaseMediaSource {
         final Uri endpointUri;
         final DataSource.Factory transport;
         final BandwidthMeter bandwidth;
+        final long minBandwidthEstimateBps;
         final Allocator allocator;
         final MediaSourceEventListener.EventDispatcher events;
         final PlayerId playerId;
@@ -119,6 +132,7 @@ public final class SabrMediaSource extends BaseMediaSource {
                 SabrStreamInfo info,
                 DataSource.Factory transport,
                 BandwidthMeter bandwidth,
+                long minBandwidthEstimateBps,
                 Allocator allocator,
                 MediaSourceEventListener.EventDispatcher events,
                 PlayerId playerId
@@ -127,6 +141,7 @@ public final class SabrMediaSource extends BaseMediaSource {
             this.endpointUri = Uri.parse(info.endpointString);
             this.transport = transport;
             this.bandwidth = bandwidth;
+            this.minBandwidthEstimateBps = minBandwidthEstimateBps;
             this.allocator = allocator;
             this.events = events;
             this.playerId = playerId;
@@ -522,7 +537,7 @@ public final class SabrMediaSource extends BaseMediaSource {
                     track.type == C.TRACK_TYPE_VIDEO ? owner.period.selectedAudioTrack() : null,
                     before,
                     owner.period.playbackPositionUs,
-                    owner.period.bandwidth.getBitrateEstimate(),
+                    Math.max(owner.period.minBandwidthEstimateBps, owner.period.bandwidth.getBitrateEstimate()),
                     speed
             );
             this.request = new DataSpec.Builder()

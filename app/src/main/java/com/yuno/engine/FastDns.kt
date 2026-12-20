@@ -35,7 +35,7 @@ enum class DnsResolverMode(val label: String, val dohIp: String?, val dohHost: S
  */
 object FastDns : Dns {
     private const val TAG = "YunoDns"
-    private const val PREF_KEY = "fast_dns_mode"
+    private const val PREF_KEY = "dns_resolver"
     private val DNS_MESSAGE_MEDIA = "application/dns-message".toMediaType()
     private val LITERAL_IPV4 = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
 
@@ -49,9 +49,18 @@ object FastDns : Dns {
     private val inFlight = ConcurrentHashMap<String, Any>()
     private val warmupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    private var modeState by mutableStateOf(DnsResolverMode.CLOUDFLARE)
+    private var modeState by mutableStateOf(DnsResolverMode.SYSTEM)
     val mode: DnsResolverMode
         get() = modeState
+
+    @Volatile
+    private var lastCdnBypassedDoh = false
+
+    fun activeDnsStatusLabel(): String = when {
+        mode == DnsResolverMode.SYSTEM -> "System"
+        lastCdnBypassedDoh -> "DoH bypassed (${mode.label.substringBefore(' ')})"
+        else -> "DoH bypassed"
+    }
 
     // Bootstrap DoH client uses SYSTEM DNS strictly for dohHost/dohIp (or raw IP HTTPS directly).
     private val dohClient: OkHttpClient by lazy {
@@ -67,8 +76,8 @@ object FastDns : Dns {
     fun init(context: Context) {
         val sp = context.getSharedPreferences("playback", Context.MODE_PRIVATE)
         prefs = sp
-        val raw = sp.getString(PREF_KEY, DnsResolverMode.CLOUDFLARE.name)
-        modeState = DnsResolverMode.entries.firstOrNull { it.name == raw } ?: DnsResolverMode.CLOUDFLARE
+        val raw = sp.getString(PREF_KEY, DnsResolverMode.SYSTEM.name)
+        modeState = DnsResolverMode.entries.firstOrNull { it.name == raw } ?: DnsResolverMode.SYSTEM
     }
 
     fun setMode(next: DnsResolverMode) {
@@ -121,14 +130,27 @@ object FastDns : Dns {
 
     override fun lookup(hostname: String): List<InetAddress> {
         val currentMode = mode
+        val lowerHost = hostname.lowercase(java.util.Locale.ROOT)
+        // Always route Google media/image CDNs via System DNS so EDNS Client Subnet stays intact
+        // and ISP Google Global Cache (GGC) peering nodes are used instead of distant servers.
+        if (lowerHost == "googlevideo.com" ||
+            lowerHost.endsWith(".googlevideo.com") ||
+            lowerHost == "ggpht.com" ||
+            lowerHost.endsWith(".ggpht.com")
+        ) {
+            if (currentMode != DnsResolverMode.SYSTEM) {
+                lastCdnBypassedDoh = true
+            }
+            return Dns.SYSTEM.lookup(hostname)
+        }
         if (currentMode == DnsResolverMode.SYSTEM ||
-            hostname.isBlank() ||
-            LITERAL_IPV4.matches(hostname) ||
-            hostname.contains(':') ||
-            !hostname.contains('.') ||
-            hostname.endsWith(".local", ignoreCase = true) ||
-            hostname == currentMode.dohIp ||
-            hostname == currentMode.dohHost
+            lowerHost.isBlank() ||
+            LITERAL_IPV4.matches(lowerHost) ||
+            lowerHost.contains(':') ||
+            !lowerHost.contains('.') ||
+            lowerHost.endsWith(".local") ||
+            lowerHost == currentMode.dohIp ||
+            lowerHost == currentMode.dohHost
         ) {
             return Dns.SYSTEM.lookup(hostname)
         }

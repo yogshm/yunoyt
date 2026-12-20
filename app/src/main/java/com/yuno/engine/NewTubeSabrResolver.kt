@@ -104,6 +104,7 @@ object NewTubeSabrResolver {
     // Private OkHttpClient strictly isolated from Net.kt and Account.kt cookies.
     private val client: OkHttpClient by lazy {
         OkHttpClient.Builder()
+            .dns(FastDns)
             .connectTimeout(3, TimeUnit.SECONDS)
             .readTimeout(RESOLVE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
             .writeTimeout(3, TimeUnit.SECONDS)
@@ -217,9 +218,14 @@ object NewTubeSabrResolver {
                 } else {
                     capped
                 }
+                // Block software AV1 at >= 1080p/4K when the phone lacks verified hardware 4K AV1 decoding.
+                val hwSafe = tierMatches.filter { t ->
+                    val tier = qualityTier(t.width, t.height)
+                    !(t.codecs.startsWith("av01") && !com.yuno.VideoCodecPreference.allowsAv1ForHeight(tier))
+                }.ifEmpty { tierMatches }
                 // Keep one best codec family for that chosen rung so adaptive switches don't jump codec unexpectedly.
-                val best = tierMatches.sortedWith(
-                    compareBy<TrackMeta> { videoCodecRank(it.codecs) }
+                val best = hwSafe.sortedWith(
+                    compareBy<TrackMeta> { videoCodecRank(it.codecs, qualityTier(it.width, it.height)) }
                         .thenByDescending { it.fps }
                         .thenByDescending { it.bitrate },
                 )
@@ -649,11 +655,12 @@ object NewTubeSabrResolver {
         return bestUrl
     }
 
-    private fun videoCodecRank(codecs: String): Int = when {
+    private fun videoCodecRank(codecs: String, heightTier: Int = 0): Int = when {
+        heightTier >= 1440 && (codecs.startsWith("vp9") || codecs.startsWith("vp09")) -> 0
         codecs.startsWith("avc") -> 0
         codecs.startsWith("vp9") || codecs.startsWith("vp09") -> 1
-        codecs.startsWith("av01") -> 2
-        else -> 3
+        codecs.startsWith("av01") -> if (com.yuno.VideoCodecPreference.allowsAv1ForHeight(heightTier)) 1 else 3
+        else -> 4
     }
 
     private fun sampleMimeFor(isAudio: Boolean, codecs: String): String? {

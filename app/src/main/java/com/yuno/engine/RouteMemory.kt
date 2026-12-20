@@ -64,13 +64,15 @@ object PlaybackEnginePreference {
  * hits HTTP 403 / UNPLAYABLE / LOGIN_REQUIRED, or stalls mid-stream (>6s at 0 KB/s).
  */
 object RouteMemory {
-    const val SABR_COOLDOWN_MS = 30 * 60 * 1_000L
+    const val SABR_COOLDOWN_MS = 5 * 60 * 1_000L
+    const val CONSECUTIVE_FAILURES_FOR_COOLDOWN = 2
     private const val KEY_WINNER_PREFIX = "route_winner_"
     private const val KEY_COOLDOWN_UNTIL_PREFIX = "route_sabr_cooldown_"
 
     private var prefs: SharedPreferences? = null
     private val winners = ConcurrentHashMap<String, PlaybackRoute>()
     private val sabrCooldownUntil = ConcurrentHashMap<String, Long>()
+    private val consecutiveFailures = ConcurrentHashMap<String, Int>()
     private var clockMs: () -> Long = {
         runCatching { SystemClock.elapsedRealtime() }.getOrElse { System.currentTimeMillis() }
     }
@@ -129,6 +131,7 @@ object RouteMemory {
     fun recordSuccess(route: PlaybackRoute, context: Context? = null, bucketOverride: String? = null) {
         val bucket = bucketOverride ?: networkBucket(context)
         if (route == PlaybackRoute.NEWTUBE_SABR) {
+            consecutiveFailures.remove(bucket)
             sabrCooldownUntil.remove(bucket)
             prefs?.edit()
                 ?.putString(KEY_WINNER_PREFIX + bucket, PlaybackRoute.NEWTUBE_SABR.name)
@@ -142,6 +145,11 @@ object RouteMemory {
 
     fun recordSabrFailure(reason: String, context: Context? = null, bucketOverride: String? = null) {
         val bucket = bucketOverride ?: networkBucket(context)
+        val count = consecutiveFailures.merge(bucket, 1) { old, inc -> old + inc } ?: 1
+        if (count < CONSECUTIVE_FAILURES_FOR_COOLDOWN) {
+            runCatching { android.util.Log.w("YunoRoute", "SABR transient failure $count/$CONSECUTIVE_FAILURES_FOR_COOLDOWN on $bucket: $reason") }
+            return
+        }
         val elapsedUntil = clockMs() + SABR_COOLDOWN_MS
         val wallUntil = System.currentTimeMillis() + SABR_COOLDOWN_MS
         sabrCooldownUntil[bucket] = elapsedUntil
@@ -150,10 +158,11 @@ object RouteMemory {
             ?.putString(KEY_WINNER_PREFIX + bucket, PlaybackRoute.OFFICIAL_YUNO_NEWPIPE.name)
             ?.putLong(KEY_COOLDOWN_UNTIL_PREFIX + bucket, wallUntil)
             ?.apply()
-        runCatching { android.util.Log.w("YunoRoute", "SABR cooldown 30m on $bucket: $reason") }
+        runCatching { android.util.Log.w("YunoRoute", "SABR cooldown 5m on $bucket after $count failures: $reason") }
     }
 
     fun clearCooldowns() {
+        consecutiveFailures.clear()
         sabrCooldownUntil.clear()
         val editor = prefs?.edit()
         for (bucket in listOf("wifi", "mobile", "other")) {
@@ -165,6 +174,7 @@ object RouteMemory {
     }
 
     fun resetForTest() {
+        consecutiveFailures.clear()
         winners.clear()
         sabrCooldownUntil.clear()
         clockMs = { runCatching { SystemClock.elapsedRealtime() }.getOrElse { System.currentTimeMillis() } }

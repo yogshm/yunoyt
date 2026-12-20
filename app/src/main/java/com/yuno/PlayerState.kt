@@ -1550,6 +1550,7 @@ class PlayerState(
      */
     fun setQuality(height: Int?) {
         QualityPreference.set(height)
+        com.yuno.engine.RouteMemory.clearCooldowns()
         val player = controller ?: return
         val item = details?.item ?: current ?: return
         val position = player.currentPosition

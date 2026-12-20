@@ -907,7 +907,11 @@ object VideoCodecPreference {
 
     var hasHardwareAv1 by mutableStateOf(false)
         private set
+    var hasHardwareAv1_4k by mutableStateOf(false)
+        private set
     var hasHardwareVp9 by mutableStateOf(false)
+        private set
+    var hasHardwareVp9_4k by mutableStateOf(false)
         private set
     var hasHardwareAvc by mutableStateOf(true)
         private set
@@ -929,49 +933,74 @@ object VideoCodecPreference {
         onChanged?.invoke()
     }
 
+    /** Strictly blocks software AV1 at >= 1080p unless hardware 4K AV1 decoding is verified. */
+    fun allowsAv1ForHeight(height: Int): Boolean = when {
+        height >= 1080 -> hasHardwareAv1_4k
+        else -> hasHardwareAv1
+    }
+
     fun hardwareSummary(): String = when {
-        hasHardwareAv1 -> "Hardware AV1, VP9 & H.264 detected"
-        hasHardwareVp9 -> "Hardware VP9 & H.264 detected (no hardware AV1)"
+        hasHardwareAv1_4k -> "Hardware 4K AV1, VP9 & H.264 detected"
+        hasHardwareVp9_4k -> "Hardware 4K VP9 & H.264 (no HW 4K AV1)"
+        hasHardwareVp9 -> "Hardware VP9 & H.264 detected (no HW AV1)"
         else -> "Hardware H.264 detected"
     }
 
     fun resolvedMimePreferences(): Array<String> = when (mode) {
         PreferredVideoCodec.AUTO -> when {
-            hasHardwareAv1 -> arrayOf(MIME_AV1, MIME_VP9, MIME_AVC)
+            hasHardwareAv1_4k -> arrayOf(MIME_AV1, MIME_VP9, MIME_AVC)
             hasHardwareVp9 -> arrayOf(MIME_VP9, MIME_AVC)
             else -> arrayOf(MIME_AVC, MIME_VP9)
         }
-        PreferredVideoCodec.AV1 -> arrayOf(MIME_AV1, MIME_VP9, MIME_AVC)
-        PreferredVideoCodec.VP9 -> arrayOf(MIME_VP9, MIME_AVC, MIME_AV1)
+        PreferredVideoCodec.AV1 -> when {
+            hasHardwareAv1_4k -> arrayOf(MIME_AV1, MIME_VP9, MIME_AVC)
+            hasHardwareAv1 -> arrayOf(MIME_VP9, MIME_AV1, MIME_AVC)
+            else -> arrayOf(MIME_VP9, MIME_AVC)
+        }
+        PreferredVideoCodec.VP9 -> if (hasHardwareAv1_4k) arrayOf(MIME_VP9, MIME_AVC, MIME_AV1) else arrayOf(MIME_VP9, MIME_AVC)
         PreferredVideoCodec.H264 -> arrayOf(MIME_AVC, MIME_VP9)
     }
 
     private fun detectHardwareCodecs() {
         var av1 = false
+        var av1_4k = false
         var vp9 = false
+        var vp9_4k = false
         var avc = false
         runCatching {
             val list = android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS)
             for (info in list.codecInfos) {
                 if (info.isEncoder) continue
                 val name = info.name.lowercase(Locale.ROOT)
-                val isSoft = if (android.os.Build.VERSION.SDK_INT >= 29) {
-                    info.isSoftwareOnly || !info.isHardwareAccelerated
+                val isHardware = if (android.os.Build.VERSION.SDK_INT >= 29) {
+                    info.isHardwareAccelerated && !info.isSoftwareOnly
                 } else {
-                    name.startsWith("omx.google.") || name.startsWith("c2.android.") || name.contains(".sw.")
+                    !(name.startsWith("omx.google.") || name.startsWith("c2.android.") || name.contains(".sw.") || name.contains("dav1d"))
                 }
-                if (isSoft) continue
+                if (!isHardware) continue
                 for (type in info.supportedTypes) {
-                    when (type.lowercase(Locale.ROOT)) {
-                        MIME_AV1 -> av1 = true
-                        MIME_VP9 -> vp9 = true
+                    val lower = type.lowercase(Locale.ROOT)
+                    val supports4k = runCatching {
+                        info.getCapabilitiesForType(type)?.videoCapabilities?.isSizeSupported(3840, 2160) == true
+                    }.getOrDefault(false)
+                    when (lower) {
+                        MIME_AV1 -> {
+                            av1 = true
+                            if (supports4k) av1_4k = true
+                        }
+                        MIME_VP9 -> {
+                            vp9 = true
+                            if (supports4k) vp9_4k = true
+                        }
                         MIME_AVC -> avc = true
                     }
                 }
             }
         }
         hasHardwareAv1 = av1
+        hasHardwareAv1_4k = av1_4k
         hasHardwareVp9 = vp9
+        hasHardwareVp9_4k = vp9_4k
         hasHardwareAvc = avc || true
     }
 }

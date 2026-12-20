@@ -70,6 +70,7 @@ class YunoApplication : Application(), ImageLoaderFactory {
                     if (last != null && last != network) {
                         StreamCache.invalidateAll()
                         com.yuno.engine.SabrCache.invalidateAll()
+                        com.yuno.engine.RouteMemory.clearCooldowns()
                     }
                     last = network
                 }

@@ -626,6 +626,18 @@ fun VideoContent(
         if (state.holdSpeedActive) {
             HoldSpeedPill(Modifier.align(Alignment.TopCenter).padding(top = 12.dp).graphicsLayer { alpha = controlsAlpha() })
         }
+        if (PlaybackStats.enabled && state.error == null) {
+            StatsForNerdsOverlay(
+                state = state,
+                fullscreen = fullscreen,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(
+                        start = if (fullscreen) 18.dp else 10.dp,
+                        top = if (fullscreen) 54.dp else 10.dp,
+                    ),
+            )
+        }
 
         val error = state.error
         if (error != null) {
@@ -1728,6 +1740,15 @@ fun PlayerSettingsSheet(state: PlayerState, onDismiss: () -> Unit) {
             SheetRow("SponsorBlock", if (SponsorBlock.enabled) "Enabled" else "Off", selected = SponsorBlock.enabled) {
                 SponsorBlock.updateEnabled(!SponsorBlock.enabled)
             }
+            SheetRow(
+                "Stats for nerds",
+                if (PlaybackStats.enabled) "On · live codec & network overlay" else "Off",
+                selected = PlaybackStats.enabled,
+            ) {
+                val next = !PlaybackStats.enabled
+                PlaybackStats.enabled = next
+                if (next) onDismiss()
+            }
             if (state.fullscreen) {
                 SheetRow("Lock screen", "Disable accidental taps and swipes", selected = state.screenLocked) {
                     state.screenLocked = true
@@ -1735,6 +1756,105 @@ fun PlayerSettingsSheet(state: PlayerState, onDismiss: () -> Unit) {
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun StatsForNerdsOverlay(
+    state: PlayerState,
+    fullscreen: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    var bufferAheadSec by remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(PlaybackStats.enabled, state.current?.id) {
+        while (PlaybackStats.enabled) {
+            val ctrl = state.controller
+            bufferAheadSec = if (ctrl != null) {
+                ((ctrl.bufferedPosition - ctrl.currentPosition).coerceAtLeast(0L)) / 1000f
+            } else {
+                0f
+            }
+            kotlinx.coroutines.delay(500L)
+        }
+    }
+
+    val w = PlaybackStats.videoWidth
+    val h = PlaybackStats.videoHeight
+    val fps = PlaybackStats.videoFps
+    val resText = if (w > 0 && h > 0) {
+        if (fps > 0f) "${w}x${h}@${fps.toInt()}" else "${w}x${h}"
+    } else {
+        state.decodedHeight?.let { "${it}p" } ?: "—"
+    }
+    val hwTag = when (PlaybackStats.isHardwareDecoder) {
+        true -> "HW"
+        false -> "SW"
+        null -> "—"
+    }
+    val codecLine = "$resText · ${PlaybackStats.shortCodecLabel()} ($hwTag)"
+    val decoderLine = PlaybackStats.videoDecoderName.ifBlank { "pending" }
+    val dnsText = com.yuno.engine.FastDns.activeDnsStatusLabel()
+    val bitrateText = if (PlaybackStats.bitrateMbps > 0f) {
+        String.format(java.util.Locale.US, "%.1f Mbps", PlaybackStats.bitrateMbps)
+    } else {
+        "—"
+    }
+    val bufferText = String.format(java.util.Locale.US, "%.1fs", bufferAheadSec)
+
+    Column(
+        modifier = modifier
+            .widthIn(min = 210.dp, max = if (fullscreen) 320.dp else 270.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(Color.Black.copy(alpha = 0.72f))
+            .border(0.75.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(10.dp))
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = "Stats for nerds",
+                color = Color(0xFFFF3B5C),
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+            )
+            Icon(
+                imageVector = Icons.Rounded.Close,
+                contentDescription = "Close stats for nerds",
+                tint = Color.White.copy(alpha = 0.85f),
+                modifier = Modifier
+                    .size(16.dp)
+                    .clickable { PlaybackStats.enabled = false },
+            )
+        }
+        StatsLine("Engine", PlaybackStats.engineLabel)
+        StatsLine("Video", codecLine)
+        StatsLine("Decoder", decoderLine)
+        StatsLine("Network", "$bitrateText · $dnsText")
+        StatsLine("Buffer ahead", bufferText)
+        StatsLine("Dropped", "${PlaybackStats.droppedFrames} frames")
+    }
+}
+
+@Composable
+private fun StatsLine(label: String, value: String) {
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            text = "$label:",
+            color = Color.White.copy(alpha = 0.60f),
+            fontSize = 10.sp,
+            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+        )
+        Text(
+            text = value,
+            color = Color.White.copy(alpha = 0.94f),
+            fontSize = 10.sp,
+            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+            maxLines = 1,
+        )
     }
 }
 

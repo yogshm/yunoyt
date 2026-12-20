@@ -79,32 +79,21 @@ class PlaybackService : MediaSessionService() {
                 .apply { setSmallIcon(R.drawable.ic_stat_yuno) },
         )
         val bandwidthMeter = DefaultBandwidthMeter.Builder(this)
-            .setInitialBitrateEstimate(C.NETWORK_TYPE_WIFI, 10_000_000L)
-            .setInitialBitrateEstimate(C.NETWORK_TYPE_5G_NSA, 10_000_000L)
-            .setInitialBitrateEstimate(C.NETWORK_TYPE_5G_SA, 10_000_000L)
-            .setInitialBitrateEstimate(C.NETWORK_TYPE_4G, 6_000_000L)
+            .setInitialBitrateEstimate(C.NETWORK_TYPE_WIFI, 25_000_000L)
+            .setInitialBitrateEstimate(C.NETWORK_TYPE_5G_NSA, 25_000_000L)
+            .setInitialBitrateEstimate(C.NETWORK_TYPE_5G_SA, 25_000_000L)
+            .setInitialBitrateEstimate(C.NETWORK_TYPE_4G, 10_000_000L)
             .build()
         // The video renderer runs on AvSync's clock offset (TextureView lip sync).
         val sources = YouTubeMediaSourceFactory(this, bandwidthMeter)
-        val loadControl = DefaultLoadControl.Builder()
-            .setAllocator(DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE))
-            .setTargetBufferBytes(64 * 1024 * 1024)
-            .setBufferDurationsMs(
-                /* minBufferMs = */ 15_000,
-                /* maxBufferMs = */ 60_000,
-                /* bufferForPlaybackMs = */ 500,
-                /* bufferForPlaybackAfterRebufferMs = */ 1_500,
-            )
-            .setPrioritizeTimeOverSizeThresholds(false)
-            .setBackBuffer(180_000, /* retainBackBufferFromKeyframe = */ true)
-            .build()
+        val loadControl = AdaptiveBufferingLoadControl()
         val trackSelector = DefaultTrackSelector(
             this,
             AdaptiveTrackSelection.Factory(
                 /* minDurationForQualityIncreaseMs = */ 2_000,
-                /* maxDurationForQualityDecreaseMs = */ 25_000,
+                /* maxDurationForQualityDecreaseMs = */ 8_000,
                 /* minDurationToRetainAfterDiscardMs = */ 25_000,
-                /* bandwidthFraction = */ 0.75f,
+                /* bandwidthFraction = */ 0.85f,
             ),
         ).apply {
             // YouTube's 60 fps HD rungs can need a different decoder configuration
@@ -193,6 +182,61 @@ class PlaybackService : MediaSessionService() {
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) =
                 crossfade.onActiveDeckMediaTransition(mediaItem, reason)
         }
+        val analyticsListener = object : androidx.media3.exoplayer.analytics.AnalyticsListener {
+            override fun onVideoDecoderInitialized(
+                eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,
+                decoderName: String,
+                initializedTimestampMs: Long,
+                initializationDurationMs: Long,
+            ) {
+                PlaybackStats.videoDecoderName = decoderName
+                PlaybackStats.isHardwareDecoder = PlaybackStats.isHardwareDecoderName(decoderName)
+            }
+
+            override fun onVideoInputFormatChanged(
+                eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,
+                format: androidx.media3.common.Format,
+                decoderReuseEvaluation: androidx.media3.exoplayer.DecoderReuseEvaluation?,
+            ) {
+                PlaybackStats.videoWidth = format.width.coerceAtLeast(0)
+                PlaybackStats.videoHeight = format.height.coerceAtLeast(0)
+                PlaybackStats.videoFps = format.frameRate.takeIf { it > 0f } ?: 0f
+                PlaybackStats.videoCodecMime = format.codecs?.takeIf { it.isNotBlank() }
+                    ?: format.sampleMimeType.orEmpty()
+            }
+
+            override fun onDroppedVideoFrames(
+                eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,
+                droppedFrames: Int,
+                elapsedMs: Long,
+            ) {
+                PlaybackStats.droppedFrames += droppedFrames
+            }
+
+            override fun onBandwidthEstimate(
+                eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,
+                totalLoadTimeMs: Int,
+                totalBytesLoaded: Long,
+                bitrateEstimate: Long,
+            ) {
+                if (bitrateEstimate > 0L) {
+                    PlaybackStats.bitrateMbps = bitrateEstimate / 1_000_000f
+                }
+            }
+        }
+        val statsResetListener = object : Player.Listener {
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                PlaybackStats.droppedFrames = 0
+                PlaybackStats.videoDecoderName = ""
+                PlaybackStats.isHardwareDecoder = null
+                PlaybackStats.engineLabel = sources.routeLabel(mediaItem?.mediaId)
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                val id = activeDeckProvider().currentMediaItem?.mediaId
+                PlaybackStats.engineLabel = sources.routeLabel(id)
+            }
+        }
         fun attachListeners(deck: ExoPlayer) {
             deck.addListener(sponsorSkipper)
             deck.addListener(speedKeeper)
@@ -205,6 +249,8 @@ class PlaybackService : MediaSessionService() {
             deck.addListener(localSleepTimer)
             deck.addListener(preloader)
             deck.addListener(musicDeckListener)
+            deck.addListener(statsResetListener)
+            deck.addAnalyticsListener(analyticsListener)
         }
         fun detachListeners(deck: ExoPlayer) {
             deck.removeListener(sponsorSkipper)
@@ -218,6 +264,8 @@ class PlaybackService : MediaSessionService() {
             deck.removeListener(localSleepTimer)
             deck.removeListener(preloader)
             deck.removeListener(musicDeckListener)
+            deck.removeListener(statsResetListener)
+            deck.removeAnalyticsListener(analyticsListener)
         }
         val mainHandler = Handler(Looper.getMainLooper())
         crossfade = com.yuno.music.MusicCrossfadeController(
@@ -436,6 +484,117 @@ object StreamRecovery {
     /** Refetching failed: video ID and why, shown in the error panel. */
     var failed by mutableStateOf<Pair<String, Throwable>?>(null)
         internal set
+}
+
+/** Live diagnostic state for the optional "Stats for nerds" overlay (off by default). */
+object PlaybackStats {
+    var enabled by mutableStateOf(false)
+    var engineLabel by mutableStateOf("—")
+        internal set
+    var videoWidth by mutableStateOf(0)
+        internal set
+    var videoHeight by mutableStateOf(0)
+        internal set
+    var videoFps by mutableStateOf(0f)
+        internal set
+    var videoCodecMime by mutableStateOf("")
+        internal set
+    var videoDecoderName by mutableStateOf("")
+        internal set
+    var isHardwareDecoder by mutableStateOf<Boolean?>(null)
+        internal set
+    var bitrateMbps by mutableStateOf(0f)
+        internal set
+    var droppedFrames by mutableStateOf(0)
+        internal set
+
+    fun shortCodecLabel(): String {
+        val raw = videoCodecMime.lowercase(java.util.Locale.ROOT)
+        return when {
+            raw.contains("vp09") || raw.contains("vp9") -> "vp09"
+            raw.contains("av01") || raw.contains("av1") -> "av01"
+            raw.contains("avc") || raw.contains("h264") -> "avc1"
+            raw.contains("hev") || raw.contains("hvc") -> "hevc"
+            raw.isNotBlank() -> raw.substringAfter('/').substringBefore('.')
+            else -> "—"
+        }
+    }
+
+    internal fun isHardwareDecoderName(name: String): Boolean {
+        val lower = name.lowercase(java.util.Locale.ROOT)
+        if (lower.startsWith("omx.google.") || lower.startsWith("c2.android.") || lower.contains(".sw.") || lower.contains("dav1d")) {
+            return false
+        }
+        return runCatching {
+            val list = android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS)
+            val info = list.codecInfos.firstOrNull { !it.isEncoder && it.name.equals(name, ignoreCase = true) }
+            if (info != null && android.os.Build.VERSION.SDK_INT >= 29) {
+                info.isHardwareAccelerated && !info.isSoftwareOnly
+            } else {
+                true
+            }
+        }.getOrDefault(true)
+    }
+}
+
+/**
+ * Adaptive LoadControl that starts fast (500ms / 1500ms, 15s ahead) on Auto/<=1080p and switches
+ * immediately to deeper buffers (1000ms / 2000ms, 25s ahead, 64 MB cap) when 1440p/2160p is locked.
+ */
+@OptIn(UnstableApi::class)
+private class AdaptiveBufferingLoadControl(
+    private val targetBytes: Int = 64 * 1024 * 1024,
+    private val inner: DefaultLoadControl = DefaultLoadControl.Builder()
+        .setAllocator(DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE))
+        .setTargetBufferBytes(targetBytes)
+        .setBufferDurationsMs(
+            /* minBufferMs = */ 25_000,
+            /* maxBufferMs = */ 60_000,
+            /* bufferForPlaybackMs = */ 500,
+            /* bufferForPlaybackAfterRebufferMs = */ 1_500,
+        )
+        .setPrioritizeTimeOverSizeThresholds(false)
+        .setBackBuffer(180_000, /* retainBackBufferFromKeyframe = */ true)
+        .build(),
+) : LoadControl {
+    override fun onPrepared(playerId: PlayerId) = inner.onPrepared(playerId)
+    override fun onTracksSelected(
+        parameters: LoadControl.Parameters,
+        trackGroups: TrackGroupArray,
+        trackSelections: Array<out ExoTrackSelection?>,
+    ) = inner.onTracksSelected(parameters, trackGroups, trackSelections)
+    override fun onStopped(playerId: PlayerId) = inner.onStopped(playerId)
+    override fun onReleased(playerId: PlayerId) = inner.onReleased(playerId)
+    override fun getAllocator(playerId: PlayerId): Allocator = inner.getAllocator(playerId)
+    override fun getBackBufferDurationUs(playerId: PlayerId) = inner.getBackBufferDurationUs(playerId)
+    override fun retainBackBufferFromKeyframe(playerId: PlayerId) = inner.retainBackBufferFromKeyframe(playerId)
+    override fun shouldContinuePreloading(
+        playerId: PlayerId,
+        timeline: Timeline,
+        mediaPeriodId: MediaSource.MediaPeriodId,
+        bufferedDurationUs: Long,
+    ) = inner.shouldContinuePreloading(playerId, timeline, mediaPeriodId, bufferedDurationUs)
+
+    override fun shouldStartPlayback(parameters: LoadControl.Parameters): Boolean {
+        val isHighResPinned = (QualityPreference.height ?: 0) >= 1440
+        if (!isHighResPinned) return inner.shouldStartPlayback(parameters)
+        val requiredMs = if (parameters.rebuffering) 2_000L else 1_000L
+        val speed = maxOf(1f, parameters.playbackSpeed)
+        val neededUs = (requiredMs * 1_000L * speed).toLong()
+        return parameters.bufferedDurationUs >= neededUs
+    }
+
+    override fun shouldContinueLoading(parameters: LoadControl.Parameters): Boolean {
+        val isHighResPinned = (QualityPreference.height ?: 0) >= 1440
+        val minAheadMs = if (isHighResPinned) 25_000L else 15_000L
+        val minAheadUs = (minAheadMs * 1_000L * maxOf(1f, parameters.playbackSpeed)).toLong()
+        if (parameters.bufferedDurationUs >= minAheadUs &&
+            inner.getAllocator(parameters.playerId).totalBytesAllocated >= targetBytes
+        ) {
+            return false
+        }
+        return inner.shouldContinueLoading(parameters)
+    }
 }
 
 /**
@@ -875,36 +1034,44 @@ internal class YouTubeMediaSourceFactory(
     private val bandwidthMeter: androidx.media3.exoplayer.upstream.BandwidthMeter? = null,
 ) : MediaSource.Factory {
     private val appContext = context.applicationContext
-    // Dedicated HTTP/1.1 client for Media3 playback (isolated from Net.kt) prevents HTTP/2 head-of-line stalling
-    // when streaming parallel 1080p/4K video and audio segments on high-speed Wi-Fi/5G.
+    // Dedicated HTTP/2 + HTTP/1.1 client for Media3 playback (isolated from Net.kt) so 4K video,
+    // Opus audio, and SABR chunk requests multiplex cleanly without head-of-line stalling.
     private val playbackClient = Net.client.newBuilder()
         .dns(com.yuno.engine.FastDns)
-        .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
-        .connectionPool(okhttp3.ConnectionPool(12, 5, java.util.concurrent.TimeUnit.MINUTES))
+        .protocols(listOf(okhttp3.Protocol.HTTP_2, okhttp3.Protocol.HTTP_1_1))
+        .connectionPool(okhttp3.ConnectionPool(10, 5, java.util.concurrent.TimeUnit.MINUTES))
         .dispatcher(okhttp3.Dispatcher().apply { maxRequestsPerHost = 12 })
         .build().also { client ->
             com.yuno.engine.FastDns.warmPlaybackPool(client)
         }
-    // Uncached, non-redirecting HTTP/1.1 transport dedicated to stateful SABR POST responses.
+    // Uncached, non-redirecting HTTP/2+HTTP/1.1 transport dedicated directly to stateful SABR POST responses.
     private val sabrClient = playbackClient.newBuilder()
         .followRedirects(false)
         .followSslRedirects(false)
         .retryOnConnectionFailure(false)
         .connectTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
-        .readTimeout(12, java.util.concurrent.TimeUnit.SECONDS)
-        .callTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
+        .readTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+        .callTimeout(25, java.util.concurrent.TimeUnit.SECONDS)
         .build()
     private val activeRoutes = java.util.concurrent.ConcurrentHashMap<String, com.yuno.engine.PlaybackRoute>()
+    private val activeRouteLabels = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val upstreamDataSourceFactory: DataSource.Factory = DefaultDataSource.Factory(
         appContext,
         OkHttpDataSource.Factory(playbackClient).setUserAgent(Net.USER_AGENT),
     )
+    // Anti-throttle ~9.5 MB ranged chunking strictly for direct non-SABR googlevideo.com URLs.
+    private val chunkedUpstreamDataSourceFactory: DataSource.Factory =
+        com.yuno.engine.YoutubeChunkedDataSource.Factory(upstreamDataSourceFactory)
+    // Disk cache kept strictly for Music, Shorts, audio, and <= 1080p streams (bypassed for SABR and >= 1440p).
     private val dataSourceFactory: DataSource.Factory =
-        com.yuno.engine.MediaCacheManager.wrapFactory(appContext, upstreamDataSourceFactory)
+        com.yuno.engine.MediaCacheManager.wrapFactory(appContext, chunkedUpstreamDataSourceFactory)
     private val fallback = DefaultMediaSourceFactory(dataSourceFactory)
 
     fun isSabrActive(videoId: String?): Boolean =
         videoId != null && activeRoutes[videoId] == com.yuno.engine.PlaybackRoute.NEWTUBE_SABR
+
+    fun routeLabel(videoId: String?): String =
+        if (videoId == null) "—" else activeRouteLabels[videoId] ?: "NewPipe (Chunked HTTP)"
 
     override fun setDrmSessionManagerProvider(provider: DrmSessionManagerProvider): MediaSource.Factory =
         apply { fallback.setDrmSessionManagerProvider(provider) }
@@ -922,6 +1089,7 @@ internal class YouTubeMediaSourceFactory(
             StreamCache.get(id)?.let { musicInfo ->
                 com.yuno.music.MusicAudioCache.createAudioMediaSource(appContext, musicInfo, mediaItem)?.let {
                     activeRoutes[id] = com.yuno.engine.PlaybackRoute.OFFICIAL_YUNO_NEWPIPE
+                    activeRouteLabels[id] = "Music Audio"
                     return it
                 }
             }
@@ -945,62 +1113,164 @@ internal class YouTubeMediaSourceFactory(
                 if (sabrInfo != null) {
                     val sabrTransport = OkHttpDataSource.Factory(sabrClient)
                         .setUserAgent(sabrResolved.mediaUserAgent)
+                    val minBwBps = if (com.yuno.engine.RouteMemory.networkBucket(appContext) == "wifi") {
+                        25_000_000L
+                    } else {
+                        0L
+                    }
                     activeRoutes[id] = com.yuno.engine.PlaybackRoute.NEWTUBE_SABR
+                    activeRouteLabels[id] = "SABR (${sabrResolved.clientName})"
+                    PlaybackStats.engineLabel = activeRouteLabels[id] ?: "SABR"
                     Log.i("Yuno", "media source $id: NewTube SABR (${sabrInfo.tracks.size} tracks via ${sabrResolved.clientName})")
-                    return com.yuno.engine.sabr.SabrMediaSource(sabrInfo, sabrTransport, bandwidthMeter!!)
+                    return com.yuno.engine.sabr.SabrMediaSource(sabrInfo, sabrTransport, bandwidthMeter!!, minBwBps)
                 }
             }
         }
         activeRoutes[id] = com.yuno.engine.PlaybackRoute.OFFICIAL_YUNO_NEWPIPE
-        val info = StreamCache.get(id) ?: return fallback.createMediaSource(mediaItem)
+        val info = StreamCache.get(id) ?: run {
+            activeRouteLabels[id] = "NewPipe (Chunked HTTP)"
+            return fallback.createMediaSource(mediaItem)
+        }
         when (val live = info.liveSource()) {
-            is LiveSource.Dash -> return liveDash(live.url, mediaItem)
-            is LiveSource.Hls -> return liveHls(live.url, mediaItem)
+            is LiveSource.Dash -> {
+                activeRouteLabels[id] = "Live DASH"
+                return liveDash(live.url, mediaItem)
+            }
+            is LiveSource.Hls -> {
+                activeRouteLabels[id] = "Live HLS"
+                return liveHls(live.url, mediaItem)
+            }
             null -> Unit
         }
         // Strictly scoped to Music Mode (`MUSIC_AUDIO_ONLY`): use the dedicated 100 MB audio cache + Wi-Fi/Mobile quality tier.
         if (PlayerAudioEngine.isMusicMode) {
-            com.yuno.music.MusicAudioCache.createAudioMediaSource(appContext, info, mediaItem)?.let { return it }
-        }
-        val picked = StreamSelection.pick(info)
-        // Auto: every quality as one adaptive set. A chosen quality stays pinned below.
-        if (QualityPreference.height == null && picked.audio != null) {
-            val adaptive = adaptiveVideo(info, mediaItem)
-            if (adaptive != null) {
-                Log.i("Yuno", "media source ${mediaItem.mediaId}: adaptive video ${StreamSelection.autoLadder(info).joinToString("/") { "${it.height}" }}p + audio itag ${picked.audio.itag}")
-                return MergingMediaSource(true, true, adaptive, source(picked.audio, info.duration, mediaItem))
+            com.yuno.music.MusicAudioCache.createAudioMediaSource(appContext, info, mediaItem)?.let {
+                activeRouteLabels[id] = "Music Audio"
+                return it
             }
         }
+        val picked = StreamSelection.pick(info)
+        val hwVideo = pickHardwareSafeVideo(info, QualityPreference.height)
+        // Auto: adaptive multi-representation DASH ladder (up to 2160p HW VP9 when available).
+        if (QualityPreference.height == null && picked.audio != null) {
+            val ladder = buildAdaptiveLadder(info)
+            val adaptive = if (ladder.size >= 2) adaptiveVideo(info, ladder, mediaItem) else null
+            if (adaptive != null) {
+                activeRouteLabels[id] = "NewPipe (Chunked DASH)"
+                PlaybackStats.engineLabel = "NewPipe (Chunked DASH)"
+                Log.i("Yuno", "media source ${mediaItem.mediaId}: adaptive video ${ladder.joinToString("/") { "${it.height}" }}p + audio itag ${picked.audio.itag}")
+                return MergingMediaSource(true, true, adaptive, source(picked.audio, info.duration, mediaItem, bypassDiskCache = false))
+            }
+        }
+        val video = hwVideo ?: picked.video
+        val audio = picked.audio
+        val bypassCacheForVideo = (video?.height ?: 0) >= 1440
+        activeRouteLabels[id] = if (video?.itagItem != null && info.duration > 0) "NewPipe (Chunked DASH)" else "NewPipe (Chunked HTTP)"
+        PlaybackStats.engineLabel = activeRouteLabels[id] ?: "NewPipe (Chunked DASH)"
         Log.i(
             "Yuno",
-            "media source ${mediaItem.mediaId}: " + if (picked.usesSeparate) "video itag ${picked.video?.itag} (${picked.video?.height}p) + audio itag ${picked.audio?.itag}"
-            else "combined fallback itag ${picked.muxed?.itag} (${picked.muxed?.height}p); video=${picked.video != null} audio=${picked.audio != null}; " +
+            "media source ${mediaItem.mediaId}: " + if (video != null && audio != null) "video itag ${video.itag} (${video.height}p ${video.codec}) + audio itag ${audio.itag}"
+            else "combined fallback itag ${picked.muxed?.itag} (${picked.muxed?.height}p); video=${video != null} audio=${audio != null}; " +
                 "audio offered: " + info.audioStreams.joinToString { "${it.itag}/${it.format}/${it.deliveryMethod}/url=${it.isUrl}/${it.audioTrackType}" },
         )
-        val video = picked.video
-        val audio = picked.audio
         return when {
             video != null && audio != null -> MergingMediaSource(
                 /* adjustPeriodTimeOffsets = */ true,
                 /* clipDurations = */ true,
-                source(video, info.duration, mediaItem),
-                source(audio, info.duration, mediaItem),
+                source(video, info.duration, mediaItem, bypassDiskCache = bypassCacheForVideo),
+                source(audio, info.duration, mediaItem, bypassDiskCache = false),
             )
-            picked.muxed != null -> source(picked.muxed, info.duration, mediaItem)
+            picked.muxed != null -> source(picked.muxed, info.duration, mediaItem, bypassDiskCache = (picked.muxed.height >= 1440))
             // Nothing playable: let the default factory fail on the watch URL so the
             // player reports an error instead of hanging.
             else -> fallback.createMediaSource(mediaItem)
         }
     }
 
+    /** Strictly blocks software AV1 at >= 1080p/4K and prefers HW VP9 for 1440p/2160p. */
+    private fun pickHardwareSafeVideo(
+        info: org.schabi.newpipe.extractor.stream.StreamInfo,
+        chosenHeight: Int?,
+    ): org.schabi.newpipe.extractor.stream.VideoStream? {
+        val candidates = info.videoOnlyStreams
+            .filter {
+                it.isUrl &&
+                    it.deliveryMethod == org.schabi.newpipe.extractor.stream.DeliveryMethod.PROGRESSIVE_HTTP &&
+                    it.height > 0
+            }
+        if (candidates.isEmpty()) return null
+        val ceiling = chosenHeight ?: 2160
+        val scoped = candidates.filter { it.height <= ceiling }.ifEmpty { candidates }
+        val hwSafe = scoped.filter { vs ->
+            val codec = vs.codec.orEmpty().lowercase(java.util.Locale.ROOT)
+            !(codec.startsWith("av01") && !VideoCodecPreference.allowsAv1ForHeight(vs.height))
+        }.ifEmpty { scoped }
+        fun codecRank(vs: org.schabi.newpipe.extractor.stream.VideoStream): Int {
+            val c = vs.codec.orEmpty().lowercase(java.util.Locale.ROOT)
+            return when {
+                vs.height >= 1440 && (c.startsWith("vp9") || c.startsWith("vp09")) -> 0
+                c.startsWith("avc") -> 0
+                c.startsWith("vp9") || c.startsWith("vp09") -> 1
+                c.startsWith("av01") -> if (VideoCodecPreference.allowsAv1ForHeight(vs.height)) 1 else 3
+                else -> 4
+            }
+        }
+        return hwSafe
+            .sortedWith(
+                compareBy<org.schabi.newpipe.extractor.stream.VideoStream> {
+                    if (it.height <= ceiling) ceiling - it.height else it.height
+                }
+                    .thenBy { codecRank(it) }
+                    .thenByDescending { it.fps }
+                    .thenByDescending { it.bitrate },
+            )
+            .firstOrNull()
+    }
+
+    /** Builds an adaptive multi-rung ladder up to 2160p HW VP9 (never software AV1 >= 1080p). */
+    private fun buildAdaptiveLadder(
+        info: org.schabi.newpipe.extractor.stream.StreamInfo,
+    ): List<org.schabi.newpipe.extractor.stream.VideoStream> {
+        val usable = info.videoOnlyStreams.filter {
+            it.isUrl &&
+                it.deliveryMethod == org.schabi.newpipe.extractor.stream.DeliveryMethod.PROGRESSIVE_HTTP &&
+                it.height in 1..2160 &&
+                it.itagItem != null
+        }
+        val hwSafe = usable.filter { vs ->
+            val c = vs.codec.orEmpty().lowercase(java.util.Locale.ROOT)
+            !(c.startsWith("av01") && !VideoCodecPreference.allowsAv1ForHeight(vs.height))
+        }.ifEmpty { usable }
+        val vp9 = hwSafe.filter {
+            val c = it.codec.orEmpty().lowercase(java.util.Locale.ROOT)
+            c.startsWith("vp9") || c.startsWith("vp09")
+        }
+        val avc = hwSafe.filter { it.codec.orEmpty().lowercase(java.util.Locale.ROOT).startsWith("avc") }
+        val hasHighResVp9 = VideoCodecPreference.hasHardwareVp9 && vp9.any { it.height >= 1440 }
+        val family = when {
+            hasHighResVp9 -> vp9
+            VideoCodecPreference.hasHardwareVp9 && vp9.isNotEmpty() && avc.isEmpty() -> vp9
+            avc.isNotEmpty() -> avc
+            vp9.isNotEmpty() -> vp9
+            else -> hwSafe
+        }
+        return family
+            .groupBy { it.height }
+            .map { (_, sameHeight) -> sameHeight.maxBy { it.fps * 100_000L + it.bitrate } }
+            .sortedBy { it.height }
+    }
+
     /**
-     * One DASH adaptation set holding every rung of the Auto ladder. NewPipe generates a
-     * manifest per stream; their single representations are lifted into one set so the
-     * player can start low and switch up at segment boundaries.
+     * One DASH adaptation set holding every rung of the Auto ladder (up to 4K HW VP9).
+     * Bypasses SimpleCache writes when >= 1440p rungs exist so 4K bursts never stall on flash I/O.
      */
-    private fun adaptiveVideo(info: org.schabi.newpipe.extractor.stream.StreamInfo, mediaItem: MediaItem): MediaSource? {
+    private fun adaptiveVideo(
+        info: org.schabi.newpipe.extractor.stream.StreamInfo,
+        ladder: List<org.schabi.newpipe.extractor.stream.VideoStream>,
+        mediaItem: MediaItem,
+    ): MediaSource? {
         val durationSec = info.duration.takeIf { it > 0 } ?: return null
-        val manifests = StreamSelection.autoLadder(info).mapNotNull { stream ->
+        val manifests = ladder.mapNotNull { stream ->
             runCatching {
                 val xml = YoutubeProgressiveDashManifestCreator.fromProgressiveStreamingUrl(stream.content, stream.itagItem!!, durationSec)
                 DashManifestParser().parse(Uri.parse(stream.content), ByteArrayInputStream(xml.toByteArray()))
@@ -1014,7 +1284,9 @@ internal class YouTubeMediaSourceFactory(
             C.TIME_UNSET, C.TIME_UNSET, C.TIME_UNSET, C.TIME_UNSET, null, null, null, null,
             listOf(Period("0", 0, listOf(AdaptationSet(0, C.TRACK_TYPE_VIDEO, representations, emptyList(), emptyList(), emptyList())))),
         )
-        return DashMediaSource.Factory(dataSourceFactory).createMediaSource(manifest, mediaItem)
+        val hasHighRes = ladder.any { it.height >= 1440 }
+        val dsFactory = if (hasHighRes) chunkedUpstreamDataSourceFactory else dataSourceFactory
+        return DashMediaSource.Factory(dsFactory).createMediaSource(manifest, mediaItem)
     }
 
     /** MeeTube's live route: the DASH manifest URL, refreshed by their live parser (never cached to disk). */
@@ -1029,19 +1301,25 @@ internal class YouTubeMediaSourceFactory(
             .setAllowChunklessPreparation(true)
             .createMediaSource(mediaItem.buildUpon().setUri(url).setMimeType(MimeTypes.APPLICATION_M3U8).build())
 
-    private fun source(stream: Stream, durationSec: Long, mediaItem: MediaItem): MediaSource {
+    private fun source(
+        stream: Stream,
+        durationSec: Long,
+        mediaItem: MediaItem,
+        bypassDiskCache: Boolean,
+    ): MediaSource {
         val url = stream.content
         val itag = stream.itagItem
+        val dsFactory = if (bypassDiskCache) chunkedUpstreamDataSourceFactory else dataSourceFactory
         if (itag != null && durationSec > 0) {
             val dash = runCatching {
                 val xml = YoutubeProgressiveDashManifestCreator.fromProgressiveStreamingUrl(url, itag, durationSec)
                 val manifest = DashManifestParser().parse(Uri.parse(url), ByteArrayInputStream(xml.toByteArray()))
-                DashMediaSource.Factory(dataSourceFactory).createMediaSource(manifest, mediaItem)
+                DashMediaSource.Factory(dsFactory).createMediaSource(manifest, mediaItem)
             }.getOrNull()
             if (dash != null) return dash
         }
-        // Manifest generation failed: plain progressive still plays, just less efficiently.
-        return ProgressiveMediaSource.Factory(dataSourceFactory)
+        // Manifest generation failed: chunked progressive still plays without post-8s throttling.
+        return ProgressiveMediaSource.Factory(dsFactory)
             .createMediaSource(mediaItem.buildUpon().setUri(url).build())
     }
 }

@@ -326,10 +326,11 @@ final class SabrProtocol {
                     if (policy.getVideoId() != null && !info.videoId.equals(policy.getVideoId())) {
                         throw new SabrException("unexpected_policy_video");
                     }
-                    if (policy.getBackoffTimeMs() < 0 || policy.getBackoffTimeMs() > 20_000) {
-                        throw new SabrException("unsupported_backoff");
+                    if (policy.getBackoffTimeMs() < 0 || policy.getBackoffTimeMs() > 60_000) {
+                        result.backoffMs = Math.max(0, Math.min(policy.getBackoffTimeMs(), 15_000));
+                    } else {
+                        result.backoffMs = Math.min(policy.getBackoffTimeMs(), 15_000);
                     }
-                    result.backoffMs = policy.getBackoffTimeMs();
                     if (policy.getPlaybackCookie() != null) {
                         result.cookie = policy.getPlaybackCookie();
                     }
