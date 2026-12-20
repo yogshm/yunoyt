@@ -1,6 +1,7 @@
 package com.yuno.music
 
 import android.view.HapticFeedbackConstants
+import com.yuno.tactilePress
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -172,13 +173,17 @@ fun MusicSearchScreen(
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                items(MusicSearchFilter.entries, key = { it.name }) { f ->
+                items(
+                    MusicSearchFilter.entries,
+                    key = { it.name },
+                    contentType = { "search_filter_chip" },
+                ) { f ->
                     val selected = f == filter
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(20.dp))
                             .background(if (selected) c.onSurface else c.surfaceContainerHigh)
-                            .clickable { onSelectFilter(f) }
+                            .tactilePress(scaleDown = 0.96f, hapticOnPress = true) { onSelectFilter(f) }
                             .padding(horizontal = 14.dp, vertical = 7.dp),
                     ) {
                         Text(
@@ -279,7 +284,11 @@ fun MusicSearchScreen(
                     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = bottomPad + 28.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    itemsIndexed(items, key = { idx, it -> "${scopeMode.name}_${idx}_${it.id}" }) { _, item ->
+                    itemsIndexed(
+                        items,
+                        key = { idx, it -> "${scopeMode.name}_${idx}_${it.id}" },
+                        contentType = { _, it -> if (it.isArtist) "artist_result" else if (it.isAlbum || it.isPlaylist || it.collectionType != null) "collection_result" else "track_result" },
+                    ) { _, item ->
                         val isCollectionOrArtist = item.isArtist || item.isAlbum || item.isPlaylist || item.collectionType != null
                         val track = if (!isCollectionOrArtist) {
                             item.videoId?.let { tracksById[it] ?: item.toTrack() }
@@ -484,6 +493,7 @@ private fun MusicSearchSuggestionsContent(
         itemsIndexed(
             items = mergedQueries,
             key = { idx, item -> "sq_${idx}_${item.isHistory}_${item.query}" },
+            contentType = { _, _ -> "query_suggestion" },
         ) { _, suggestion ->
             SuggestionQueryRow(
                 suggestion = suggestion,
@@ -496,7 +506,7 @@ private fun MusicSearchSuggestionsContent(
         }
 
         if (mergedQueries.isNotEmpty() && entities.isNotEmpty()) {
-            item(key = "suggestions_divider") {
+            item(key = "suggestions_divider", contentType = "divider") {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -508,7 +518,7 @@ private fun MusicSearchSuggestionsContent(
         }
 
         if (entities.isNotEmpty()) {
-            item(key = "entities_label") {
+            item(key = "entities_label", contentType = "section_header") {
                 Text(
                     text = if (scopeMode == MusicSearchScope.YOUR_LIBRARY) "From Your Library" else "Top Matches",
                     fontSize = 11.5.sp,
@@ -523,6 +533,7 @@ private fun MusicSearchSuggestionsContent(
         itemsIndexed(
             items = entities,
             key = { idx, item -> "ent_${idx}_${item.id}" },
+            contentType = { _, item -> if (item.isArtist) "artist_entity" else "media_entity" },
         ) { _, item ->
             val isCollectionOrArtist = item.isArtist || item.isAlbum || item.isPlaylist || item.collectionType != null
             val track = if (!isCollectionOrArtist) item.toTrack() else null

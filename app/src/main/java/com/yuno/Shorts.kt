@@ -36,6 +36,7 @@ import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -45,18 +46,37 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.pager.PagerDefaults
+import androidx.compose.foundation.pager.PagerSnapDistance
 import androidx.compose.foundation.pager.VerticalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.border
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Block
+import androidx.compose.material.icons.rounded.BookmarkBorder
+import androidx.compose.material.icons.rounded.ClosedCaption
+import androidx.compose.material.icons.rounded.FastForward
+import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.OpenInFull
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.ThumbDown
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Immutable
+import kotlinx.coroutines.flow.distinctUntilChanged
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -309,6 +329,15 @@ object ShortsTimer {
  * Shorts to play in the pager instead of the feed ([ShortsState.openList]): a channel's, from
  * [start]. [more] loads the page after [next] (null: the list ends there).
  */
+@Immutable
+data class ShortItem(
+    val videoId: String,
+    val title: String,
+    val channel: String,
+    val channelUrl: String? = null,
+    val thumbnail: String? = null,
+)
+
 class ShortsList(val items: List<VideoItem>, val start: Int, val next: String? = null, val more: (suspend (String) -> FeedPage)? = null)
 
 @Stable
@@ -363,6 +392,13 @@ class ShortsState(context: Context, private val scope: CoroutineScope) {
     var covered by mutableStateOf(false)
     var clearScreen by mutableStateOf(false)
     fun toggleClearScreen() { clearScreen = !clearScreen }
+    var moreMenuOpen by mutableStateOf(false)
+    var captionsEnabled by mutableStateOf(false)
+    private var holding2xState by mutableStateOf(false)
+    val holding2x: Boolean get() = holding2xState
+    private var playbackSpeedState by mutableFloatStateOf(1.0f)
+    val playbackSpeed: Float get() = playbackSpeedState
+    val currentPositionMs: Long get() = assigned[index]?.exo?.currentPosition?.coerceAtLeast(0L) ?: 0L
     private var commentsFor: String? = null
 
     // ── Playback ──
@@ -531,12 +567,18 @@ class ShortsState(context: Context, private val scope: CoroutineScope) {
         lookaheadJob?.cancel()
         lookaheadJob = null
         lookaheadId = null
+        com.yuno.engine.ShortsPreloadManager.cancelAll()
         commentsOpen = false
         channelMenu = false
+        moreMenuOpen = false
+        holding2xState = false
         covered = false
         playing = false
         buffering = false
-        pool.forEach { it.exo.playWhenReady = false }
+        pool.forEach {
+            it.exo.playWhenReady = false
+            it.exo.setPlaybackSpeed(playbackSpeed)
+        }
         val back = saved
         if (back != null) {
             saved = null
@@ -609,7 +651,14 @@ class ShortsState(context: Context, private val scope: CoroutineScope) {
         foreground = value
         if (active) tick()
         // In the background the waiting player ([prewarm]) gives its decoder back.
-        else if (!value) releasePlayers()
+        else if (!value) {
+            com.yuno.engine.ShortsPreloadManager.cancelAll()
+            releasePlayers()
+        }
+        if (!value) {
+            holding2xState = false
+            com.yuno.engine.ShortsPreloadManager.cancelAll()
+        }
     }
 
     /**
@@ -639,8 +688,15 @@ class ShortsState(context: Context, private val scope: CoroutineScope) {
     /** The pager settled on [page]. The short left behind rewinds, ready to play again. */
     fun select(page: Int) {
         if (page == index) return
-        assigned[index]?.exo?.let { it.playWhenReady = false; it.setSeekParameters(SeekParameters.EXACT); it.seekTo(0) }
+        assigned[index]?.exo?.let {
+            it.playWhenReady = false
+            it.setPlaybackSpeed(playbackSpeed)
+            it.setSeekParameters(SeekParameters.EXACT)
+            it.seekTo(0)
+        }
         scrub = null
+        holding2xState = false
+        moreMenuOpen = false
         index = page
         userPaused = false
         progress = 0f
@@ -648,6 +704,56 @@ class ShortsState(context: Context, private val scope: CoroutineScope) {
         channelMenu = false
         markShown()
         tick()
+    }
+
+    fun setHolding2x(on: Boolean) {
+        if (holding2xState == on) return
+        holding2xState = on
+        assigned[index]?.exo?.setPlaybackSpeed(if (on) 2.0f else playbackSpeedState)
+    }
+
+    fun setPlaybackSpeed(speed: Float) {
+        val clamped = speed.coerceIn(0.5f, 2.0f)
+        playbackSpeedState = clamped
+        if (!holding2xState) {
+            assigned[index]?.exo?.setPlaybackSpeed(clamped)
+        }
+    }
+
+    fun toggleCaptions() {
+        captionsEnabled = !captionsEnabled
+        onMessage(if (captionsEnabled) "Captions on" else "Captions off")
+    }
+
+    fun notInterested() {
+        val item = current ?: return
+        val token = item.feedback?.notInterested
+        if (!token.isNullOrBlank() && Account.signedIn) {
+            scope.launch { runCatching { InnerTube.sendFeedback(token) } }
+        }
+        val oldIndex = index
+        items = items.filterNot { it.id == item.id }
+        index = oldIndex.coerceIn(0, (items.size - 1).coerceAtLeast(0))
+        feedVersion++
+        moreMenuOpen = false
+        onMessage("Removed from Shorts feed")
+        tick()
+    }
+
+    fun toggleDislike() {
+        val id = current?.id ?: return
+        if (!Account.signedIn) { onMessage(str(R.string.shorts_sign_in_to_like)); return }
+        val before = accountStates[id] ?: VideoAccountState(LikeStatus.None, subscribed = null, channelId = null)
+        val next = if (before.like == LikeStatus.Dislike) LikeStatus.None else LikeStatus.Dislike
+        accountStates[id] = before.copy(like = next)
+        scope.launch {
+            runCatching { InnerTube.setLike(id, next) }
+                .onFailure {
+                    if (it is CancellationException) throw it
+                    accountStates[id]?.let { s -> accountStates[id] = s.copy(like = before.like) }
+                    onMessage("Couldn't update rating.")
+                }
+        }
     }
 
     private fun markShown() {
@@ -815,9 +921,11 @@ class ShortsState(context: Context, private val scope: CoroutineScope) {
         }
         // The bank may use the connection once what's playing and the previews don't need it.
         bankMay = started && previewBefore && (now == null || now.banked || now.loaded || now.lead >= LeadMs)
-        scheduleNextLookahead(if (started && nowOk) list.getOrNull(cur + 1)?.id else null)
+        if (started && nowOk) {
+            com.yuno.engine.ShortsPreloadManager.onActiveIndexChanged(app, list, cur)
+        }
         pool.forEach { it.noteLoaded() }
-        if (cur >= list.size - 4) loadMore()
+        if (cur >= list.size - 5) loadMore()
 
         playing = now?.exo?.isPlaying == true
         buffering = now != null && !failed.containsKey(curId) && (!now.prepared || now.exo.playbackState == Player.STATE_BUFFERING)
@@ -841,12 +949,34 @@ class ShortsState(context: Context, private val scope: CoroutineScope) {
             if (id in viewed) ShortsBank.forget(id)
             return true
         }
+        com.yuno.engine.ShortsPreloadManager.getResolved(id)?.let { preloaded ->
+            p.prepare(
+                "$why, preloaded",
+                com.yuno.engine.ShortsPreloadManager.createMediaSource(app, preloaded, item),
+                listOf(preloaded.video.url, preloaded.audio.url),
+                banked = false,
+            )
+            return true
+        }
         if (!details.containsKey(id)) return false
         val info = StreamCache.get(id)
-        val tracks = info?.let { ShortsBank.tracks(it) }
+        if (info == null) {
+            details.remove(id)
+            return false
+        }
+        val hwEntry = com.yuno.engine.ShortsPreloadManager.pickShortsEntry(id, info)
+        if (hwEntry != null) {
+            p.prepare(
+                "$why, cached",
+                com.yuno.engine.ShortsPreloadManager.createMediaSource(app, hwEntry, item),
+                listOf(hwEntry.video.url, hwEntry.audio.url),
+                banked = false,
+            )
+            return true
+        }
+        val tracks = ShortsBank.tracks(info)
         if (tracks == null) {
-            // Links expired (or the network changed) since they were fetched: fetch again.
-            if (info == null) details.remove(id) else failed[id] = "This Short can't play right now."
+            failed[id] = "This Short can't play right now."
             return false
         }
         p.prepare(why, ShortsBank.mediaSource(tracks.first, tracks.second, item), listOf(tracks.first.url, tracks.second.url), banked = false)
@@ -1155,14 +1285,14 @@ class ShortsState(context: Context, private val scope: CoroutineScope) {
 internal class ShortPlayer(context: Context, private val state: ShortsState) {
     val exo: ExoPlayer = ExoPlayer.Builder(context, SyncedRenderersFactory(context))
         .setMediaSourceFactory(YouTubeMediaSourceFactory(context))
-        // The whole short, up to a memory cap (four of these are alive at once); a waiting
-        // short only its first seconds ([capMs]).
-        .setLoadControl(CappedLoadControl(capUs = { capMs.let { if (it == Long.MAX_VALUE) it else it * 1_000 } }))
+        // Fast-start Shorts LoadControl (250ms start, 1000ms rebuffer, 6s/15s, 16 MB cap).
+        .setLoadControl(com.yuno.engine.ShortsPreloadManager.createFastLoadControl(capUs = { capMs.let { if (it == Long.MAX_VALUE) it else it * 1_000 } }))
         .setAudioAttributes(
             AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(),
             /* handleAudioFocus = */ true,
         )
         .setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS)
+        .setVideoScalingMode(C.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING)
         .build()
         .apply { repeatMode = Player.REPEAT_MODE_ONE }
 
@@ -1345,6 +1475,8 @@ fun ShortsScreen(
     navClearance: Dp,
     overlayBottom: Dp,
     onChannel: (String) -> Unit,
+    onOpenAsVideo: (VideoItem, Long) -> Unit = { _, _ -> },
+    onSaveToPlaylist: (VideoItem) -> Unit = {},
 ) {
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         Box(
@@ -1357,7 +1489,7 @@ fun ShortsScreen(
                 },
         ) {
             when {
-                shorts.items.isNotEmpty() -> key(shorts.feedVersion) { ShortsPager(shorts, overlayBottom, progress) }
+                shorts.items.isNotEmpty() -> key(shorts.feedVersion) { ShortsPager(shorts, overlayBottom, progress, onChannel) }
                 shorts.error != null && !shorts.loading -> ShortsProblem(shorts.error.orEmpty(), onRetry = shorts::refresh)
                 else -> CircularProgressIndicator(color = Ink, strokeWidth = 3.dp, modifier = Modifier.align(Alignment.Center).size(36.dp))
             }
@@ -1368,10 +1500,29 @@ fun ShortsScreen(
             }
         }
         ShortsChannelMenu(shorts, bottom = overlayBottom + 52.dp, onChannel = onChannel)
+        if (shorts.moreMenuOpen) {
+            val activeItem = shorts.current
+            if (activeItem != null) {
+                ShortsMoreMenuSheet(
+                    shorts = shorts,
+                    item = activeItem,
+                    onDismiss = { shorts.moreMenuOpen = false },
+                    onSaveToPlaylist = {
+                        shorts.moreMenuOpen = false
+                        onSaveToPlaylist(activeItem)
+                    },
+                    onOpenAsVideo = {
+                        val pos = shorts.currentPositionMs
+                        shorts.moreMenuOpen = false
+                        onOpenAsVideo(activeItem, pos)
+                    },
+                )
+            }
+        }
     }
 }
 
-/** Like, comments, share and the channel, down the right edge above the tab bar. */
+/** Like (with live count), Dislike, Comments, Share, and More (`⋮`) menu down the right edge. */
 @Composable
 private fun ShortsRail(shorts: ShortsState, page: Int, enabled: Boolean, modifier: Modifier = Modifier) {
     val context = LocalContext.current
@@ -1379,48 +1530,52 @@ private fun ShortsRail(shorts: ShortsState, page: Int, enabled: Boolean, modifie
     val details = shorts.details[item.id]
     val account = shorts.accountStates[item.id]
     val liked = account?.like == LikeStatus.Like
-    val subscribed = account?.subscribed == true
+    val disliked = account?.like == LikeStatus.Dislike
+    val likeCount = details?.likes?.takeIf { it >= 0L }?.let { formatCount(it) }
     Column(
         modifier,
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        RailButton(enabled, "Like", onClick = shorts::toggleLike) {
-            key(item.id, account != null) {
-                FlourishIcon(
-                    if (liked) SfIcons.ThumbUpFill else SfIcons.ThumbUp,
-                    null, active = liked, kind = Flourish.Pop, tint = Ink, size = 30.dp,
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            RailButton(enabled, "Like", onClick = shorts::toggleLike) {
+                key(item.id, account != null) {
+                    FlourishIcon(
+                        if (liked) SfIcons.ThumbUpFill else SfIcons.ThumbUp,
+                        null, active = liked, kind = Flourish.Pop, tint = if (liked) Color(0xFFFF2A55) else Ink, size = 29.dp,
+                    )
+                }
+            }
+            if (!likeCount.isNullOrBlank()) {
+                Text(
+                    text = likeCount,
+                    color = Ink,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
                 )
             }
         }
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            RailButton(enabled, "Dislike", onClick = shorts::toggleDislike) {
+                Icon(
+                    imageVector = Icons.Rounded.ThumbDown,
+                    contentDescription = null,
+                    tint = if (disliked) Color(0xFFFF2A55) else Ink,
+                    modifier = Modifier.size(26.dp),
+                )
+            }
+            Text(text = "Dislike", color = Ink.copy(alpha = 0.9f), fontSize = 10.5.sp, fontWeight = FontWeight.Medium)
+        }
         RailButton(enabled, "Comments", onClick = shorts::openComments) {
-            Icon(YunoIcons.Lyrics, contentDescription = null, tint = Ink, modifier = Modifier.size(28.dp))
+            Icon(YunoIcons.Lyrics, contentDescription = null, tint = Ink, modifier = Modifier.size(27.dp))
         }
         RailButton(enabled, "Share", onClick = {
             shareLink(context, "https://youtube.com/shorts/${item.id}", details?.item?.title ?: "")
         }) {
-            Icon(SfIcons.Share, contentDescription = null, tint = Ink, modifier = Modifier.size(28.dp))
+            Icon(SfIcons.Share, contentDescription = null, tint = Ink, modifier = Modifier.size(27.dp))
         }
-        Box(Modifier.size(48.dp).pressable(enabled = enabled, onClick = shorts::toggleChannelMenu), contentAlignment = Alignment.Center) {
-            Box(Modifier.size(40.dp)) {
-                ChannelAvatar(details?.item?.avatar, details?.item?.channel.orEmpty(), size = 40)
-                Box(
-                    Modifier
-                        .align(Alignment.BottomEnd)
-                        .offset(x = 3.dp, y = 2.dp)
-                        .size(16.dp)
-                        .squishOn(subscribed)
-                        .background(Ink, CircleShape),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        if (subscribed) CheckGlyph else PlusGlyph,
-                        contentDescription = if (subscribed) "Subscribed" else "Subscribe",
-                        tint = Color(0xFF141218),
-                        modifier = Modifier.size(11.dp),
-                    )
-                }
-            }
+        RailButton(enabled, "More options", onClick = { shorts.moreMenuOpen = true }) {
+            Icon(Icons.Rounded.MoreVert, contentDescription = null, tint = Ink, modifier = Modifier.size(27.dp))
         }
     }
 }
@@ -1428,32 +1583,159 @@ private fun ShortsRail(shorts: ShortsState, page: Int, enabled: Boolean, modifie
 @Composable
 private fun RailButton(enabled: Boolean, label: String, onClick: () -> Unit, content: @Composable () -> Unit) {
     Box(
-        Modifier.size(48.dp).pressable(enabled = enabled, onClick = onClick).semanticsLabel(label),
+        Modifier
+            .size(46.dp)
+            .tactilePress(enabled = enabled, scaleDown = 0.90f, hapticOnPress = true, onClick = onClick)
+            .semanticsLabel(label),
         contentAlignment = Alignment.Center,
     ) { content() }
 }
 
+@kotlin.OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ShortsPager(shorts: ShortsState, overlayBottom: Dp, barProgress: () -> Float) {
-    val pager = rememberPagerState(initialPage = shorts.index.coerceIn(0, (shorts.items.size - 1).coerceAtLeast(0))) { shorts.items.size }
-    LaunchedEffect(pager) { snapshotFlow { pager.settledPage }.collect { shorts.select(it) } }
-    VerticalPager(
-        state = pager,
-        modifier = Modifier.fillMaxSize(),
-        // The pages either side are composed, so their views (and loaded first frames) are ready mid-swipe.
-        beyondViewportPageCount = 1,
-        key = { shorts.items.getOrNull(it)?.id ?: it },
-    ) { page -> ShortPage(shorts, page, overlayBottom, barProgress) }
+private fun ShortsMoreMenuSheet(
+    shorts: ShortsState,
+    item: VideoItem,
+    onDismiss: () -> Unit,
+    onSaveToPlaylist: () -> Unit,
+    onOpenAsVideo: () -> Unit,
+) {
+    val c = MaterialTheme.colorScheme
+    val speeds = listOf(0.5f, 1.0f, 1.25f, 1.5f, 2.0f)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = Color(0xFF101016),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 24.dp),
+        ) {
+            Text(
+                text = "Shorts options",
+                color = Color.White,
+                fontWeight = FontWeight.Bold,
+                fontSize = 18.sp,
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+            )
+            // Speed picker row.
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(Icons.Rounded.Speed, null, tint = Color.White, modifier = Modifier.size(20.dp))
+                Text("Speed", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                Spacer(Modifier.weight(1f))
+                speeds.forEach { spd ->
+                    val selected = abs(shorts.playbackSpeed - spd) < 0.05f
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (selected) Color(0xFFFF1F42) else Color.White.copy(alpha = 0.10f))
+                            .tactilePress(scaleDown = 0.94f, hapticOnPress = true) { shorts.setPlaybackSpeed(spd) }
+                            .padding(horizontal = 9.dp, vertical = 5.dp),
+                    ) {
+                        Text(
+                            text = "${if (spd == 1.0f) "1" else if (spd == 2.0f) "2" else spd}x",
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+            }
+            ShortsSheetItem(Icons.Rounded.ClosedCaption, if (shorts.captionsEnabled) "Captions · On" else "Captions · Off") {
+                shorts.toggleCaptions()
+                onDismiss()
+            }
+            ShortsSheetItem(Icons.Rounded.BookmarkBorder, "Save to playlist", onSaveToPlaylist)
+            ShortsSheetItem(Icons.Rounded.OpenInFull, "Open in full video player", onOpenAsVideo)
+            ShortsSheetItem(Icons.Rounded.Block, "Not interested", shorts::notInterested)
+            ShortsSheetItem(Icons.Rounded.Visibility, if (PlaybackStats.enabled) "Stats for nerds · On" else "Stats for nerds · Off") {
+                PlaybackStats.enabled = !PlaybackStats.enabled
+                onDismiss()
+            }
+        }
+    }
 }
 
 @Composable
-private fun ShortPage(shorts: ShortsState, page: Int, overlayBottom: Dp, barProgress: () -> Float) {
+private fun ShortsSheetItem(icon: ImageVector, label: String, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 20.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Icon(icon, contentDescription = null, tint = Color.White, modifier = Modifier.size(21.dp))
+        Text(label, color = Color.White, fontSize = 14.5.sp, fontWeight = FontWeight.Medium)
+    }
+}
+
+@Composable
+private fun ShortsPager(
+    shorts: ShortsState,
+    overlayBottom: Dp,
+    barProgress: () -> Float,
+    onChannel: (String) -> Unit,
+) {
+    val pager = rememberPagerState(initialPage = shorts.index.coerceIn(0, (shorts.items.size - 1).coerceAtLeast(0))) { shorts.items.size }
+    val fling = PagerDefaults.flingBehavior(
+        state = pager,
+        pagerSnapDistance = PagerSnapDistance.atMost(1),
+        snapPositionalThreshold = 0.25f,
+    )
+    LaunchedEffect(pager) {
+        snapshotFlow { pager.settledPage }
+            .distinctUntilChanged()
+            .collect { shorts.select(it) }
+    }
+    VerticalPager(
+        state = pager,
+        modifier = Modifier.fillMaxSize(),
+        flingBehavior = fling,
+        // Keep the adjacent pages composed so their views and thumbnails stay warm mid-swipe.
+        beyondViewportPageCount = 1,
+        key = { shorts.items.getOrNull(it)?.id ?: it },
+    ) { page -> ShortPage(shorts, page, overlayBottom, barProgress, onChannel) }
+}
+
+@Composable
+private fun ShortPage(
+    shorts: ShortsState,
+    page: Int,
+    overlayBottom: Dp,
+    barProgress: () -> Float,
+    onChannel: (String) -> Unit,
+) {
     val item = shorts.items.getOrNull(page) ?: return
     val details = shorts.details[item.id]
+    val account = shorts.accountStates[item.id]
     val failure = shorts.failed[item.id]
     val aspect = shorts.aspects[item.id] ?: details?.aspect ?: (9f / 16f)
     val onScreen = shorts.index == page
+    val subscribed = account?.subscribed == true
+    val pageView = LocalView.current
+    var captionExpanded by remember(item.id) { mutableStateOf(false) }
+    var tapFeedbackToken by remember(item.id) { mutableIntStateOf(0) }
+    var tapFeedbackPaused by remember(item.id) { mutableStateOf(false) }
+    var showShimmer by remember(item.id) { mutableStateOf(false) }
     DisposableEffect(page) { onDispose { shorts.forgetPage(page) } }
+    // Show subtle bottom loading shimmer ONLY if buffering takes > 450ms (no spinner flash on swipe).
+    LaunchedEffect(onScreen, shorts.buffering) {
+        if (onScreen && shorts.buffering) {
+            delay(450L)
+            showShimmer = true
+        } else {
+            showShimmer = false
+        }
+    }
     // Wide windows (Rail 3): the short as big as the window allows, never cropped — full height,
     // centred on a tablet, against the left edge on an open foldable (its details on the right page).
     val window = LocalWindowLayout.current
@@ -1474,8 +1756,27 @@ private fun ShortPage(shorts: ShortsState, page: Int, overlayBottom: Dp, barProg
             .background(Color.Black)
             .shortTaps(
                 page,
-                onTap = { if (shorts.index == page) shorts.togglePause() },
-                onDoubleTap = { at -> if (shorts.index == page && shorts.likeFromTap()) thumbs += TapThumb(at) },
+                onTap = {
+                    if (shorts.index == page) {
+                        pageView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        shorts.togglePause()
+                        tapFeedbackPaused = shorts.userPaused
+                        tapFeedbackToken++
+                    }
+                },
+                onDoubleTap = { at ->
+                    if (shorts.index == page) {
+                        pageView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        if (shorts.likeFromTap()) thumbs += TapThumb(at)
+                    }
+                },
+                onHoldStart = {
+                    if (shorts.index == page && !shorts.userPaused) {
+                        pageView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        shorts.setHolding2x(true)
+                    }
+                },
+                onHoldEnd = { shorts.setHolding2x(false) },
             ),
     ) {
         val wide = window.wide
@@ -1489,7 +1790,7 @@ private fun ShortPage(shorts: ShortsState, page: Int, overlayBottom: Dp, barProg
             )
         }
         Box(Modifier.fillMaxSize().clipToBounds()) {
-            // The short fits inside the screen. A smaller picture keeps black bars instead of being enlarged.
+            // Full-bleed vertical thumbnail stays underneath until onRenderedFirstFrame crossfades video in over 100ms.
             Box(
                 Modifier
                     .padding(start = videoStart)
@@ -1502,16 +1803,33 @@ private fun ShortPage(shorts: ShortsState, page: Int, overlayBottom: Dp, barProg
                 ShortVideo(shorts, page, Modifier.fillMaxSize())
             }
         }
-        // Shades for the status bar's icons and the text.
+        // Subtle top & bottom legibility scrims.
         Box(
             Modifier.fillMaxWidth().height(110.dp)
-                .background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.38f), Color.Black.copy(alpha = 0f)))),
+                .background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.42f), Color.Black.copy(alpha = 0f)))),
         )
         Box(
-            Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(330.dp)
-                .background(Brush.verticalGradient(0f to Color.Black.copy(alpha = 0f), 0.35f to Color.Black.copy(alpha = 0.18f), 1f to Color.Black.copy(alpha = 0.62f))),
+            Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(340.dp)
+                .background(Brush.verticalGradient(0f to Color.Black.copy(alpha = 0f), 0.35f to Color.Black.copy(alpha = 0.22f), 1f to Color.Black.copy(alpha = 0.72f))),
         )
-        // A finger on the progress line: the words make way for the time it lands on.
+        // Floating 2x >> speed pill while holding.
+        if (onScreen && shorts.holding2x) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 50.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.68f))
+                    .border(0.8.dp, Color.White.copy(alpha = 0.18f), CircleShape)
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Text("2x", color = Ink, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                Icon(Icons.Rounded.FastForward, contentDescription = null, tint = Ink, modifier = Modifier.size(16.dp))
+            }
+        }
+        // A finger on the progress line: gently fade side icons & caption to 0.15f so video stays clear.
         val scrubbing = onScreen && shorts.scrub != null
         val reduced = rememberReducedMotion()
         val swell by animateFloatAsState(
@@ -1519,28 +1837,71 @@ private fun ShortPage(shorts: ShortsState, page: Int, overlayBottom: Dp, barProg
             if (reduced) tween(0) else spring(dampingRatio = 0.8f, stiffness = 900f),
             label = "shortScrub",
         )
-        if (details != null) {
-            val shade = LocalTextStyle.current.copy(shadow = Shadow(Color.Black.copy(alpha = 0.3f), Offset(0f, 2f), 4f))
-            // Wide: in the margin beside the short, a size up — the left one on a tablet (the glass bar
-            // has the right), the right page on an open foldable, above the bar.
-            val textPlace = when {
-                !wide -> Modifier.fillMaxWidth().padding(start = 16.dp, end = 84.dp, bottom = overlayBottom + LineRoom)
-                window.foldX != null -> Modifier.fillMaxWidth().padding(start = videoWidth + 28.dp, end = 28.dp, bottom = overlayBottom + 8.dp)
-                else -> Modifier.width(videoStart).padding(start = 32.dp, end = 32.dp, bottom = 40.dp)
-            }
-            Column(Modifier.align(Alignment.BottomStart).then(textPlace).graphicsLayer { alpha = (1f - swell) * clearAlpha }) {
-                Text(details.item.channel, color = Ink, fontWeight = FontWeight.SemiBold, fontSize = if (wide) 16.sp else 14.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, style = shade)
-                if (details.item.title.isNotBlank()) {
-                    Spacer(Modifier.height(6.dp))
+        val chromeFade = lerpF(1f, 0.15f, swell) * clearAlpha
+        val displayTitle = details?.item?.title?.takeIf { it.isNotBlank() } ?: item.title
+        val displayChannel = details?.item?.channel?.takeIf { it.isNotBlank() } ?: item.channel
+        val channelUrl = details?.item?.channelUrl ?: item.channelUrl
+        val shade = LocalTextStyle.current.copy(shadow = Shadow(Color.Black.copy(alpha = 0.35f), Offset(0f, 2f), 4f))
+        val textPlace = when {
+            !wide -> Modifier.fillMaxWidth().padding(start = 16.dp, end = 78.dp, bottom = overlayBottom + LineRoom)
+            window.foldX != null -> Modifier.fillMaxWidth().padding(start = videoWidth + 28.dp, end = 28.dp, bottom = overlayBottom + 8.dp)
+            else -> Modifier.width(videoStart).padding(start = 32.dp, end = 32.dp, bottom = 40.dp)
+        }
+        Column(Modifier.align(Alignment.BottomStart).then(textPlace).graphicsLayer { alpha = chromeFade }) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .clickable(enabled = !channelUrl.isNullOrBlank()) { channelUrl?.let(onChannel) },
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    ChannelAvatar(details?.item?.avatar ?: item.avatar, displayChannel, size = 34)
                     Text(
-                        details.item.title, color = Ink, fontSize = if (wide) 19.sp else 14.sp, lineHeight = if (wide) 25.sp else 19.sp,
-                        fontWeight = if (wide) FontWeight.Bold else null, maxLines = if (wide) 5 else 3, overflow = TextOverflow.Ellipsis, style = shade,
+                        text = displayChannel.ifBlank { "Creator" },
+                        color = Ink,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = if (wide) 15.5.sp else 14.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = shade,
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(if (subscribed) Color.White.copy(alpha = 0.20f) else Color.White)
+                        .tactilePress(enabled = onScreen, scaleDown = 0.94f, hapticOnPress = true, onClick = shorts::toggleSubscribe)
+                        .padding(horizontal = 11.dp, vertical = 5.dp),
+                ) {
+                    Text(
+                        text = if (subscribed) "Subscribed" else "Subscribe",
+                        color = if (subscribed) Ink else Color.Black,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
                     )
                 }
             }
+            if (displayTitle.isNotBlank()) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    displayTitle,
+                    color = Ink,
+                    fontSize = if (wide) 18.sp else 13.8.sp,
+                    lineHeight = if (wide) 24.sp else 18.5.sp,
+                    fontWeight = if (wide) FontWeight.Bold else FontWeight.Normal,
+                    maxLines = if (captionExpanded) 8 else if (wide) 5 else 2,
+                    overflow = TextOverflow.Ellipsis,
+                    style = shade,
+                    modifier = Modifier.clickable { captionExpanded = !captionExpanded },
+                )
+            }
         }
-        // How far in (#48): a line between the words and the glass bar (on a wide window, along the
-        // short's own bottom); drag along it, or tap it, to go anywhere in the short (#44).
+        // Ultra-slim 2.5dp red bottom scrubber (expands smoothly to 6dp while scrubbing).
         val lineStart = if (wide) videoStart + LineInset else LineInset
         val lineWidth = (if (wide) videoWidth else maxWidth) - LineInset * 2 - (if (wide) 0.dp else 56.dp)
         val lineCentre = if (wide) LineWideBottom else overlayBottom - LineOverBar
@@ -1550,8 +1911,8 @@ private fun ShortPage(shorts: ShortsState, page: Int, overlayBottom: Dp, barProg
             val length = shorts.durationMs
             Text(
                 "${formatDuration((at * length).toLong())} / ${formatDuration(length)}",
-                color = Ink, fontSize = 30.sp, fontWeight = FontWeight.Bold,
-                style = LocalTextStyle.current.copy(shadow = Shadow(Color.Black.copy(alpha = 0.45f), Offset(0f, 2f), 8f)),
+                color = Ink, fontSize = 26.sp, fontWeight = FontWeight.Bold,
+                style = LocalTextStyle.current.copy(shadow = Shadow(Color.Black.copy(alpha = 0.50f), Offset(0f, 2f), 8f)),
                 modifier = Modifier
                     .align(Alignment.BottomStart)
                     .padding(start = lineStart, bottom = lineCentre + LineTimeRaise)
@@ -1559,6 +1920,15 @@ private fun ShortPage(shorts: ShortsState, page: Int, overlayBottom: Dp, barProg
                     .wrapContentWidth()
                     .graphicsLayer { alpha = swell; translationY = (1f - swell) * 12.dp.toPx() },
             )
+        }
+        val shimmerOffset = remember { Animatable(0f) }
+        LaunchedEffect(showShimmer) {
+            if (showShimmer) {
+                while (true) {
+                    shimmerOffset.snapTo(0f)
+                    shimmerOffset.animateTo(1f, tween(900, easing = LinearEasing))
+                }
+            }
         }
         Box(
             Modifier
@@ -1579,13 +1949,11 @@ private fun ShortPage(shorts: ShortsState, page: Int, overlayBottom: Dp, barProg
                             while (true) {
                                 val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
                                 if (!change.pressed) {
-                                    // A tap on the line jumps there; consumed, so it isn't also the page's pause.
                                     if (!dragging) { change.consume(); shorts.scrubTo(at(change.position.x)) }
                                     break
                                 }
                                 moved += change.positionChange()
                                 if (!dragging) {
-                                    // Up or down first: a swipe to the next short, the pager's.
                                     if (abs(moved.y) > slop && abs(moved.y) >= abs(moved.x)) return@awaitEachGesture
                                     if (abs(moved.x) <= slop) continue
                                     dragging = true
@@ -1600,35 +1968,74 @@ private fun ShortPage(shorts: ShortsState, page: Int, overlayBottom: Dp, barProg
                     }
                 }
                 .drawBehind {
-                    val thick = lerpF(LineThickness.toPx(), LineScrubThickness.toPx(), swell)
+                    val thick = lerpF(2.5.dp.toPx(), LineScrubThickness.toPx(), swell)
                     val top = size.height / 2f - thick / 2f
                     val ends = CornerRadius(thick / 2f)
                     val fill = if (shorts.index == page) shorts.progress else 0f
-                    drawRoundRect(Color.White.copy(alpha = 0.3f), Offset(0f, top), Size(size.width, thick), ends)
-                    drawRoundRect(Ink, Offset(0f, top), Size(size.width * fill, thick), ends)
-                    if (swell > 0f) drawCircle(Ink, LineKnob.toPx() * swell, Offset(size.width * fill, size.height / 2f))
+                    drawRoundRect(Color.White.copy(alpha = 0.28f), Offset(0f, top), Size(size.width, thick), ends)
+                    if (showShimmer && !scrubbing) {
+                        val segW = size.width * 0.34f
+                        val startX = (size.width + segW) * shimmerOffset.value - segW
+                        drawRoundRect(
+                            color = Color.White.copy(alpha = 0.72f),
+                            topLeft = Offset(startX.coerceAtLeast(0f), top),
+                            size = Size((startX + segW).coerceAtMost(size.width) - startX.coerceAtLeast(0f), thick),
+                            cornerRadius = ends,
+                        )
+                    } else {
+                        drawRoundRect(Color(0xFFFF0033), Offset(0f, top), Size(size.width * fill, thick), ends)
+                    }
+                    if (swell > 0f) drawCircle(Color(0xFFFF0033), LineKnob.toPx() * swell, Offset(size.width * fill, size.height / 2f))
                 },
         )
-        when {
-            failure != null -> Column(Modifier.align(Alignment.Center).padding(horizontal = 40.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        if (failure != null) {
+            Column(Modifier.align(Alignment.Center).padding(horizontal = 40.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(stringResource(R.string.shorts_cant_play_title), color = Ink, fontWeight = FontWeight.Bold, fontSize = 16.sp)
                 Spacer(Modifier.height(6.dp))
                 Text(failure, color = Ink.copy(alpha = 0.8f), fontSize = 13.5.sp, textAlign = TextAlign.Center)
             }
-            onScreen && shorts.buffering -> CircularProgressIndicator(color = Ink, strokeWidth = 3.dp, modifier = Modifier.align(Alignment.Center).size(36.dp))
         }
-        val pausedAlpha by animateFloatAsState(if (onScreen && shorts.userPaused) 1f else 0f, tween(160), label = "shortPaused")
-        Icon(
-            SfIcons.PlayFill, contentDescription = null, tint = Ink,
-            modifier = Modifier.align(Alignment.Center).size(56.dp).graphicsLayer { alpha = pausedAlpha * 0.9f },
-        )
+        // Single-tap crisp center play/pause icon pop (250ms scale + fade).
+        val tapPopAlpha = remember { Animatable(0f) }
+        val tapPopScale = remember { Animatable(0.75f) }
+        LaunchedEffect(tapFeedbackToken) {
+            if (tapFeedbackToken > 0) {
+                tapPopAlpha.snapTo(1f)
+                tapPopScale.snapTo(0.72f)
+                launch { tapPopScale.animateTo(1.1f, tween(250, easing = UiMotion.FastOutSlowEasing)) }
+                delay(120L)
+                tapPopAlpha.animateTo(0f, tween(130))
+            }
+        }
+        if (onScreen && tapPopAlpha.value > 0.01f) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .size(72.dp)
+                    .graphicsLayer {
+                        alpha = tapPopAlpha.value
+                        scaleX = tapPopScale.value
+                        scaleY = tapPopScale.value
+                    }
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.50f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = if (tapFeedbackPaused) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                    contentDescription = null,
+                    tint = Ink,
+                    modifier = Modifier.size(40.dp),
+                )
+            }
+        }
         if (!shorts.commentsOpen && !shorts.clearScreen) {
             ShortsRail(
                 shorts, page, enabled = onScreen,
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .padding(end = 8.dp, bottom = overlayBottom)
-                    .graphicsLayer { alpha = clearAlpha },
+                    .graphicsLayer { alpha = chromeFade },
             )
         }
         // Clear Screen toggle pill at top-right so Shorts can be watched cleanly.
@@ -1679,29 +2086,68 @@ private fun ShortPage(shorts: ShortsState, page: Int, overlayBottom: Dp, barProg
  * one within it is [onDoubleTap], and so is every further tap that follows as quickly (a run of
  * thumbs, as on YouTube) — none of them pause.
  */
-private fun Modifier.shortTaps(key: Any, onTap: () -> Unit, onDoubleTap: (Offset) -> Unit) =
+private fun Modifier.shortTaps(
+    key: Any,
+    onTap: () -> Unit,
+    onDoubleTap: (Offset) -> Unit,
+    onHoldStart: () -> Unit,
+    onHoldEnd: () -> Unit,
+) =
     this.then(
         Modifier.pointerInput(key) {
             val doubleTapMs = viewConfiguration.doubleTapTimeoutMillis
+            val holdMs = 380L
             coroutineScope {
                 var pendingTap: Job? = null
                 var lastUp = Long.MIN_VALUE / 2
                 var liking = false
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
-                    val up = waitForUpOrCancellation() ?: return@awaitEachGesture
-                    if ((up.position - down.position).getDistance() >= viewConfiguration.touchSlop ||
-                        up.uptimeMillis - down.uptimeMillis >= viewConfiguration.longPressTimeoutMillis
-                    ) return@awaitEachGesture
-                    val follows = down.uptimeMillis - lastUp < (if (liking) ThumbRunWindowMs else doubleTapMs)
-                    lastUp = up.uptimeMillis
-                    pendingTap?.cancel()
-                    if (follows) {
-                        liking = true
-                        onDoubleTap(up.position)
-                    } else {
-                        liking = false
-                        pendingTap = launch { delay(doubleTapMs); onTap() }
+                    var holding = false
+                    var movedTooFar = false
+                    val holdJob = launch {
+                        delay(holdMs)
+                        if (!movedTooFar) {
+                            holding = true
+                            pendingTap?.cancel()
+                            onHoldStart()
+                        }
+                    }
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!change.pressed) {
+                                holdJob.cancel()
+                                if (holding) {
+                                    onHoldEnd()
+                                    break
+                                }
+                                if (movedTooFar) break
+                                val follows = change.uptimeMillis - lastUp < (if (liking) ThumbRunWindowMs else doubleTapMs)
+                                lastUp = change.uptimeMillis
+                                pendingTap?.cancel()
+                                if (follows) {
+                                    liking = true
+                                    onDoubleTap(change.position)
+                                } else {
+                                    liking = false
+                                    pendingTap = launch { delay(doubleTapMs); onTap() }
+                                }
+                                break
+                            }
+                            if ((change.position - down.position).getDistance() >= viewConfiguration.touchSlop) {
+                                movedTooFar = true
+                                holdJob.cancel()
+                                if (holding) {
+                                    holding = false
+                                    onHoldEnd()
+                                }
+                            }
+                        }
+                    } finally {
+                        holdJob.cancel()
+                        if (holding) onHoldEnd()
                     }
                 }
             }
@@ -1892,6 +2338,11 @@ private fun ShortVideo(shorts: ShortsState, page: Int, modifier: Modifier) {
     val player = shorts.assigned[page]
     val latest by rememberUpdatedState(player)
     var surface by remember { mutableStateOf<Surface?>(null) }
+    val videoAlpha by animateFloatAsState(
+        targetValue = if (player?.firstFrame == true) 1f else 0f,
+        animationSpec = tween(durationMillis = 100),
+        label = "shortFirstFrameFade",
+    )
     AndroidView(
         factory = { context ->
             TextureView(context).apply {
@@ -1910,7 +2361,7 @@ private fun ShortVideo(shorts: ShortsState, page: Int, modifier: Modifier) {
                 }
             }
         },
-        modifier = modifier.graphicsLayer { alpha = if (latest?.firstFrame == true) 1f else 0f },
+        modifier = modifier.graphicsLayer { alpha = videoAlpha },
     )
     DisposableEffect(player, surface) {
         val s = surface

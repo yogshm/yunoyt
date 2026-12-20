@@ -293,6 +293,7 @@ fun MusicLibraryScreen(
                             itemsIndexed(
                                 items = recentTracks,
                                 key = { idx, t -> "recent_${idx}_${t.videoId}" },
+                                contentType = { _, _ -> "recent_track_card" },
                             ) { idx, track ->
                                 Column(
                                     modifier = Modifier
@@ -349,7 +350,11 @@ fun MusicLibraryScreen(
                             contentPadding = PaddingValues(horizontal = 16.dp),
                             horizontalArrangement = Arrangement.spacedBy(14.dp),
                         ) {
-                            itemsIndexed(collections, key = { idx, item -> "lib_col_${idx}_${item.id}" }) { _, item ->
+                            itemsIndexed(
+                                collections,
+                                key = { idx, item -> "lib_col_${idx}_${item.id}" },
+                                contentType = { _, _ -> "saved_collection_card" },
+                            ) { _, item ->
                                 val pid = (item.playlistId ?: item.browseId?.removePrefix("VL")).orEmpty()
                                 val isPinned = pid.isNotEmpty() && pid in pinnedSet
                                 var pinMenuOpen by remember { mutableStateOf(false) }

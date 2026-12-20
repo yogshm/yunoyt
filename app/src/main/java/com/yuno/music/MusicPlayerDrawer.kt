@@ -583,7 +583,11 @@ private fun UpNextDrawerTab(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(bottom = 72.dp),
                 ) {
-                    itemsIndexed(items, key = { _, q -> q.uid }) { idx, entry ->
+                    itemsIndexed(
+                        items,
+                        key = { _, q -> q.uid },
+                        contentType = { _, _ -> "queue_item" },
+                    ) { idx, entry ->
                         val isCurrent = idx == curIdx
                         val isSelected = selectedUids[entry.uid] == true
                         var rowSwipeX by remember(entry.uid) { mutableFloatStateOf(0f) }

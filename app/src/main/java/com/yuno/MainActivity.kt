@@ -138,6 +138,21 @@ class MainActivity : ComponentActivity() {
         current?.get()?.takeIf { it !== this && !it.isFinishing }?.finishAndRemoveTask()
         current = WeakReference(this)
         enableEdgeToEdge()
+        // Request the highest supported refresh rate matching current physical resolution (e.g., 120Hz LTPO).
+        runCatching {
+            val activeDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display else @Suppress("DEPRECATION") windowManager.defaultDisplay
+            if (activeDisplay != null) {
+                val currentMode = activeDisplay.mode
+                val bestMode = activeDisplay.supportedModes
+                    .filter { it.physicalWidth == currentMode.physicalWidth && it.physicalHeight == currentMode.physicalHeight }
+                    .maxByOrNull { it.refreshRate }
+                if (bestMode != null && bestMode.refreshRate > currentMode.refreshRate) {
+                    val lp = window.attributes
+                    lp.preferredDisplayModeId = bestMode.modeId
+                    window.attributes = lp
+                }
+            }
+        }
         // The media notification (and its lock-screen controls) needs this on Android 13+.
         if (Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -732,10 +747,11 @@ fun YunoApp() {
                 val initial = initialState
                 val target = targetState
                 val tabSwap = initial is AppDestination.Tab && target is AppDestination.Tab
+                val goingBack = initial is AppDestination.Route && target is AppDestination.Tab
                 if (tabSwap) {
-                    EnterTransition.None togetherWith ExitTransition.None
+                    UiMotion.tabTransitionSpec()
                 } else {
-                    fadeIn(tween(180)) togetherWith fadeOut(tween(180))
+                    UiMotion.routeTransitionSpec(forward = !goingBack)
                 }
             },
             modifier = Modifier.fillMaxSize(),
@@ -762,6 +778,13 @@ fun YunoApp() {
                             navClearance = stackBottom + NavHeight,
                             overlayBottom = stackBottom + NavHeight + 28.dp,
                             onChannel = ::showChannel,
+                            onOpenAsVideo = { video, posMs ->
+                                tab = shortsFrom
+                                player.open(video, expand = true, startMs = posMs.takeIf { it > 1_000L })
+                            },
+                            onSaveToPlaylist = { video ->
+                                player.openPlaylists(video)
+                            },
                         )
                         Tab.Music -> com.yuno.music.MusicHomeScreen(
                             player = player,
@@ -1274,7 +1297,7 @@ private fun TopChip(label: String, selected: Boolean, onClick: () -> Unit) {
             .height(32.dp)
             .clip(RoundedCornerShape(8.dp))
             .background(container, RoundedCornerShape(8.dp))
-            .pressable(onClick = onClick)
+            .tactilePress(scaleDown = 0.96f, hapticOnPress = true, onClick = onClick)
             .padding(horizontal = 12.dp),
         contentAlignment = Alignment.Center,
     ) {

@@ -274,6 +274,7 @@ fun MusicArtistScreen(
                         itemsIndexed(
                             items = data.topSongs,
                             key = { idx, t -> "top_${idx}_${t.videoId}" },
+                            contentType = { _, _ -> "artist_top_song" },
                         ) { idx, track ->
                             Row(
                                 modifier = Modifier
@@ -315,6 +316,7 @@ fun MusicArtistScreen(
                     itemsIndexed(
                         items = data.shelves,
                         key = { idx, shelf -> "art_shelf_${idx}_${shelf.title}" },
+                        contentType = { _, shelf -> shelf.style.name },
                     ) { _, shelf ->
                         if (shelf.items.isNotEmpty()) {
                             Column(Modifier.fillMaxWidth().padding(top = 18.dp)) {
@@ -329,7 +331,11 @@ fun MusicArtistScreen(
                                     contentPadding = PaddingValues(horizontal = 16.dp),
                                     horizontalArrangement = Arrangement.spacedBy(14.dp),
                                 ) {
-                                    itemsIndexed(shelf.items, key = { i, it -> "${i}_${it.id}" }) { _, item ->
+                                    itemsIndexed(
+                                        shelf.items,
+                                        key = { i, it -> "${i}_${it.id}" },
+                                        contentType = { _, it -> if (it.isArtist) "artist_circle" else "square_card" },
+                                    ) { _, item ->
                                         Column(
                                             modifier = Modifier
                                                 .width(150.dp)

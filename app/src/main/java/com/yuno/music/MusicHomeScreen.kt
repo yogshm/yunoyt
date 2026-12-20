@@ -1,6 +1,7 @@
 package com.yuno.music
 
 import androidx.activity.compose.BackHandler
+import com.yuno.tactilePress
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -464,10 +465,20 @@ fun MusicHomeScreen(
     }
 
     Box(modifier = modifier.fillMaxSize()) {
-        when (currentNav) {
+        androidx.compose.animation.AnimatedContent(
+            targetState = currentNav,
+            transitionSpec = {
+                val goingBack = initialState != null && targetState == null
+                com.yuno.UiMotion.routeTransitionSpec(forward = !goingBack)
+            },
+            contentKey = { it?.let { r -> "${r::class.simpleName}_${r.hashCode()}" } ?: "music_root" },
+            label = "musicNav",
+            modifier = Modifier.fillMaxSize(),
+        ) { navRoute ->
+        when (navRoute) {
             is MusicNavRoute.Collection -> {
                 MusicCollectionScreen(
-                    request = currentNav.item,
+                    request = navRoute.item,
                     player = player,
                     bottomPadding = listBottomPad,
                     onBack = { navStack = navStack.dropLast(1) },
@@ -479,7 +490,7 @@ fun MusicHomeScreen(
             }
             is MusicNavRoute.Artist -> {
                 MusicArtistScreen(
-                    artist = currentNav.item,
+                    artist = navRoute.item,
                     player = player,
                     bottomPadding = listBottomPad,
                     onBack = { navStack = navStack.dropLast(1) },
@@ -727,7 +738,11 @@ fun MusicHomeScreen(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                items(chips, key = { "${it.title}_${it.browseId}_${it.params}" }) { chip ->
+                                items(
+                                    chips,
+                                    key = { "${it.title}_${it.browseId}_${it.params}" },
+                                    contentType = { "music_mood_chip" },
+                                ) { chip ->
                                     val activeChip = subBrowseChip ?: selectedChip
                                     val isExplore = chip.browseId == ExploreMoodChip.browseId && chip.params == null
                                     val selected = activeChip != null &&
@@ -744,7 +759,7 @@ fun MusicHomeScreen(
                                                 if (selected) Color.White else Color.White.copy(alpha = 0.08f),
                                                 RoundedCornerShape(8.dp),
                                             )
-                                            .pressable(enabled = interactive) {
+                                            .tactilePress(enabled = interactive, scaleDown = 0.96f, hapticOnPress = true) {
                                                 subBrowseChip = null
                                                 val next = if (selected) null else chip
                                                 selectedChip = next
@@ -785,6 +800,7 @@ fun MusicHomeScreen(
                 }
             }
         }
+        } // AnimatedContent(musicNav)
 
         if (actionToast != null) {
             LaunchedEffect(actionToast) {
@@ -1114,6 +1130,7 @@ private fun MusicHomeFeedContent(
                 itemsIndexed(
                     items = shelves,
                     key = { idx, shelf -> "${idx}_${shelf.style.name}_${shelf.title}" },
+                    contentType = { _, shelf -> shelf.style.name },
                 ) { _, shelf ->
                     when (shelf.style) {
                         MusicShelfStyle.SPEED_DIAL -> SpeedDialShelf(
@@ -1161,7 +1178,7 @@ private fun MusicHomeFeedContent(
                     }
                 }
 
-                item(key = "music_home_footer") {
+                item(key = "music_home_footer", contentType = "music_home_footer") {
                     when {
                         loadingMore -> MusicContinuationSkeletons()
                         loadMoreError != null -> {
@@ -1491,6 +1508,7 @@ private fun ArtistCirclesShelf(
             itemsIndexed(
                 items = shelf.items,
                 key = { idx, item -> "art_${idx}_${item.id}" },
+                contentType = { _, _ -> "artist_circle" },
             ) { _, item ->
                 Column(
                     modifier = Modifier
@@ -1565,6 +1583,7 @@ private fun VideoCarouselShelf(
             itemsIndexed(
                 items = shelf.items,
                 key = { idx, item -> "vid_${idx}_${item.id}" },
+                contentType = { _, _ -> "video_card" },
             ) { _, item ->
                 val track = item.toTrack()
                 Column(
@@ -1671,6 +1690,7 @@ private fun MoodsAndGenresShelf(
             itemsIndexed(
                 items = columns,
                 key = { colIdx, col -> "mood_${colIdx}_${col.firstOrNull()?.id.orEmpty()}" },
+                contentType = { _, _ -> "mood_pair" },
             ) { _, colItems ->
                 Column(
                     modifier = Modifier.width(156.dp),
@@ -1806,6 +1826,7 @@ private fun SquareCarouselShelf(
             itemsIndexed(
                 items = shelf.items,
                 key = { idx, item -> "sq_${idx}_${item.id}" },
+                contentType = { _, item -> if (item.isArtist) "artist_circle" else "square_card" },
             ) { _, item ->
                 val shelfTrack = if (!item.isArtist && item.toCollectionItem() == null) item.toTrack() else null
                 Column(

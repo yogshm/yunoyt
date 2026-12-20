@@ -78,11 +78,14 @@ class YunoApplication : Application(), ImageLoaderFactory {
         )
     }
 
-    // Shared Coil loader tuned for steady 120Hz scrolling: 25% RAM cache, 100MB disk cache, hardware bitmaps.
+    // Shared Coil loader tuned for steady 120Hz scrolling: GPU hardware bitmaps, RGB_565 (half RAM),
+    // skip redundant cache-header revalidation, 25% RAM cache, 100MB disk cache, crisp 120ms crossfade.
     override fun newImageLoader(): ImageLoader = ImageLoader.Builder(this)
         .okHttpClient(Net.client.newBuilder().dns(com.yuno.engine.FastDns).build())
-        .crossfade(150)
+        .crossfade(120)
         .allowHardware(true)
+        .allowRgb565(true)
+        .respectCacheHeaders(false)
         .memoryCache { MemoryCache.Builder(this).maxSizePercent(0.25).build() }
         .diskCache {
             coil.disk.DiskCache.Builder()
